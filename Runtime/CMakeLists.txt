@@ -25,36 +25,47 @@ target_sources(KeeperForge2 PRIVATE
 	Source/ModApiHost.cpp
 	Source/ModCheck.cpp
 	Source/ModData.cpp
+	Source/MeshFile.cpp
 	Source/ModManager.cpp
+	Source/ModMeshes.cpp
+	Source/ObjectRegistry.cpp
+	Source/TrapRegistry.cpp
+	Source/TileTexts.cpp
+	Source/ModPictures.cpp
+	Source/CreatureSlide.cpp
+	Source/ModTextures.cpp
 	Source/ModerationCommands.cpp
 	Source/Notices.cpp
+	Source/PacketLog.cpp
 	Source/CombatPitLog.cpp
 	Source/CoopCampaign.cpp
 	Source/CoopHands.cpp
 	Source/CrashHandler.cpp
+	Source/DebugHeap.cpp
 	Source/CreatureCountInput.cpp
 	Source/CreatorName.cpp
 	Source/CreatureFixes.cpp
 	Source/CreatureRegistry.cpp
+	Source/CreatureSpells.cpp
+	Source/EffectRegistry.cpp
+	Source/ModContentFile.cpp
+	Source/ModTexts.cpp
+	Source/RoomRegistry.cpp
 	Source/FrameRate.cpp
 	Source/FrontEndTexts.cpp
 	Source/GameFixes.cpp
+	Source/GameRegistry.cpp
 	Source/GoodPlayer.cpp
 	Source/PossessionActions.cpp
 	Source/GuiTextCache.cpp
+	Source/LanAddress.cpp
 	Source/LevelEditor.cpp
 	Source/LevelFiles.cpp
 	Source/MemoryWatch.cpp
 	Source/MenuVersionText.cpp
 	Source/ModelDetail.cpp
 	Source/Renderer.cpp
-	Source/Renderer/Backend.cpp
-	Source/Renderer/BackendD3D11.cpp
-	Source/Renderer/BackendD3D12.cpp
-	Source/Renderer/BackendVulkan.cpp
 	Source/Renderer/DirectDrawLayer.cpp
-	Source/Renderer/ModelSmoothing.cpp
-	Source/Renderer/RayScene.cpp
 	Source/RayTracing.cpp
 	Source/Screenshots.cpp
 	Source/SealedFile.cpp
@@ -71,6 +82,10 @@ target_sources(KeeperForge2 PRIVATE
 )
  target_link_libraries(KeeperForge2 PRIVATE
 	KFShared
+	# The backends, their shaders and the texture upscaler (RendererCore/, also built for the 64-bit renderer process).
+	KFRendererCore
+	# Model smoothing and fog shaping (RendererShaping/, also built for the 64-bit renderer process).
+	KFRendererShaping
 	comctl32
 	Psapi
 	dbghelp

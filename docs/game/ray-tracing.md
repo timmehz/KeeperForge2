@@ -29,6 +29,10 @@ what is known.
   VK_EXT_descriptor_indexing, but none of VK_KHR_acceleration_structure, VK_KHR_ray_query,
   VK_KHR_ray_tracing_pipeline or VK_KHR_deferred_host_operations. So NVIDIA's driver offers no hardware ray tracing
   to 32-bit Vulkan programs. DirectX 12 not checked yet.
+- 64-bit result [verified, 2026-11-29, the renderer process test, RTX A4000]: a 64-bit process on the same card gets
+  DXR tier 1.1 (DirectX 12, ID3D12Device5) and Vulkan's VK_KHR_acceleration_structure, VK_KHR_ray_query and
+  VK_KHR_ray_tracing_pipeline. So hardware ray tracing is planned inside the 64-bit renderer process
+  (renderer-process.md, step 8).
 - If neither backend offers it to a 32-bit process, ray tracing would need a separate 64-bit process to do the GPU work
   (sharing the frame with the game's), which is a much larger design. The log decides which way this goes.
 
@@ -57,7 +61,8 @@ code. It does not use the cards' ray tracing cores, so the effects run at half t
 works on any card with compute shaders, NVIDIA or AMD.
 
 ## Stage 1: ambient occlusion on Vulkan [written; not built or tested]
-- Scene (Runtime/Source/Renderer/RayScene.cpp): every draw that is depth tested and written and not blended (the
+- Scene (RendererShaping/Source/RayScene.cpp; made in the renderer process when it draws, renderer-process.md step
+  11): every draw that is depth tested and written and not blended (the
   world, not effects or the 2D panels) adds its triangles. Each corner goes back into camera space: w = 1/rhw,
   x = (sx - width/2) * w / focal, y = (sy - height/2) * w / focal, z = w; the focal length is WidescreenCamera's (320 *
   height / 480 * 100 / field_of_view; the game's own 320 without it). The units are the game's own up to one scale, so
@@ -136,7 +141,7 @@ works on any card with compute shaders, NVIDIA or AMD.
 - ray_tracing_bounce: on or off. Two more buffers on the card (before and after smoothing) and a third texture.
 
 ## Stage 5: DirectX 12 and DirectX 11 [written; not built or tested]
-- The same two passes in HLSL (Runtime/Source/Renderer/RayHlsl.h, cs_5_0, compiled at run time with d3dcompiler_47
+- The same two passes in HLSL (RendererCore/Source/RayHlsl.h, cs_5_0, compiled at run time with d3dcompiler_47
   like the other DirectX shaders), kept in step with ray_ao.comp and ray_blur.comp; names HLSL keeps for itself
   (point, triangle, lit, noise) are avoided. Bindings: b0 the settings (80 bytes); t0-t2 the tree, triangles and lights
   (structured buffers of float4), t3 the frame, s0 linear clamped; u0 the trace's result and depth, u1 reflections, u2
@@ -175,3 +180,38 @@ works on any card with compute shaders, NVIDIA or AMD.
   of about 14 a pixel and the cheapest (nearest hit, front to back), so it would save some 10 to 15% of the card's work
   but needs every backend's depth readable by the trace pass (with MSAA its own shader), the game's depth turned back
   into distance, normals from neighbouring pixels, and water and lava found another way.
+
+## The card's ray tracing hardware (ray_tracing_hardware) [written; not built or tested]
+- Where: Vulkan in the 64-bit renderer process only (the drivers offer ray queries to 64-bit programs, not the 32-bit
+  game; renderer-process.md, step 8). DirectX 12's DXR would need DXC (dxcompiler.dll) for shader model 6.5's inline
+  ray queries, which the runtime's d3dcompiler_47 cannot compile, so DirectX 12 keeps the compute tracer. Everything
+  else (in the game's process, cards without it, ray_tracing_hardware: off) keeps the compute tracer as it was.
+- The shader: ray_ao.comp is built a second time with HARDWARE (RayAoHardwareCompute, Vulkan 1.2 target, SPIR-V 1.4).
+  Its Trace asks the card instead of walking our tree: a ray query against an acceleration structure at binding 9,
+  geometry not opaque so every candidate comes back to the shader, which passes through water and lava (mirror
+  triangles) when the ray should, keeps every other hit (the card keeps the nearest), and with anyHit stops at the first
+  one kept (terminate on first hit). The rest of the pass (ambient occlusion, shadows, reflections, bounce light) and the
+  blur are the same, so the picture is the same; the scene's tree is still sent but unused.
+- The device: with ray_tracing on, ray_tracing_hardware on, the hardware shader compiled and a 64-bit process, the
+  instance asks for Vulkan 1.2 (when the loader has it); if the device has VK_KHR_acceleration_structure,
+  VK_KHR_ray_query and VK_KHR_deferred_host_operations and Vulkan 1.2, it is made with them and with buffer device
+  addresses, acceleration structures and ray queries turned on (VkPhysicalDeviceFeatures2 chain). A driver that refuses
+  gets the device as before and the compute tracer.
+- Each trace: the triangles' corners (in the scene's own order, so a hit's primitive index is its triangle) written to a
+  host-visible buffer; the bottom structure built from them (prefer fast build), a barrier, the top structure over one
+  instance (no transform, mask 0xFF, back faces not culled), a barrier, then the trace pass. One set of structures per
+  frame slot, made for a power of two of triangles from 4096 and made again larger when a scene has more.
+- Our own declarations (VulkanApi.h, from the Vulkan specification, no SDK). The hardware shader needs
+  compile_vulkan_shaders.bat run once (Vulkan SDK); until then VulkanShaders.h has a placeholder and the compute tracer
+  is used.
+- Log: "Vulkan's tracer is ready (the card's ray tracing hardware: ray queries)", the structures' sizes (debug), and
+  "tracing on the card's ray tracing hardware" at the first trace.
+- First test [verified, 2026-11-30, RTX A4000, 4K, Vulkan in the renderer process]: "tracing on the card's ray
+  tracing hardware" from the first scene (4,377 triangles); the structures were made for 8,192 triangles (bottom 437 KB,
+  scratch 68 KB) and again larger as the view grew, up to 32,768. 60 fps zoomed in. Zoomed all the way out over a busy
+  dungeon: 30 to 45 fps, with scenes of about 18,700 triangles whose CPU tree took 16.9 ms on the game's thread, though
+  the card does not use it.
+- So (2026-11-30) a backend says whether it needs the tree (Backend::NeedsRayTree; Vulkan with the hardware: no; the
+  renderer process passes it on in Init's reply, values[3]), and the layer then skips it (RayScene::Build(false): the
+  triangles in the order they came, one leaf over them all). The trace log says "no tree: the card builds its own".
+  [written; not built or tested]

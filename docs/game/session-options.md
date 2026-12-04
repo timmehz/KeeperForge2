@@ -13,9 +13,11 @@ value is used, otherwise this machine's config.yml.
 | StoneKnightsOff | `mercenary-portal-stone-knights: off` (default on) | 0x08 |
 | RoyalsOff | `mercenary-portal-royals: off` (default on) | 0x10 |
 | CreateImpFlatPrice | `create-imp-price-rises: off` (default on) | 0x20 |
+| NoMeleeBonusDamage | `melee-bonus-damage: off` (default on; Flame's disable_bonus_damage) | 0x01 of the second byte |
 
 The rooms for each hero (`mercenary-portal-*-room-ids`) are session values too. See
-[mercenary-portal.md](mercenary-portal.md).
+[mercenary-portal.md](mercenary-portal.md). So is `room_limit` (96 to 252, a number of its own, see
+[game-fixes.md](game-fixes.md), "Room limit").
 
 ## Play mode
 - GameCfg is at 0x75AD47 [reference, layout fits our export]. Its play mode
@@ -49,8 +51,20 @@ The rooms for each hero (`mercenary-portal-*-room-ids`) are session values too. 
 - First row, byte +2: the flags above plus 0x80 "written". The write hook
   (0x549D10) sets them from this machine's config, unless this machine has joined
   someone else's lobby. The read hook (0x549F60) keeps them as the session's values.
-- Rows 1 to 4 (the game's own creature rows), bytes 2-4, hold the host's mods fingerprint, KeeperForge2 version and
-  build hash, and bit 0x40 of the first row's byte +2 says they are there (ModCheck.cpp, docs/api/mods.md).
+- Rows 1 to 4 (the game's own creature rows), bytes 2-4 (all but row 4's byte 4), hold the host's mods fingerprint,
+  KeeperForge2 version and build hash, and bit 0x40 of the first row's byte +2 says they are there (ModCheck.cpp,
+  docs/api/mods.md).
+- The first row's byte +2 is full (six options, ModCheck's 0x40, written 0x80), so newer options go in a second flags
+  byte: row 6, byte +4, with its own 0x80 written bit. A host that does not write it (an older KeeperForge2) leaves
+  those options at the game's own behavior.
+- Row 5, byte +4: the host's `room_limit` (96 to 252; anything else, or 0 from an older host, means 96).
+- Row 7, byte +4: the host's `creature_spell_limit` (3 to 100; anything else means 3, creature-spells.md).
+- Row 8 and after, byte +4: settings mods share (`IModSession`, ModApiHost.cpp), one a row in the order the mods shared them,
+  the value + 1 (0: not sent). [written, not tested in game]
+- Who uses which free byte: row 0 byte 2 flags, byte 3 the royals' rooms (MercenaryPortal), byte 4 the co-op level;
+  rows 1 to 4 bytes 2 to 4 ModCheck, except row 4 byte 4: the co-op parts (both in one byte); hero rows bytes 2 and 3
+  their rooms; row 5 byte 4 room_limit; row 6 byte 4 the second flags; row 7 byte 4 creature_spell_limit; rows 8 on byte 4 mods' shared settings. (The co-op parts were in rows 1 and 2's byte
+  4, on top of ModCheck's mods and version bytes, until 2026-11-24.)
 - In multiplayer, SessionOptions::Get returns the session's value once one has
   been read, otherwise this machine's. Each machine logs "Session options: ...
   (the host's)." at level start.

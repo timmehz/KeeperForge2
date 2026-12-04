@@ -2,18 +2,23 @@
 #include "CustomCampaign.h"
 #include "Config.h"
 #include "CreatureRegistry.h"
+#include "RoomRegistry.h"
 #include "EditorDialogs.h"
 #include "EditorPanel.h"
+#include "EffectRegistry.h"
 #include "GameAddresses.h"
 #include "HookManager.h"
 #include "LevelFiles.h"
 #include "Logger.h"
 #include "Memory.h"
+#include "ModPictures.h"
+#include "ModTexts.h"
 #include "Renderer.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -72,6 +77,8 @@ namespace KeeperForge2 {
 		bool inSession = false;
 		bool revealPending = false;
 		bool revealUsable = false;
+		// The 3x1 hero gate's direction (RoomsApplyGateDirection) can be given to a gate placed in the world.
+		bool gateDirectionUsable = false;
 		// The minimap stayed black unless the map was revealed again a little after the first tick (tested: this filled it in).
 		// Mercenaries from the level's list are checked again a little later too, as the first try did not last (tested).
 		constexpr std::uint32_t RevealAgainAfterTicks = 8;
@@ -237,6 +244,14 @@ namespace KeeperForge2 {
 		std::optional<LevelFiles::LoadedMap> document;
 		bool documentChecked = false;
 		std::vector<LevelFiles::TerrainType> terrains;
+		// The Rooms tab's rooms, in its order: each one's terrain (its place in terrains), icon cell and room type (availability
+		// names rooms by their type).
+		struct RoomEntry {
+			std::size_t terrain;
+			std::int32_t cell;
+			std::uint8_t type;
+		};
+		std::vector<RoomEntry> roomEntries;
 		std::size_t terrainChoice = 0;
 		// Player numbers: 1 the Good player, 2 neutral, 3 and up the keepers.
 		constexpr std::uint8_t FirstOwner = 1;
@@ -616,15 +631,17 @@ namespace KeeperForge2 {
 			const auto name = TerrainNameOf(id);
 			return name.find("Dungeon Heart") != std::string::npos || name.find("Hero Gate") != std::string::npos;
 		}
-		constexpr const char* ListedRoomMessage = "Dungeon Hearts and Hero Gates cannot be painted, they are things of the level";
+		constexpr const char* ListedRoomMessage = "Dungeon Hearts and Hero Gates cannot be painted over; each goes down whole with one brush click";
 		constexpr const char* RoomTooFarMessage = "Rooms cannot go past tile 254 across or down: the game keeps room tiles' places in bytes";
 		bool IsRoomTerrain(std::uint8_t* world, std::uint8_t terrain) {
 			const auto* data = reinterpret_cast<TerrainDataFn>(VirtualOf(world, Game::Offset::WorldTerrainData))(world, nullptr, terrain);
 			return (data[Game::Offset::TerrainFlags] & Game::TerrainIsRoomFlag) != 0;
 		}
 		void ClearThingsForTerrain(std::uint8_t* world, std::int32_t x, std::int32_t y, std::uint8_t terrain);
-		// One tile of a stroke, box, fill or paste. False if it could not change (not that it was already so).
-		bool PaintTo(std::uint8_t* world, std::int32_t x, std::int32_t y, std::uint8_t terrain, std::uint8_t owner) {
+		// One tile of a stroke, box, fill or paste. False if it could not change (not that it was already so). gatePart: a tile of
+		// a whole Hero Gate or Dungeon Heart being placed or moved (PlaceHeroGate, PlaceHeart), the one way their terrain goes
+		// down or comes up; those check what they cover themselves.
+		bool PaintTo(std::uint8_t* world, std::int32_t x, std::int32_t y, std::uint8_t terrain, std::uint8_t owner, bool gatePart = false) {
 			auto* tile = DocumentTile(x, y);
 			if (tile == nullptr || !DocumentReady()) return false;
 			if (OnMapEdge(x, y)) {
@@ -632,7 +649,7 @@ namespace KeeperForge2 {
 				return false;
 			}
 			if (tile->terrain == terrain && tile->owner == owner) return true;
-			if (IsListedRoomTerrain(tile->terrain) || IsListedRoomTerrain(terrain)) {
+			if (!gatePart && (IsListedRoomTerrain(tile->terrain) || IsListedRoomTerrain(terrain))) {
 				if (statusText != ListedRoomMessage) Say(ListedRoomMessage);
 				return false;
 			}
@@ -652,9 +669,255 @@ namespace KeeperForge2 {
 			unsavedChanges = true;
 			return true;
 		}
+		// ---- Hero gates: one brush click places a whole gate, as the stock levels have them [verified: every gate of the 67 stock
+		// levels]. 2x2: the clicked tile is its top left, and it has a room record there. 3x1: the clicked tile is its middle,
+		// across, or down with Shift; its record's + 0xE is its direction (0 across, 2 down, 4 and 6 with Ctrl, the other way),
+		// which the room record's maker gives the room (+ 0x9B, 0 to 3). Final: 3 across and 5 down around the clicked tile plus
+		// one below its middle (Level 20's), with no record, as there. All the Good player's. Level load builds 2x2 and Final
+		// gates from their tiles alone (the maker does nothing for them), so painting the tiles makes them in the world too.
+		bool gatePlacedThisStroke = false;
+		constexpr std::uint32_t RoomRecordKind = 0xCC;
+		constexpr std::size_t RoomRecordSize = 0x14;
+		constexpr std::size_t RoomRecordDirection = 0xE;
+		constexpr std::size_t RoomRecordHealth = 0x10;
+		constexpr std::size_t RoomRecordTerrain = 0x12;
+		constexpr std::size_t RoomRecordPlayer = 0x13;
+		constexpr std::uint16_t FullHealthPercent = 100;
+		std::optional<std::uint8_t> ChosenRoomType() {
+			for (const auto& room : roomEntries) {
+				if (room.terrain == terrainChoice) return room.type;
+			}
+			return std::nullopt;
+		}
+		bool IsGateType(std::uint8_t type) { return type == Game::Room::Hero_Gate_2x2 || type == Game::Room::Hero_Gate_3x1 || type == Game::Room::Hero_Gate_Final; }
+		void PlaceHeroGate(std::uint8_t* world, std::int32_t x, std::int32_t y, std::uint8_t type) {
+			if (gatePlacedThisStroke) return;
+			gatePlacedThisStroke = true;
+			const bool down = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+			const bool flipped = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+			std::vector<std::pair<std::int32_t, std::int32_t>> tiles;
+			std::uint8_t direction = 0;
+			if (type == Game::Room::Hero_Gate_2x2) tiles = { { x, y }, { x + 1, y }, { x, y + 1 }, { x + 1, y + 1 } };
+			else if (type == Game::Room::Hero_Gate_3x1) {
+				if (down) tiles = { { x, y - 1 }, { x, y }, { x, y + 1 } };
+				else tiles = { { x - 1, y }, { x, y }, { x + 1, y } };
+				direction = static_cast<std::uint8_t>((down ? 2 : 0) + (flipped ? 4 : 0));
+			}
+			else {
+				for (std::int32_t dy = -2; dy <= 2; ++dy) {
+					for (std::int32_t dx = -1; dx <= 1; ++dx) tiles.push_back({ x + dx, y + dy });
+				}
+				tiles.push_back({ x, y + 3 });
+			}
+			// The whole gate or none of it.
+			constexpr std::int32_t LastRoomTile = 254;
+			for (const auto& [tx, ty] : tiles) {
+				const auto* tile = DocumentTile(tx, ty);
+				if (tile == nullptr || OnMapEdge(tx, ty) || tx > LastRoomTile || ty > LastRoomTile) {
+					Say("The Hero Gate does not fit there (it would reach the map's edge)");
+					return;
+				}
+				if (IsListedRoomTerrain(tile->terrain)) {
+					Say("The Hero Gate would cover a Dungeon Heart or another Hero Gate");
+					return;
+				}
+			}
+			const auto terrain = terrains[terrainChoice].id;
+			std::size_t painted = 0;
+			for (const auto& [tx, ty] : tiles) {
+				if (PaintTo(world, tx, ty, terrain, FirstOwner, true)) ++painted;
+			}
+			if (painted != tiles.size()) Logger::Warning("Editor: only " + std::to_string(painted) + " of the Hero Gate's " + std::to_string(tiles.size()) + " tiles went down.");
+			// Its record, for 2x2 (as the stock levels have) and 3x1 (its direction).
+			if (type != Game::Room::Hero_Gate_Final && document->things) {
+				LevelFiles::ThingRecord record;
+				record.kind = RoomRecordKind;
+				record.bytes.assign(RoomRecordSize, 0);
+				Store<std::int32_t>(record.bytes.data(), x);
+				Store<std::int32_t>(record.bytes.data() + 4, y);
+				record.bytes[RoomRecordDirection] = direction;
+				Store<std::uint16_t>(record.bytes.data() + RoomRecordHealth, FullHealthPercent);
+				record.bytes[RoomRecordTerrain] = terrain;
+				record.bytes[RoomRecordPlayer] = FirstOwner;
+				auto& records = document->things->records;
+				strokeThings.push_back({ CreatureChangeKind::Placed, records.size(), record });
+				records.push_back(std::move(record));
+				unsavedChanges = true;
+			}
+			// The world's 3x1 gate gets its direction now, as level load would give it from the record.
+			if (type == Game::Room::Hero_Gate_3x1 && gateDirectionUsable) {
+				const auto tileAt = reinterpret_cast<TileAtFn>(VirtualOf(world, Game::Offset::WorldTileAt));
+				const auto* tile = tileAt(world, nullptr, x, y);
+				const auto roomTag = tile != nullptr ? static_cast<std::uint16_t>(Load<std::uint16_t>(tile + Game::Offset::TileRoom) & Game::TagMask) : std::uint16_t{ 0 };
+				auto* room = roomTag != 0 ? reinterpret_cast<std::uint8_t* const*>(Game::Resolve(Game::Address::ThingTable))[roomTag] : nullptr;
+				if (room != nullptr) {
+					Store<std::int32_t>(room + Game::Offset::RoomGateDirection, direction / 2);
+					using ApplyFn = void(__fastcall*)(std::uint8_t* rooms, void* unused, std::uint8_t* room);
+					GameFunction<ApplyFn>(Game::Address::RoomsApplyGateDirection)(world + Game::Offset::WorldRooms, nullptr, room);
+				}
+			}
+			const char* shape = type == Game::Room::Hero_Gate_2x2 ? "2x2" : type == Game::Room::Hero_Gate_3x1 ? (down ? "3x1 down" : "3x1 across") : "Final";
+			Say(std::string("Hero Gate (") + shape + ") placed at " + std::to_string(x) + ", " + std::to_string(y)
+				+ (type == Game::Room::Hero_Gate_3x1 ? " (Shift: down, Ctrl: facing the other way)" : ""));
+		}
+		// ---- Dungeon Hearts: one brush click places the chosen keeper's whole heart, 5x5 around the clicked tile, with its room
+		// record there (+0xF 1 and +0x10 100, the health, as every stock heart has) [verified: stock levels; the maker gives the
+		// health to the heart room, 0x4DB700, which is built from its tiles]. A keeper has one heart, so a keeper who has one
+		// already has it moved: its old tiles become that keeper's claimed floor and its record goes.
+		bool HasPlayer(std::uint8_t* world, std::uint8_t number);
+		constexpr std::size_t HeartRecordFlag = 0xF;
+		constexpr std::int32_t HeartReach = 2;
+		std::optional<std::uint8_t> TerrainIdNamed(const char* name) {
+			for (const auto& type : terrains) {
+				if (type.name == name) return type.id;
+			}
+			return std::nullopt;
+		}
+		bool heartObjectsUsable = false;
+		bool roomClearUsable = false;
+		std::vector<std::pair<std::int32_t, std::int32_t>> SortRoomChain(std::uint8_t* world, std::uint8_t* room);
+		void FinishHeartFadeIn();
+		// The room on a tile in the world, if any.
+		std::uint8_t* WorldRoomAt(std::uint8_t* world, std::int32_t x, std::int32_t y) {
+			const auto tileAt = reinterpret_cast<TileAtFn>(VirtualOf(world, Game::Offset::WorldTileAt));
+			const auto* tile = tileAt(world, nullptr, x, y);
+			const auto roomTag = tile != nullptr ? static_cast<std::uint16_t>(Load<std::uint16_t>(tile + Game::Offset::TileRoom) & Game::TagMask) : std::uint16_t{ 0 };
+			return roomTag != 0 ? reinterpret_cast<std::uint8_t* const*>(Game::Resolve(Game::Address::ThingTable))[roomTag] : nullptr;
+		}
+		// A heart's objects go before its tiles do. Taking its tiles away one at a time can leave them standing (an undo did: the
+		// heart came back with a second set of rings and Arches), so they are cleared as the game clears a room's objects.
+		void ClearHeartObjects(std::uint8_t* world, std::int32_t x, std::int32_t y) {
+			if (!roomClearUsable) return;
+			auto* room = WorldRoomAt(world, x, y);
+			if (room == nullptr) return;
+			using ClearFn = void(__fastcall*)(std::uint8_t* room);
+			GameFunction<ClearFn>(Game::Address::RoomClearObjects)(room);
+		}
+		bool IsHeartRecord(const LevelFiles::ThingRecord& record) {
+			return record.kind == RoomRecordKind && record.bytes.size() >= RoomRecordSize
+				&& TerrainNameOf(record.bytes[RoomRecordTerrain]).find("Dungeon Heart") != std::string::npos;
+		}
+		void MakeHeartObjects(std::uint8_t* world, std::int32_t x, std::int32_t y) {
+			if (!heartObjectsUsable) {
+				Logger::Warning("Editor: unexpected game code at the heart's objects; the placed heart has no middle until the level is saved and loaded.");
+				return;
+			}
+			auto* room = WorldRoomAt(world, x, y);
+			if (room == nullptr) {
+				Logger::Warning("Editor: the placed Dungeon Heart has no room in the world at " + std::to_string(x) + ", " + std::to_string(y) + ".");
+				return;
+			}
+			// The function makes the heart on the chain's 13th tile, the middle when the chain runs row by row as level load builds
+			// it. Painting (and undo, which paints back to front) can leave it in another order, so it is put in that order first.
+			const auto tiles = SortRoomChain(world, room);
+			if (tiles.size() != 25 || tiles[12] != std::pair<std::int32_t, std::int32_t>{ x, y }) {
+				Logger::Warning("Editor: the Dungeon Heart at " + std::to_string(x) + ", " + std::to_string(y) + " is not a whole 5x5 room in the world ("
+					+ std::to_string(tiles.size()) + " tiles); its middle is left out until the level is saved and loaded.");
+				return;
+			}
+			using MakeHeartFn = void(__fastcall*)(std::uint8_t* room, void* unused, std::int32_t health);
+			GameFunction<MakeHeartFn>(Game::Address::HeartMakeObjects)(room, nullptr, FullHealthPercent);
+			// The local keeper's rings and Arches start see-through for the heart's tick to fade in, and nothing ticks here.
+			FinishHeartFadeIn();
+			Logger::Debug("Editor: the Dungeon Heart at " + std::to_string(x) + ", " + std::to_string(y) + " got its heart, rings and Arches.");
+		}
+		void PlaceHeart(std::uint8_t* world, std::int32_t x, std::int32_t y) {
+			if (gatePlacedThisStroke) return;
+			gatePlacedThisStroke = true;
+			const auto owner = ownerChoice;
+			if (owner < Game::FirstKeeperPlayer) {
+				Say("A Dungeon Heart belongs to a keeper: choose a keeper as the owner first");
+				return;
+			}
+			if (!HasPlayer(world, owner)) {
+				Say("The level has no keeper " + std::to_string(owner - Game::FirstKeeperPlayer + 1));
+				return;
+			}
+			const auto heart = terrains[terrainChoice].id;
+			const auto claimed = TerrainIdNamed("Claimed Path");
+			if (!claimed || !document->things) {
+				Say("The heart cannot be placed: no Claimed Path terrain or no list of things in this level");
+				return;
+			}
+			// The keeper's heart now, if any (its record).
+			auto& records = document->things->records;
+			std::optional<std::size_t> old;
+			for (std::size_t i = 0; i < records.size(); ++i) {
+				const auto& bytes = records[i].bytes;
+				if (records[i].kind == RoomRecordKind && bytes.size() >= RoomRecordSize && bytes[RoomRecordTerrain] == heart && bytes[RoomRecordPlayer] == owner) old = i;
+			}
+			std::int32_t oldX = 0;
+			std::int32_t oldY = 0;
+			if (old) {
+				oldX = Load<std::int32_t>(records[*old].bytes.data());
+				oldY = Load<std::int32_t>(records[*old].bytes.data() + 4);
+			}
+			const auto isOldHeartTile = [&](std::int32_t tx, std::int32_t ty, const LevelFiles::Tile& tile) {
+				return old && tile.terrain == heart && tile.owner == owner && std::abs(tx - oldX) <= HeartReach && std::abs(ty - oldY) <= HeartReach;
+			};
+			// The whole heart or nothing: on the map, not past tile 254, and not over another heart or a gate (its own old one is fine).
+			constexpr std::int32_t LastRoomTile = 254;
+			for (std::int32_t ty = y - HeartReach; ty <= y + HeartReach; ++ty) {
+				for (std::int32_t tx = x - HeartReach; tx <= x + HeartReach; ++tx) {
+					const auto* tile = DocumentTile(tx, ty);
+					if (tile == nullptr || OnMapEdge(tx, ty) || tx > LastRoomTile || ty > LastRoomTile) {
+						Say("The Dungeon Heart does not fit there (it would reach the map's edge)");
+						return;
+					}
+					if (IsListedRoomTerrain(tile->terrain) && !isOldHeartTile(tx, ty, *tile)) {
+						Say("The Dungeon Heart would cover another heart or a Hero Gate");
+						return;
+					}
+				}
+			}
+			// The old heart goes: its record, then its tiles to claimed floor (a moved heart's own new tiles are painted next).
+			if (old) {
+				ClearHeartObjects(world, oldX, oldY);
+				strokeThings.push_back({ CreatureChangeKind::Deleted, *old, records[*old] });
+				records.erase(records.begin() + static_cast<std::ptrdiff_t>(*old));
+				for (std::int32_t ty = oldY - HeartReach; ty <= oldY + HeartReach; ++ty) {
+					for (std::int32_t tx = oldX - HeartReach; tx <= oldX + HeartReach; ++tx) {
+						const auto* tile = DocumentTile(tx, ty);
+						if (tile != nullptr && tile->terrain == heart && tile->owner == owner) PaintTo(world, tx, ty, *claimed, owner, true);
+					}
+				}
+			}
+			std::size_t painted = 0;
+			for (std::int32_t ty = y - HeartReach; ty <= y + HeartReach; ++ty) {
+				for (std::int32_t tx = x - HeartReach; tx <= x + HeartReach; ++tx) {
+					if (PaintTo(world, tx, ty, heart, owner, true)) ++painted;
+				}
+			}
+			if (painted != 25) Logger::Warning("Editor: only " + std::to_string(painted) + " of the Dungeon Heart's 25 tiles went down.");
+			// The heart itself, its rings and Arches: tiles make only the room, so its objects come from the function level load
+			// runs for the heart's record.
+			MakeHeartObjects(world, x, y);
+			LevelFiles::ThingRecord record;
+			record.kind = RoomRecordKind;
+			record.bytes.assign(RoomRecordSize, 0);
+			Store<std::int32_t>(record.bytes.data(), x);
+			Store<std::int32_t>(record.bytes.data() + 4, y);
+			record.bytes[HeartRecordFlag] = 1;
+			Store<std::uint16_t>(record.bytes.data() + RoomRecordHealth, FullHealthPercent);
+			record.bytes[RoomRecordTerrain] = heart;
+			record.bytes[RoomRecordPlayer] = owner;
+			strokeThings.push_back({ CreatureChangeKind::Placed, records.size(), record });
+			records.push_back(std::move(record));
+			unsavedChanges = true;
+			Say(std::string(old ? "Dungeon Heart moved to " : "Dungeon Heart placed at ") + std::to_string(x) + ", " + std::to_string(y) + " for keeper "
+				+ std::to_string(owner - Game::FirstKeeperPlayer + 1));
+		}
 		// The brush: a square of its size around the tile.
 		void PaintChosen(std::uint8_t* world, std::int32_t x, std::int32_t y) {
 			if (!DocumentReady()) return;
+			if (const auto type = ChosenRoomType(); type && IsGateType(*type)) {
+				PlaceHeroGate(world, x, y, *type);
+				return;
+			}
+			if (const auto type = ChosenRoomType(); type && *type == Game::Room::Dungeon_Heart) {
+				PlaceHeart(world, x, y);
+				return;
+			}
 			const auto reach = BrushSizes[brushChoice] / 2;
 			for (auto dy = -reach; dy <= reach; ++dy) {
 				for (auto dx = -reach; dx <= reach; ++dx) {
@@ -690,9 +953,10 @@ namespace KeeperForge2 {
 			}
 			return tiles;
 		}
-		void PutRoomInBuildOrder(std::uint8_t* world, std::uint8_t* room) {
+		// The room's chain row by row, as a room built in one go has it; the tiles in that order.
+		std::vector<std::pair<std::int32_t, std::int32_t>> SortRoomChain(std::uint8_t* world, std::uint8_t* room) {
 			auto tiles = RoomTiles(world, room);
-			if (tiles.size() < 2) return;
+			if (tiles.size() < 2) return tiles;
 			std::sort(tiles.begin(), tiles.end(), [](const auto& a, const auto& b) { return a.second != b.second ? a.second < b.second : a.first < b.first; });
 			const auto tileAt = reinterpret_cast<TileAtFn>(VirtualOf(world, Game::Offset::WorldTileAt));
 			for (std::size_t i = 0; i < tiles.size(); ++i) {
@@ -705,6 +969,11 @@ namespace KeeperForge2 {
 			room[Game::Offset::RoomFirstTile + 1] = static_cast<std::uint8_t>(tiles.front().second);
 			room[Game::Offset::RoomLastTile] = static_cast<std::uint8_t>(tiles.back().first);
 			room[Game::Offset::RoomLastTile + 1] = static_cast<std::uint8_t>(tiles.back().second);
+			return tiles;
+		}
+		void PutRoomInBuildOrder(std::uint8_t* world, std::uint8_t* room) {
+			const auto tiles = SortRoomChain(world, room);
+			if (tiles.size() < 2) return;
 			// The refresh is for the rooms beside a tile, so it is asked about the tile right of the first, which is beside it.
 			RefreshRoomsAround(world, tiles.front().first + 1, tiles.front().second);
 		}
@@ -758,6 +1027,7 @@ namespace KeeperForge2 {
 			leaveWarned = false;
 		}
 		void EndStroke(std::uint8_t* world) {
+			gatePlacedThisStroke = false;
 			RebuildTouchedRooms(world);
 			if (stroke.empty() && strokeThings.empty()) return;
 			const bool tiles = !stroke.empty();
@@ -854,7 +1124,8 @@ namespace KeeperForge2 {
 			if (type == 0 || type > creatureNames.size()) return "Creature " + std::to_string(type);
 			auto name = creatureNames[type - std::size_t{ 1 }];
 			while (!name.empty() && name.back() == ' ') name.pop_back();
-			return name;
+			// As the game's own texts call it with mods.
+			return ModTexts::Reworded(std::move(name));
 		}
 		// Field places by kind, from the converters the game runs on these bytes (0x56F330, 0x56F430, 0x56F540).
 		struct CreatureFields {
@@ -1884,7 +2155,8 @@ namespace KeeperForge2 {
 			constexpr std::uint32_t PartyKind = 0xC9;
 			const auto box = ReadActionPoint(change.record);
 			// Dead bodies and effect generators too, as nothing found removes them from the world (see DeadBodyRecord).
-			if (box || change.record.kind == PartyKind || IsListedOnly(change.record.kind)) {
+			// Room records too (hero gates'): their rooms are the tiles, which the step's tiles put back.
+			if (box || change.record.kind == PartyKind || change.record.kind == 0xCC || IsListedOnly(change.record.kind)) {
 				if (change.kind == CreatureChangeKind::Placed) {
 					if (box) RemoveActionPointMarkers(box->id);
 					// A dead body or effect generator leaves the world too.
@@ -1897,6 +2169,10 @@ namespace KeeperForge2 {
 					if (box) MakeActionPointMarkers(world, change.record);
 					// A dead body or effect generator taken away with its record comes back into the world.
 					if (IsListedOnly(change.record.kind)) MakeListedOnly(world, change.record);
+					// A Dungeon Heart's tiles came back with the step's tiles (done first); its heart, rings and Arches come from its record.
+					if (IsHeartRecord(change.record)) {
+						MakeHeartObjects(world, Load<std::int32_t>(change.record.bytes.data()), Load<std::int32_t>(change.record.bytes.data() + 4));
+					}
 					return CreatureChange{ CreatureChangeKind::Placed, insertAt, change.record };
 				}
 				// A rename: only its record changes, as it stays where it was.
@@ -1937,6 +2213,12 @@ namespace KeeperForge2 {
 		// Each of its lists is in the order done here, so going back through it is the step's own order.
 		UndoStep TakeStepBack(std::uint8_t* world, const UndoStep& step) {
 			UndoStep back;
+			// A heart this step takes away (its record placed by the step) loses its objects before its tiles go.
+			for (const auto& change : step.things) {
+				if (change.kind == CreatureChangeKind::Placed && IsHeartRecord(change.record)) {
+					ClearHeartObjects(world, Load<std::int32_t>(change.record.bytes.data()), Load<std::int32_t>(change.record.bytes.data() + 4));
+				}
+			}
 			// Back to front, as a stroke can pass over a tile twice.
 			for (auto change = step.tiles.rbegin(); change != step.tiles.rend(); ++change) {
 				auto* tile = DocumentTile(change->x, change->y);
@@ -2403,7 +2685,15 @@ namespace KeeperForge2 {
 					std::int32_t cell = CreatureCells.back();
 					if (i < CreatureCells.size()) cell = CreatureCells[i];
 					else if (const auto from = CreatureRegistry::CopiedFrom(name); from >= 1 && from <= CreatureCells.size()) cell = CreatureCells[from - 1u];
-					if (!name.empty() && !PaletteHides(name)) creatures.push_back({ name, L"CreatureIcons.bmp", cell, i });
+					if (name.empty() || PaletteHides(name)) continue;
+					creatures.push_back({ name, L"CreatureIcons.bmp", cell, i });
+					// One whose icon in the game a mod replaced has that one here too.
+					if (records[i].size() < LevelFiles::CreatureOffset::Icon + LevelFiles::CreatureOffset::IconLength) continue;
+					const auto* icon = text + LevelFiles::CreatureOffset::Icon;
+					const auto own = ModPictures::FileFor(std::string(icon, strnlen(icon, LevelFiles::CreatureOffset::IconLength)), 64, 64);
+					if (own.empty()) continue;
+					creatures.back().sheet = own.wstring();
+					creatures.back().icon = 0;
 				}
 			}
 			else creatures = ListItems("Creatures.kwd", 0xAA, L"CreatureIcons.bmp", CreatureCells);
@@ -2427,6 +2717,7 @@ namespace KeeperForge2 {
 				if (base != creatureNames.end()) uniqueOfCreature[static_cast<std::uint8_t>(base - creatureNames.begin() + 1)] = static_cast<std::uint8_t>(i + 1);
 			}
 			creatures.erase(std::remove_if(creatures.begin(), creatures.end(), [](const EditorPanel::Item& item) { return item.name.starts_with("Unique "); }), creatures.end());
+			for (auto& creature : creatures) creature.name = ModTexts::Reworded(std::move(creature.name));
 			EditorPanel::SetItems(EditorPanel::Tab::Creatures, InPanelOrder(std::move(creatures)));
 		}
 		void ApplyCreatureHealth(const std::vector<LevelFiles::CreatureHealth>& entries);
@@ -2507,14 +2798,13 @@ namespace KeeperForge2 {
 			// One-Shot Reaper is not a spell a keeper researches.
 			if (keeperSpellNames.size() > 12) keeperSpellNames.resize(12);
 			effectNames.clear();
-			if (const auto effects = LevelFiles::ReadDefinitions("Data\\editor\\Effects.kwd", 0x10E, listError)) effectNames = effects->names;
-			else Logger::Warning("Editor: " + listError);
+			// With the mods' ones (a warning is in the log when a list could not be read).
+			effectNames = EffectRegistry::Names(EffectRegistry::List::Effects);
 			roomNames.clear();
 			if (const auto rooms = LevelFiles::ReadDefinitions("Data\\editor\\Rooms.kwd", 0x78, listError)) roomNames = rooms->names;
 			else Logger::Warning("Editor: " + listError);
 			creatureSpellNames.clear();
-			if (const auto spells = LevelFiles::ReadDefinitions("Data\\editor\\CreatureSpells.kwd", 0xA0, listError)) creatureSpellNames = spells->names;
-			else Logger::Warning("Editor: " + listError);
+			creatureSpellNames = EffectRegistry::Names(EffectRegistry::List::Spells);
 			if (document && !document->creatures) Logger::Warning("Editor: the level's creature list could not be read, so creature types cannot be changed.");
 			else if (document) Logger::Debug("Editor: creature types from " + document->creaturesPath.string() + (document->creaturesShared ? " (shared)." : " (the level's own)."));
 			std::vector<EditorPanel::Item> objectItems;
@@ -2557,13 +2847,6 @@ namespace KeeperForge2 {
 			statusText = "New map " + newMapName + ", " + size;
 		}
 		// The terrain and room tabs, made again when the owner changes, as some of their pictures show the owner's color.
-		struct RoomEntry {
-			std::size_t terrain;
-			std::int32_t cell;
-			// Its room type, as availability names rooms by it.
-			std::uint8_t type;
-		};
-		std::vector<RoomEntry> roomEntries;
 		void RefreshPanelIcons() {
 			if (!DocumentReady()) return;
 			std::vector<EditorPanel::Item> terrainItems;
@@ -2806,10 +3089,25 @@ namespace KeeperForge2 {
 				if (rooms) {
 					const auto found = std::find(rooms->names.begin(), rooms->names.end(), terrains[i].name);
 					if (found != rooms->names.end()) cell = (std::min)(static_cast<std::int32_t>(found - rooms->names.begin()), RoomQuestionMarkCell);
+					// A room a mod added shows the icon of the room it was copied from.
+					else if (const auto from = RoomRegistry::CopiedFrom(terrains[i].name); from >= 1) cell = (std::min)(static_cast<std::int32_t>(from - 1), RoomQuestionMarkCell);
 				}
 				const auto type = GameFunction<RoomTypeFn>(Game::Address::WorldRoomTypeOfTerrain)(world, nullptr, terrains[i].id);
 				roomEntries.push_back({ i, cell, type });
 			}
+			// The Rooms tab in the owner's order (by room type, docs/game/rooms.md); any other room after them, as before.
+			constexpr std::array<std::uint8_t, 21> RoomTabOrder = {
+				Game::Room::Dungeon_Heart, Game::Room::Lair, Game::Room::Hatchery, Game::Room::Library, Game::Room::Training_Room,
+				Game::Room::Treasury, Game::Room::Work_Shop, Game::Room::Casino, Game::Room::Guard_Room, Game::Room::Wooden_Bridge,
+				Game::Room::Prison, Game::Room::Torture_Chamber, Game::Room::Stone_Bridge, Game::Room::Graveyard, Game::Room::Combat_Pit,
+				Game::Room::Temple, Game::Room::Portal, Game::Room::Hero_Portal, Game::Room::Hero_Gate_2x2, Game::Room::Hero_Gate_3x1,
+				Game::Room::Hero_Gate_Final,
+			};
+			const auto rank = [&](const RoomEntry& room) {
+				const auto found = std::find(RoomTabOrder.begin(), RoomTabOrder.end(), room.type);
+				return static_cast<std::size_t>(found - RoomTabOrder.begin());
+			};
+			std::stable_sort(roomEntries.begin(), roomEntries.end(), [&](const RoomEntry& a, const RoomEntry& b) { return rank(a) < rank(b); });
 			RefreshPanelIcons();
 			ShowChoiceOnPanel();
 			// Level load does not know this mark, so a saved level's mercenaries are made so here, and checked again a few ticks on.
@@ -4293,6 +4591,23 @@ namespace KeeperForge2 {
 		PanelLayoutFn originalPanelLayout = nullptr;
 		void __fastcall PanelLayoutDetour(std::uint8_t* playerInterface) {
 			if (inSession) return;
+			// A test starts with them still hidden, and the game lays them out again by itself when the number of rooms the keeper can
+			// build changes (0x4072B1): the same crash. The open tab's panel is shown then, else Creatures, as at a level's start.
+			constexpr std::int32_t Panels = 4;
+			using WindowFn = std::uint8_t*(__fastcall*)(void* manager, void* unused, std::int32_t id);
+			const auto window = [playerInterface](std::int32_t id) {
+				return GameFunction<WindowFn>(Game::Address::GuiWindowById)(playerInterface + Game::Offset::InterfaceGuiManager, nullptr, id);
+			};
+			bool any = false;
+			std::int32_t open = Panels;
+			for (std::int32_t id = Panels; id >= 1; --id) {
+				any = any || Load<std::int32_t>(window(id) + Game::Offset::WindowShown) == 1;
+				if (Load<std::int32_t>(playerInterface + Game::Offset::InterfacePanelOpen + id * sizeof(std::int32_t)) != 0) open = id;
+			}
+			if (!any) {
+				Store<std::int32_t>(window(open) + Game::Offset::WindowShown, 1);
+				Store<std::int32_t>(playerInterface + Game::Offset::InterfacePanelOpen + open * sizeof(std::int32_t), 1);
+			}
 			originalPanelLayout(playerInterface);
 		}
 		// Nothing is paid here, and a held world would never play the text out.
@@ -6061,6 +6376,12 @@ namespace KeeperForge2 {
 		osPointerUsable = pointerHooks;
 		if (!pointerHooks) Logger::Warning("Editor: unexpected game code at the mouse, the editor keeps the hand.");
 		revealUsable = Memory::Matches(Game::Resolve(Game::Address::MapRevealAll), { 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00, 0x6A, 0xFF, 0x68, 0x28, 0xAD, 0x64, 0x00, 0x50 });
+		// "sub esp, 8; mov edx, [esp + 0xC]; push ebx; push ebp; mov ebp, ecx"
+		gateDirectionUsable = Memory::Matches(Game::Resolve(Game::Address::RoomsApplyGateDirection), { 0x83, 0xEC, 0x08, 0x8B, 0x54, 0x24, 0x0C, 0x53, 0x55, 0x8B, 0xE9 });
+		// "mov eax, [esp + 4]; sub esp, 0x4C; push ebx; xor ebx, ebx; push ebp; push esi"
+		heartObjectsUsable = Memory::Matches(Game::Resolve(Game::Address::HeartMakeObjects), { 0x8B, 0x44, 0x24, 0x04, 0x83, 0xEC, 0x4C, 0x53, 0x33, 0xDB, 0x55, 0x56 });
+		// "push edi; mov edi, ecx; mov ax, [edi + 0xE]; test ax, ax"
+		roomClearUsable = Memory::Matches(Game::Resolve(Game::Address::RoomClearObjects), { 0x57, 0x8B, 0xF9, 0x66, 0x8B, 0x47, 0x0E, 0x66, 0x85, 0xC0 });
 		if (!revealUsable) Logger::Warning("Editor: unexpected map code, levels will keep their fog.");
 		Memory::Write<std::uint32_t>(windowConfig + Game::Offset::WindowConfigButtons, reinterpret_cast<std::uint32_t>(buttonList.data()));
 		installed = true;

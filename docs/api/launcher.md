@@ -9,7 +9,9 @@ made with Google's Gemini, with the corners made transparent.
 1. FolderLayout::Prepare: create the KeeperForge2 folders and move old
    files in (see [logging-and-config.md](logging-and-config.md)).
 2. The logger starts (reads `KeeperForge2\config.yml`).
-3. With `steam_multiplayer` on: an error and stop if no steam.exe is running
+3. With `steam_multiplayer` on and steam_api.dll present: when Steam is not running, start it (from Steam's own
+   registry entry, as the signed-in user) and wait until it has signed in, at most `steam_start_wait` seconds; an
+   error and stop only when Steam cannot be found
    ([game/steam-multiplayer.md](../game/steam-multiplayer.md)). Then
    GameFiles::Verify (below).
 4. Start DKII-DX.exe paused, in a kill-on-close job object, with the
@@ -71,8 +73,8 @@ made with Google's Gemini, with the corners made transparent.
 - Each file can list several known original copies (size + checksum), for
   example for other store builds. A file matches if one copy matches both.
 - Known copies so far: the Steam release (v1.70), taken from the user's
-  install on 2026-10-26. A GOG copy may differ; add its values as a second
-  copy if so.
+  install on 2026-10-26. The GOG release is the same game: it passes these
+  checks and starts with KeeperForge2 [user, 2026-12-04].
 - A file with no known copies listed yet is not checked. The launcher logs
   a warning with its size and checksum, so the values can be added to the
   table in Launcher/Source/GameFiles.cpp.

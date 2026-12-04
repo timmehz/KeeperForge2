@@ -3,10 +3,12 @@
 #include "Runtime.h"
 #include "Config.h"
 #include "Logger.h"
-#include "Renderer/Backend.h"
+#include "Backend.h"
+#include "Renderer/DirectDrawLayer.h"
 #include "HookManager.h"
 #include "ModManager.h"
 #include "ModApiHost.h"
+#include "ModTextures.h"
 #include "Autosave.h"
 #include "BackgroundRunning.h"
 #include "Bans.h"
@@ -14,6 +16,7 @@
 #include "ConsoleCommands.h"
 #include "CoopCampaign.h"
 #include "CustomCampaign.h"
+#include "DebugHeap.h"
 #include "KeeperColors.h"
 #include "CpuThreads.h"
 #include "CrashHandler.h"
@@ -27,8 +30,10 @@
 #include "CombatPitLog.h"
 #include "FrameRate.h"
 #include "GameFixes.h"
+#include "GameRegistry.h"
 #include "GoodPlayer.h"
 #include "GuiTextCache.h"
+#include "LanAddress.h"
 #include "LevelEditor.h"
 #include "MemoryWatch.h"
 #include "MercenaryPortal.h"
@@ -36,6 +41,7 @@
 #include "ModerationCommands.h"
 #include "Notices.h"
 #include "MenuVersionText.h"
+#include "PacketLog.h"
 #include "PanelKeys.h"
 #include "PerformanceStats.h"
 #include "PlayerRanks.h"
@@ -67,6 +73,10 @@ namespace KeeperForge2 {
         CrashHandler::Install();
         if (!HookManager::Initialize()) { Logger::Error("HookManager initialization failed."); }
         Logger::Debug("HookManager initialized.");
+        // Before the game's C runtime makes its first block.
+        DebugHeap::Install();
+        // Before the game reads its settings from the registry.
+        GameRegistry::Install();
         // Before the game reads its command line, where it adds its own data folders.
         ModData::Install();
         MemoryWatch::Install();
@@ -97,6 +107,8 @@ namespace KeeperForge2 {
         LevelEditor::Install();
         // After CoopCampaign (it checks the bytes of the player result function this hooks).
         CustomCampaign::Install();
+        // The texture painting hook, shared by KeeperColors and mods (IModTextures); before KeeperColors.
+        ModTextures::Install();
         // After SkirmishSwapKeeper and CoopCampaign: its button joins theirs on the skirmish screen.
         KeeperColors::Install();
         GuiTextCache::Install();
@@ -113,6 +125,10 @@ namespace KeeperForge2 {
         ModerationCommands::Install();
         Bans::Install();
         SteamMultiplayer::Install();
+        // After Steam: off when Steam multiplayer is on.
+        LanAddress::Install();
+        // After CoopCampaign, which checks the network send's first bytes.
+        PacketLog::Install();
         CreatorName::Install();
         PerformanceStats::Install();
         ConsoleCommands::Install();
@@ -123,6 +139,8 @@ namespace KeeperForge2 {
         bool expected = true;
         if (!initialized.compare_exchange_strong(expected, false)) return;
         Logger::Info("KeeperForge2 Runtime shutting down.");
+        // A renderer process (renderer_process) is asked to stop, so it closes its own log.
+        Render::Layer::Shutdown();
         ModManager::Shutdown();
         HookManager::Shutdown();
         Logger::Debug("HookManager shutdown.");

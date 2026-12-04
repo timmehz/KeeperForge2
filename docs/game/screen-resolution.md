@@ -181,6 +181,13 @@ Target: DKII-DX.exe v1.70. Addresses are virtual addresses at image base 0x40000
   exactly layout x 2560 on the in-game manager now maps to the screen's right
   edge, as boxes ending there do [unverified in game]. The rod's end piece is
   then stretched by the same factor.
+- [verified in the assembly, our change tested in game] The side panel's open tabs share a width of 1800 (`mov eax, 0x708` at 0x41735E, in the
+  layout 0x417310), from x 472 to the keeper icon at 2272. A tab's buttons are laid out by 0x417470 (interface, window id): columns at
+  interface + 0xC5 + 4 * id, how many are shown at + 0x7D, rows at + 0xDD. The Creatures tab (window 4, its contents window 5, the pages 7
+  to 17) has (width - 432) / 116 columns, the workers' portrait at its left being one, and 0x418BC0 puts them 136 apart, so it showed ten
+  and the workers on any screen. With that tab open the spare width of a wide screen is added to the 1800, and the columns are those
+  that fit at 136 (16 portraits at 16:9). Its window has 25 portraits made for it (0x52BB30: its area over 128 x 128, or the number of
+  types if fewer), so never more.
 - Dead end: zone mapping for the in-game HUD. The bottom panel runs to about
   layout x 1200, so the zone boundary cut through the spells/workshop tabs and
   stretched them; enlarging (gui_scale) made the left zone overlap the rest.

@@ -7,22 +7,17 @@
 #include "Logger.h"
 #include "Memory.h"
 #include "Paths.h"
+#include "PictureFiles.h"
+#include "Renderer/DirectDrawLayer.h"
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <string>
 #include <vector>
 #include <Windows.h>
-#include <wincodec.h>
 
 namespace KeeperForge2 {
 	namespace {
-		template<typename T> void Release(T*& object) {
-			if (object) {
-				object->Release();
-				object = nullptr;
-			}
-		}
 		std::wstring Widen(const char* text) {
 			const int length = MultiByteToWideChar(CP_ACP, 0, text, -1, nullptr, 0);
 			std::wstring wide(length > 0 ? length - 1 : 0, L'\0');
@@ -34,52 +29,19 @@ namespace KeeperForge2 {
 			return length >= 4 && _stricmp(fileName + length - 4, ".PNG") == 0;
 		}
 
-		// Reads the bitmap the game wrote and writes it back over the same file as PNG, through a temporary file so a
-		// failure leaves the original in place.
-		bool ConvertToPng(const std::wstring& path) {
-			const HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-			// RPC_E_CHANGED_MODE: COM is already set up on this thread in another mode, which is fine to use.
-			const bool uninitialize = SUCCEEDED(comResult);
-			const std::wstring temporary = path + L".tmp";
-			IWICImagingFactory* factory = nullptr;
-			IWICBitmapDecoder* decoder = nullptr;
-			IWICBitmapFrameDecode* source = nullptr;
-			IWICStream* stream = nullptr;
-			IWICBitmapEncoder* encoder = nullptr;
-			IWICBitmapFrameEncode* frame = nullptr;
-			bool ok = SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))
-				&& SUCCEEDED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder))
-				&& SUCCEEDED(decoder->GetFrame(0, &source))
-				&& SUCCEEDED(factory->CreateStream(&stream))
-				&& SUCCEEDED(stream->InitializeFromFilename(temporary.c_str(), GENERIC_WRITE))
-				&& SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder))
-				&& SUCCEEDED(encoder->Initialize(stream, WICBitmapEncoderNoCache))
-				&& SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr))
-				&& SUCCEEDED(frame->Initialize(nullptr))
-				&& SUCCEEDED(frame->WriteSource(source, nullptr))
-				&& SUCCEEDED(frame->Commit())
-				&& SUCCEEDED(encoder->Commit());
-			Release(frame);
-			Release(encoder);
-			Release(stream);
-			Release(source);
-			// The decoder holds the original file open, so it must be gone before the file is replaced.
-			Release(decoder);
-			Release(factory);
-			if (ok) { ok = MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE; }
-			if (!ok) { DeleteFileW(temporary.c_str()); }
-			if (uninitialize) { CoUninitialize(); }
-			return ok;
-		}
-
 		using WriteBitmapFn = std::int32_t*(__fastcall*)(void* writer, void* unused, std::int32_t* status, const char* fileName, void* description, void* palette);
 		WriteBitmapFn originalWriteBitmap = nullptr;
 		std::int32_t* __fastcall WriteBitmapDetour(void* writer, void* unused, std::int32_t* status, const char* fileName, void* description, void* palette) {
 			std::int32_t* result = originalWriteBitmap(writer, unused, status, fileName, description, palette);
-			// Only the screenshots are renamed to .PNG; any other bitmap the game writes is left as it is.
+			// Only the screenshots are renamed to .PNG; any other bitmap the game writes is left as it is. The PNG is made off
+			// the game's thread: in the renderer process when there is one, else on a thread of its own here (PictureFiles.h);
+			// either logs "Screenshot saved" when done.
 			if (fileName && *status >= 0 && EndsWithPng(fileName)) {
-				if (ConvertToPng(Widen(fileName))) { Logger::Info(std::string("Screenshot saved: ") + fileName); }
-				else { Logger::Warning(std::string("Screenshot could not be converted to PNG and was left as a bitmap: ") + fileName); }
+				// A full path: the renderer process has a folder of its own.
+				std::error_code error;
+				std::wstring path = std::filesystem::absolute(Widen(fileName), error).wstring();
+				if (error) path = Widen(fileName);
+				if (!Render::Layer::ConvertPictureElsewhere(path, "Screenshot")) Render::ConvertToPngLater(path, "Screenshot");
 			}
 			return result;
 		}

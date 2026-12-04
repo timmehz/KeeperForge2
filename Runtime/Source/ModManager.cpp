@@ -1,8 +1,16 @@
 #include "ModManager.h"
 #include "ConfigFile.h"
 #include "CreatureRegistry.h"
+#include "ModContentFile.h"
+#include "ModMeshes.h"
+#include "ModTexts.h"
+#include "ObjectRegistry.h"
+#include "TrapRegistry.h"
+#include "RoomRegistry.h"
 #include "ModApiHost.h"
 #include "ModContent.h"
+#include "CreatureSpells.h"
+#include "EffectRegistry.h"
 #include "Logger.h"
 #include "Paths.h"
 #include <algorithm>
@@ -55,6 +63,7 @@ namespace KeeperForge2 {
 		}
 	};
 	std::vector<std::unique_ptr<ModManager::LoadedMod>> ModManager::mods;
+	std::size_t ModManager::noCodeMods = 0;
 
 	bool ModManager::Initialize() {
 		if (initialized) return true;
@@ -69,11 +78,12 @@ namespace KeeperForge2 {
 			if (*it && (*it)->mod) (*it)->mod->Shutdown();
 		}
 		while (!mods.empty()) mods.pop_back();
+		noCodeMods = 0;
 		initialized = false;
 		Logger::Debug("ModManager shutdown.");
 	}
 	bool ModManager::IsInitialized() { return initialized; }
-	std::size_t ModManager::GetModCount() { return mods.size(); }
+	std::size_t ModManager::GetModCount() { return mods.size() + noCodeMods; }
 
 	bool ModManager::Start(std::unique_ptr<LoadedMod> loaded) {
 		IMod& mod = *loaded->mod;
@@ -87,6 +97,10 @@ namespace KeeperForge2 {
 		// Content (creature types...), in load order so every machine gives the same ids.
 		if (const auto registerContent = reinterpret_cast<RegisterContentFn>(GetProcAddress(loaded->module, RegisterContentExport))) {
 			CreatureRegistry::SetCurrentMod(mod.GetName());
+			RoomRegistry::SetCurrentMod(mod.GetName());
+			ObjectRegistry::SetCurrentMod(mod.GetName());
+			TrapRegistry::SetCurrentMod(mod.GetName());
+			EffectRegistry::SetCurrentMod(mod.GetName());
 			registerContent(CreatureRegistry::Content());
 		}
 		mods.push_back(std::move(loaded));
@@ -158,6 +172,21 @@ namespace KeeperForge2 {
 				Logger::Info(about + ".");
 				Start(std::move(loaded));
 			}
+			// The folder's content.yml (rooms and creature types made with no code), after its DLLs, in the same order everywhere.
+			ModContentFile::Apply(folder / ModContentFile::FileName, folder.filename().string());
+			// A mod with no code: its content.yml, or only its files (ModData).
+			if (dlls.empty() && (fs::is_regular_file(folder / ModContentFile::FileName, error) || fs::is_directory(folder / "data", error))) {
+				++noCodeMods;
+				Logger::Info("Mods: loaded " + folder.filename().string() + " (no code).");
+			}
 		}
+		// Every mod has registered: the added rooms get their behavior, and the mods' texts (room names...) their lookup.
+		RoomRegistry::InstallBehavior();
+		TrapRegistry::Install();
+		CreatureSpells::Install();
+		EffectRegistry::Install();
+		ModTexts::Install();
+		// The meshes mods add parts to, before the game lists its mesh files.
+		ModMeshes::Build();
 	}
 }

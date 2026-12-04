@@ -111,7 +111,8 @@ namespace KeeperForge2 {
 			clipped = false;
 		}
 		void KeepPointerInWindow(HWND window) {
-			if (GetForegroundWindow() != window || IsIconic(window)) return LetPointerGo();
+			// Windowed, the pointer has to reach the frame to move and size the window (edge scrolling is off there).
+			if (GetForegroundWindow() != window || IsIconic(window) || Renderer::IsWindowed()) return LetPointerGo();
 			RECT client{};
 			if (!GetClientRect(window, &client)) return;
 			MapWindowPoints(window, nullptr, reinterpret_cast<POINT*>(&client), 2);

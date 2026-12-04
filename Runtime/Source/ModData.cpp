@@ -1,9 +1,15 @@
 #include "ModData.h"
 #include "CreatureRegistry.h"
+#include "RoomRegistry.h"
 #include "CustomCampaign.h"
+#include "ModMeshes.h"
+#include "ModPictures.h"
+#include "ObjectRegistry.h"
+#include "TrapRegistry.h"
 #include "Config.h"
 #include "GameAddresses.h"
 #include "HookManager.h"
+#include "EffectRegistry.h"
 #include "Logger.h"
 #include "Memory.h"
 #include "Paths.h"
@@ -115,7 +121,11 @@ namespace KeeperForge2 {
 		void AddSources(std::uint8_t* resources) {
 			std::size_t added = 0;
 			std::vector<std::string> names;
-			for (const auto& source : Sources()) {
+			auto sources = Sources();
+			// Last, so it is searched first: the meshes mods added parts to, made from what the folders before it hold.
+			if (const auto meshes = ModMeshes::DataFolder(); !meshes.empty()) sources.push_back({ meshes, "meshes mods added to" });
+			if (const auto pictures = ModPictures::DataFolder(); !pictures.empty()) sources.push_back({ pictures, "pictures mods changed" });
+			for (const auto& source : sources) {
 				std::size_t kinds = 0;
 				for (const auto& kind : Kinds) {
 					std::error_code error;
@@ -198,6 +208,26 @@ namespace KeeperForge2 {
 					const auto text = merged.string();
 					return originalOpenByPath(status, file, text.c_str(), access);
 				}
+				// Rooms added by mods: the shared room and terrain lists with them added.
+				if (const auto merged = RoomRegistry::ListFor(rest); !merged.empty()) {
+					const auto text = merged.string();
+					return originalOpenByPath(status, file, text.c_str(), access);
+				}
+				// Object types added by mods.
+				if (const auto merged = ObjectRegistry::ListFor(rest); !merged.empty()) {
+					const auto text = merged.string();
+					return originalOpenByPath(status, file, text.c_str(), access);
+				}
+				// Creature spells, shots, effects and effect elements added by mods.
+				if (const auto merged = EffectRegistry::ListFor(rest); !merged.empty()) {
+					const auto text = merged.string();
+					return originalOpenByPath(status, file, text.c_str(), access);
+				}
+				// Trap types added by mods.
+				if (const auto merged = TrapRegistry::ListFor(rest); !merged.empty()) {
+					const auto text = merged.string();
+					return originalOpenByPath(status, file, text.c_str(), access);
+				}
 			}
 			fs::path source = path;
 			if (const auto candidate = rest.empty() ? fs::path{} : FromSources(rest); !candidate.empty()) {
@@ -211,6 +241,14 @@ namespace KeeperForge2 {
 			if (const auto campaignFile = CustomCampaign::LevelFileFor(source); !campaignFile.empty()) source = campaignFile;
 			// A level's own creature list (wherever the level is, KeeperForge2\maps included): with the mods' types added.
 			if (const auto levelList = CreatureRegistry::LevelListFor(source); !levelList.empty()) source = levelList;
+			// A level's Globals.kld (every shared list in one file): with the mods' rooms added too.
+			if (const auto levelRooms = RoomRegistry::LevelListFor(source); !levelRooms.empty()) source = levelRooms;
+			// And its own object list (an "...Objects.kld", or that Globals.kld): with the mods' object types.
+			if (const auto levelObjects = ObjectRegistry::LevelListFor(source); !levelObjects.empty()) source = levelObjects;
+			// The same for its trap list.
+			if (const auto levelTraps = TrapRegistry::LevelListFor(source); !levelTraps.empty()) source = levelTraps;
+			// And its creature spells and shots.
+			if (const auto levelEffects = EffectRegistry::LevelListFor(source); !levelEffects.empty()) source = levelEffects;
 			if (source == fs::path(path)) return originalOpenByPath(status, file, path, access);
 			const auto text = source.string();
 			return originalOpenByPath(status, file, text.c_str(), access);

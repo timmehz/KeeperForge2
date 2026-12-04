@@ -57,6 +57,33 @@ is from our export of DKII-DX.exe unless tagged otherwise.
   (+ 0x5D6 not 0), it has a bed and sleep left; it walks to the bed's room with arrival state 0x51. If it cannot get
   there, its keeper gets event 0x2B.
 
+## Hunger
+- [verified] The creature tick (around 0x48A026) runs the creature's think (0x476FC0 on its state block, creature +
+  0x24E) only when + 0x3E6 bit 0x80 (possessed) is clear, so a possessed creature's hunger was frozen. The think calls the
+  hunger step (0x477C20) only for non-workers (data flags + 0x686 bit 1 clear) and keeper-owned creatures (not the Good or
+  neutral player).
+- [verified] The hunger step: every data + 0x5CE turns (32 bit) since state block + 0x48 (creature + 0x296), hunger
+  (creature + 0x29A) grows by the type's rate (data + 0x66D, a byte), at levels above 1 times the global settings'
+  table at + 0x171 (16 bit by level, percent) / 100; it is not grown in states whose state table entry (0x6DA8C6, 0x19
+  bytes a state) has flag 8 in its third byte. Once hunger reaches one step the creature looks for food (0x4633D0) every
+  4 turns at most. 0x477AD0 takes hunger away (eating).
+- There is no game message for hunger: the game's own names for these are only HungerNeed and LastAttemptedHunger (a
+  debug print).
+- KeeperForge2 (PossessionActions): each turn, every player's possessed creature (not a worker) gets the hunger step's
+  growth as above (not the eating decision, which runs again once possession ends). The player possessing it gets a chat
+  line "Hunger: ..." each time it grows a step (getting hungry, hungry, starving with the meals missed) [unverified in
+  game; whether the chat shows while possessing too].
+
+- [verified] The same step (0x477C20) also makes the creature tired: when data + 0x5D2 turns (its waking time) have
+  passed since its last sleep (state block + 0x54, creature + 0x2A2), sleep left (creature + 0x2A6) is set to the sleep
+  length (data + 0x5D6) and the last sleep to now (not in states whose table entry has flag 0x10). PossessionActions
+  does that too for a possessed creature.
+- On screen (our renderers: DirectX 11/12, Vulkan): while this machine's player possesses a creature, two bars at the
+  bottom left, each with a small icon of our own: hunger (a drumstick; full at three missed meals, green to red) and
+  sleep (Zz; fills while it is awake, full and purple once it is due a sleep). Renderer::SetOverlay draws them over
+  the finished frame. [unverified in game]
+- Eating a chicken while possessed logs hunger before and after (log_level debug), to check it goes down.
+
 ## Leaving a creature
 - [verified] 0x514590 (thiscall (world, action), ret 4) is the action handler for leaving: it reads only the action's
   player tag. For a creature it lets go of a creature hypnotised through it, plays a sound, clears the possessed flag

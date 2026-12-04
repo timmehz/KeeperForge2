@@ -17,6 +17,9 @@ namespace KeeperForge2 {
 			static std::string NotifyCommand(std::string_view type, std::string_view message);
 			// A notice shown only on this machine (like one received; nothing is sent).
 			static void ShowLocal(bool alert, std::string_view message);
+			// A game hint for this machine's player in the chat, "<label>: <message>" in white (not printed in the console):
+			// for things only this player should see, such as their possessed creature's hunger.
+			static void ShowHint(std::wstring_view label, std::string_view message);
 			struct Notice {
 				bool alert = false;
 				// "SYSTEM" or "ALERT".

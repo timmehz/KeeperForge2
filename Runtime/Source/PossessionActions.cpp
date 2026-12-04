@@ -3,6 +3,9 @@
 #include "HookManager.h"
 #include "Logger.h"
 #include "Memory.h"
+#include "Notices.h"
+#include "Renderer.h"
+#include "RoomRegistry.h"
 #include "SessionOptions.h"
 #include <algorithm>
 #include <cstdint>
@@ -51,6 +54,7 @@ namespace KeeperForge2 {
 		// A Prison door held open for followers on their way in, at most this long.
 		// Loops over the game's lists stop here, in case a list is broken.
 		constexpr int ListLimit = 4096;
+		bool installed = false;
 
 		using PossessedActionFn = std::int32_t(__fastcall*)(std::uint8_t* world, void* unused, std::uint32_t* action);
 		using MeleeReadyFn = std::int32_t(__fastcall*)(std::uint8_t* creature, void* unused, std::uint8_t* data);
@@ -399,11 +403,11 @@ namespace KeeperForge2 {
 		// The Prison a door belongs to: the room on its tile, else one of the keeper's Prisons that holds it.
 		std::uint8_t* PrisonOfDoor(std::uint8_t* world, std::uint8_t* door, const std::uint8_t* keeper) {
 			auto* room = RoomAt(world, door);
-			if (room != nullptr && room[Offset::RoomType] == Game::Room::Prison && RoomHolds(room, door)) return room;
+			if (room != nullptr && RoomRegistry::BehavesAs(room[Offset::RoomType]) == Game::Room::Prison && RoomHolds(room, door)) return room;
 			if (keeper == nullptr) return nullptr;
 			int guard = 0;
 			for (room = Thing(Load<std::uint16_t>(keeper, Offset::PlayerFirstRoom)); room != nullptr && guard < ListLimit; room = Thing(Load<std::uint16_t>(room, Offset::RoomNextOwned)), ++guard) {
-				if (room[Offset::RoomType] == Game::Room::Prison && RoomHolds(room, door)) return room;
+				if (RoomRegistry::BehavesAs(room[Offset::RoomType]) == Game::Room::Prison && RoomHolds(room, door)) return room;
 			}
 			return nullptr;
 		}
@@ -485,7 +489,7 @@ namespace KeeperForge2 {
 			auto* room = Thing(visit.room);
 			const auto* player = Thing(visit.player);
 			auto* leader = Thing(visit.leader);
-			if (room == nullptr || room[Offset::RoomType] != Game::Room::Prison || player == nullptr || !IsCreature(leader)) {
+			if (room == nullptr || RoomRegistry::BehavesAs(room[Offset::RoomType]) != Game::Room::Prison || player == nullptr || !IsCreature(leader)) {
 				VisitOver(visit, "the room, keeper or creature is gone");
 				return false;
 			}
@@ -523,7 +527,7 @@ namespace KeeperForge2 {
 				auto& walker = prisonWalkers[i];
 				auto* creature = Same(walker.tag, walker.creature);
 				auto* room = Thing(walker.room);
-				bool done = creature == nullptr || room == nullptr || room[Offset::RoomType] != Game::Room::Prison;
+				bool done = creature == nullptr || room == nullptr || RoomRegistry::BehavesAs(room[Offset::RoomType]) != Game::Room::Prison;
 				if (!done && (Load<std::uint32_t>(creature, Offset::CreatureFlags) & (FlagInHand | FlagPossessed)) != 0) done = true;
 				if (!done && (Near(creature, walker.spotX, walker.spotY, TouchReach) || TouchesDoorway(creature, room))) {
 					MakePrisoner(world, creature, room);
@@ -603,7 +607,7 @@ namespace KeeperForge2 {
 		void StepAcrossPitEdge(std::uint8_t* world, std::uint8_t* player, std::uint8_t* leader, std::uint32_t turn) {
 			auto& step = StepOf(TagOf(player));
 			auto* room = RoomAt(world, leader);
-			if (room == nullptr || room[Offset::RoomType] != Game::Room::Combat_Pit || Load<std::uint16_t>(room, Offset::RoomOwner) != Load<std::uint16_t>(leader, Offset::CreatureOwner)
+			if (room == nullptr || RoomRegistry::BehavesAs(room[Offset::RoomType]) != Game::Room::Combat_Pit || Load<std::uint16_t>(room, Offset::RoomOwner) != Load<std::uint16_t>(leader, Offset::CreatureOwner)
 				|| OnInnerTile(world, leader, room)) {
 				step.turns = 0;
 				return;
@@ -641,7 +645,7 @@ namespace KeeperForge2 {
 				auto& walker = pitWalkers[i];
 				auto* creature = Same(walker.tag, walker.creature);
 				auto* room = Thing(walker.room);
-				bool done = creature == nullptr || room == nullptr || room[Offset::RoomType] != Game::Room::Combat_Pit;
+				bool done = creature == nullptr || room == nullptr || RoomRegistry::BehavesAs(room[Offset::RoomType]) != Game::Room::Combat_Pit;
 				if (!done && (Load<std::uint32_t>(creature, Offset::CreatureFlags) & (FlagInHand | FlagPossessed)) != 0) done = true;
 				if (!done && (Near(creature, walker.spotX, walker.spotY, TouchReach) || RoomAt(world, creature) == room)) {
 					EnterPit(world, creature, room, nullptr);
@@ -744,7 +748,7 @@ namespace KeeperForge2 {
 			std::int64_t bestDistance = 0;
 			int guard = 0;
 			for (auto* room = Thing(Load<std::uint16_t>(keeper, Offset::PlayerFirstRoom)); room != nullptr && guard < ListLimit; room = Thing(Load<std::uint16_t>(room, Offset::RoomNextOwned)), ++guard) {
-				if (room[Offset::RoomType] != Game::Room::Prison) continue;
+				if (RoomRegistry::BehavesAs(room[Offset::RoomType]) != Game::Room::Prison) continue;
 				int inner = 0;
 				for (auto* thing = Thing(Load<std::uint16_t>(room, Offset::RoomFirstThing)); thing != nullptr && inner < ListLimit; thing = Thing(Load<std::uint16_t>(thing, Offset::ThingNextInRoom)), ++inner) {
 					if (!IsKind(thing, KindObject)) continue;
@@ -800,7 +804,7 @@ namespace KeeperForge2 {
 			std::int32_t bestOff = 0;
 			int guard = 0;
 			for (auto* room = Thing(Load<std::uint16_t>(keeper, Offset::PlayerFirstRoom)); room != nullptr && guard < ListLimit; room = Thing(Load<std::uint16_t>(room, Offset::RoomNextOwned)), ++guard) {
-				if (room[Offset::RoomType] != Game::Room::Training_Room) continue;
+				if (RoomRegistry::BehavesAs(room[Offset::RoomType]) != Game::Room::Training_Room) continue;
 				int inner = 0;
 				for (auto* thing = Thing(Load<std::uint16_t>(room, Offset::RoomFirstThing)); thing != nullptr && inner < ListLimit; thing = Thing(Load<std::uint16_t>(thing, Offset::ThingNextInRoom)), ++inner) {
 					if (!IsKind(thing, KindObject) || thing[Offset::ObjectType] != ObjectTrainingTarget) continue;
@@ -845,7 +849,10 @@ namespace KeeperForge2 {
 			if (type == ObjectChicken) {
 				// The game eats a chicken only when hungry (or a Bile Demon); otherwise the chicken just hops.
 				if (Load<std::int32_t>(creature, Offset::CreatureHunger) == 0 && creature[Offset::CreatureType] != Game::Creature::Bile_Demon) Store<std::int32_t>(creature, Offset::CreatureHunger, 1);
-				return originalPossessedAttack(world, unused, action);
+				const auto hungerBefore = Load<std::int32_t>(creature, Offset::CreatureHunger);
+				const auto result = originalPossessedAttack(world, unused, action);
+				Logger::Debug("Possession: creature " + std::to_string(TagOf(creature)) + " ate at chicken " + std::to_string(targetTag) + ": hunger " + std::to_string(hungerBefore) + " -> " + std::to_string(Load<std::int32_t>(creature, Offset::CreatureHunger)) + ".");
+				return result;
 			}
 			if (type == ObjectTrainingDummy || type == ObjectTrainingTarget) {
 				const auto result = originalPossessedAttack(world, unused, action);
@@ -868,7 +875,116 @@ namespace KeeperForge2 {
 			return originalPossessedAttack(world, unused, action);
 		}
 
+		// ---- Hunger while possessed. The creature tick skips the creature's whole think while it is possessed (+ 0x3E6
+		// bit 0x80, at 0x48A026), and with it the hunger step (0x477C20), so a possessed creature never got hungrier. Its
+		// growth is done here as the game does it, for every player's possessed creature (simulation: every machine alike).
+		// Only the growth: the decision to go and eat stays with the game, once possession ends.
+		constexpr std::uint8_t DataFlagWorker = 0x1;
+		// The hunger steps last told to this machine's player, by creature tag (shown again only when it grows a step).
+		std::vector<std::pair<std::uint16_t, std::uint32_t>> hungerShown;
+		std::uint32_t HungerRate(const std::uint8_t* creature, const std::uint8_t* data) {
+			const std::uint32_t base = data[Offset::CreatureDataHungerRate];
+			const auto level = creature[Offset::CreatureLevel];
+			if (level == 1) return base;
+			const auto* settings = Memory::Read<const std::uint8_t*>(Game::Resolve(Address::GlobalSettingsPointer));
+			if (settings == nullptr) return 0;
+			const std::int32_t scaled = static_cast<std::int32_t>(Load<std::int16_t>(settings, Offset::SettingsLevelHungerPercent + level * 2u)) * static_cast<std::int32_t>(base) / 100;
+			return scaled > 0 ? static_cast<std::uint32_t>(scaled) : 0;
+		}
+		void ShowHunger(std::uint16_t tag, std::uint32_t hunger, std::uint32_t rate) {
+			const std::uint32_t steps = rate != 0 ? hunger / rate : 0;
+			auto found = std::ranges::find_if(hungerShown, [tag](const auto& each) { return each.first == tag; });
+			if (found == hungerShown.end()) found = hungerShown.insert(hungerShown.end(), { tag, 0 });
+			if (steps <= found->second) {
+				found->second = steps;
+				return;
+			}
+			found->second = steps;
+			std::string text;
+			if (steps == 1) text = "Your creature is getting hungry.";
+			else if (steps < 4) text = "Your creature is hungry (" + std::to_string(steps) + " meals missed).";
+			else text = "Your creature is starving (" + std::to_string(steps) + " meals missed). Feed it a chicken or let it go to eat.";
+			Notices::ShowHint(L"Hunger", text);
+		}
+		void TickPossessedHunger(std::uint8_t* world, std::uint32_t turn) {
+			const auto localTag = Load<std::uint16_t>(world, Offset::WorldLocalPlayerTag);
+			int guard = 0;
+			for (auto* player = Thing(Load<std::uint16_t>(world, Offset::WorldPlayers)); player != nullptr && guard < ListLimit; player = Thing(Load<std::uint16_t>(player, Offset::PlayerNext)), ++guard) {
+				auto* creature = Thing(Load<std::uint16_t>(player, Offset::PlayerPossessed));
+				if (!IsCreature(creature) || (Load<std::uint32_t>(creature, Offset::CreatureFlags) & FlagPossessed) == 0) continue;
+				const auto* data = Load<const std::uint8_t*>(creature, Offset::CreatureData);
+				if (data == nullptr || (data[Offset::CreatureDataFlags] & DataFlagWorker) != 0) continue;
+				const auto rate = HungerRate(creature, data);
+				if (rate == 0) continue;
+				const auto period = Load<std::uint32_t>(data, Offset::CreatureDataHungerPeriod);
+				const auto last = Load<std::uint32_t>(creature, Offset::CreatureLastHungerTurn);
+				if (last + period <= turn) {
+					Store<std::uint32_t>(creature, Offset::CreatureLastHungerTurn, turn);
+					Store<std::uint32_t>(creature, Offset::CreatureHunger, Load<std::uint32_t>(creature, Offset::CreatureHunger) + rate);
+					Logger::Debug("Possession: creature " + std::to_string(TagOf(creature)) + " got hungrier: " + std::to_string(Load<std::uint32_t>(creature, Offset::CreatureHunger)) + " (a step is " + std::to_string(rate) + ").");
+				}
+				// Shown only to the player possessing it (drawing, not simulation).
+				if (Load<std::uint16_t>(player, Offset::PlayerTag) == localTag) ShowHunger(TagOf(creature), Load<std::uint32_t>(creature, Offset::CreatureHunger), rate);
+			}
+		}
+		// Tiredness, the same step's second half: after the type's waking time since its last sleep, the creature is due a
+		// sleep of its type's length (sleep left), which it takes in its bed once possession ends.
+		void TickPossessedTiredness(std::uint8_t* world, std::uint32_t turn) {
+			int guard = 0;
+			for (auto* player = Thing(Load<std::uint16_t>(world, Offset::WorldPlayers)); player != nullptr && guard < ListLimit; player = Thing(Load<std::uint16_t>(player, Offset::PlayerNext)), ++guard) {
+				auto* creature = Thing(Load<std::uint16_t>(player, Offset::PlayerPossessed));
+				if (!IsCreature(creature) || (Load<std::uint32_t>(creature, Offset::CreatureFlags) & FlagPossessed) == 0) continue;
+				const auto* data = Load<const std::uint8_t*>(creature, Offset::CreatureData);
+				if (data == nullptr || Load<std::int32_t>(data, Offset::CreatureDataSleepLength) == 0) continue;
+				const auto awake = Load<std::uint32_t>(data, Offset::CreatureDataAwakeTime);
+				if (Load<std::uint32_t>(creature, Offset::CreatureLastSleepTurn) + awake > turn) continue;
+				Store<std::int32_t>(creature, Offset::CreatureSleepLeft, Load<std::int32_t>(data, Offset::CreatureDataSleepLength));
+				Store<std::uint32_t>(creature, Offset::CreatureLastSleepTurn, turn);
+				Logger::Debug("Possession: creature " + std::to_string(TagOf(creature)) + " is now tired (sleep left " + std::to_string(Load<std::int32_t>(creature, Offset::CreatureSleepLeft)) + ").");
+			}
+		}
+
+		// ---- The on-screen bars while possessing (Renderer::SetOverlay; our renderers): hunger and tiredness of this
+		// machine's possessed creature. Read only, at drawing.
+		constexpr float HungerBarSteps = 3.0f;
+		std::uint32_t Mix(std::uint32_t from, std::uint32_t to, float t) {
+			t = std::clamp(t, 0.0f, 1.0f);
+			std::uint32_t out = 0xFF000000u;
+			for (int shift = 0; shift < 24; shift += 8) {
+				const float a = static_cast<float>((from >> shift) & 0xFF);
+				const float b = static_cast<float>((to >> shift) & 0xFF);
+				out |= static_cast<std::uint32_t>(a + (b - a) * t) << shift;
+			}
+			return out;
+		}
+		std::size_t PossessionBars(Renderer::OverlayBar* bars, std::size_t max) {
+			auto* world = Memory::Read<std::uint8_t*>(Game::Resolve(Address::WorldPointer));
+			if (!installed || world == nullptr || max < 2) return 0;
+			auto* player = Thing(Load<std::uint16_t>(world, Offset::WorldLocalPlayerTag));
+			auto* creature = player != nullptr ? Thing(Load<std::uint16_t>(player, Offset::PlayerPossessed)) : nullptr;
+			if (!IsCreature(creature) || (Load<std::uint32_t>(creature, Offset::CreatureFlags) & FlagPossessed) == 0) return 0;
+			const auto* data = Load<const std::uint8_t*>(creature, Offset::CreatureData);
+			if (data == nullptr) return 0;
+			std::size_t count = 0;
+			// Hunger: full after a few missed meals; green while fed, red when starving.
+			const auto rate = HungerRate(creature, data);
+			if (rate != 0 && (data[Offset::CreatureDataFlags] & DataFlagWorker) == 0) {
+				const float fill = static_cast<float>(Load<std::uint32_t>(creature, Offset::CreatureHunger)) / (static_cast<float>(rate) * HungerBarSteps);
+				bars[count++] = { 1, fill, fill < 0.34f ? Mix(0xFF4CC04Cu, 0xFFE0B020u, fill * 3.0f) : Mix(0xFFE0B020u, 0xFFE03020u, (fill - 0.34f) * 1.5f) };
+			}
+			// Sleep: fills while awake; full and purple once it is due a sleep.
+			if (Load<std::int32_t>(data, Offset::CreatureDataSleepLength) != 0) {
+				const auto awake = Load<std::uint32_t>(data, Offset::CreatureDataAwakeTime);
+				const bool tired = Load<std::int32_t>(creature, Offset::CreatureSleepLeft) > 0;
+				const auto since = GameTurn(world) - Load<std::uint32_t>(creature, Offset::CreatureLastSleepTurn);
+				const float fill = tired ? 1.0f : awake != 0 ? static_cast<float>(since) / static_cast<float>(awake) : 0.0f;
+				bars[count++] = { 2, fill, tired ? 0xFFA060E0u : Mix(0xFF60A0E0u, 0xFF8070E0u, fill) };
+			}
+			return count;
+		}
+
 		void OnLevelStart() {
+			hungerShown.clear();
 			prisonVisits.clear();
 			pitFighters.clear();
 			pitWalkers.clear();
@@ -878,7 +994,6 @@ namespace KeeperForge2 {
 			rewardedShots.clear();
 			trainingHits.clear();
 		}
-		bool installed = false;
 
 		struct Expected {
 			std::uintptr_t address;
@@ -949,6 +1064,7 @@ namespace KeeperForge2 {
 		if (!InstallRangedTraining()) Logger::Warning("Possession actions: unexpected game code, ranged shots at a Training Target give no experience.");
 		SessionOptions::OnLevelStart(&OnLevelStart);
 		installed = true;
+		Renderer::SetOverlay(&PossessionBars);
 		Logger::Debug("Possession actions: training hits, bed, chickens, Prison door and Combat Pit are on.");
 	}
 
@@ -962,5 +1078,7 @@ namespace KeeperForge2 {
 		TickPrisonWalkers(world, turn);
 		TickPits(world, turn);
 		CheckNewPrisoners(turn);
+		TickPossessedHunger(world, turn);
+		TickPossessedTiredness(world, turn);
 	}
 }

@@ -147,6 +147,12 @@ namespace KeeperForge2 {
 		Take("local-" + std::to_string(count), alert, message, SteamMultiplayer::MySteamId());
 	}
 
+	void Notices::ShowHint(std::wstring_view label, std::string_view message) {
+		std::lock_guard lock(noticesMutex);
+		// A hint is only worth showing now: dropped if no chat shows it within 10 s.
+		waiting.push_back({ Notices::Notice{ false, std::wstring(label), Wide(message) }, GetTickCount64() + 10 * 1000 });
+	}
+
 	std::optional<Notices::Notice> Notices::Next() {
 		std::lock_guard lock(noticesMutex);
 		const ULONGLONG now = GetTickCount64();

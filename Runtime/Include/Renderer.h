@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 namespace KeeperForge2 {
 	// Chooses what draws the game: the original Direct3D (through patch.dll), or DirectX 11, DirectX 12 or Vulkan
@@ -16,6 +17,8 @@ namespace KeeperForge2 {
 			// True once Install has pointed the game at our DirectDraw, before the game has made it (IsActive turns true
 			// only then). Our DirectDraw is what watches the game's window (its messages), so this is known early.
 			static bool IsChosen();
+			// window_mode: windowed (a framed window the player moves and resizes).
+			static bool IsWindowed();
 			// Videos: stretch the picture over the whole window instead of keeping its shape.
 			static void SetStretch(bool stretch);
 			// Videos: where the film is on the screen (in screen pixels) and the film's own shape (width / height).
@@ -31,6 +34,16 @@ namespace KeeperForge2 {
 			// While set, only the film's area of the screen is shown, scaled to the window (whole window when
 			// stretching, else in the film's shape). nullptr when the video ends.
 			static void SetVideoArea(VideoAreaFn area);
+			// Bars drawn over the game (our renderers only), on the left above the map, the first lowest: what a possessed creature
+			// needs (hunger, sleep). icon: 1 hunger (a drumstick), 2 sleep (Zz); fill 0 to 1; color 0xAARRGGBB.
+			struct OverlayBar {
+				std::uint8_t icon;
+				float fill;
+				std::uint32_t color;
+			};
+			// Asked each time a game frame is shown: fills up to max bars and returns how many (0 for none).
+			using OverlayFn = std::size_t(*)(OverlayBar* bars, std::size_t max);
+			static void SetOverlay(OverlayFn overlay);
 			// A point in the window's client area to the same point on the game's screen, whatever draws the game.
 			static void WindowPointToScreen(void* window, std::int32_t screenWidth, std::int32_t screenHeight, std::int32_t& x, std::int32_t& y);
 	};

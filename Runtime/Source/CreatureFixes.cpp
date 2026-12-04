@@ -5,8 +5,10 @@
 #include "Logger.h"
 #include "Memory.h"
 #include <array>
+#include <cstdlib>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace KeeperForge2 {
@@ -283,6 +285,114 @@ namespace KeeperForge2 {
 			}
 			return most > 0 ? most : DefaultPoolNumber;
 		}
+		// ---- Creatures with no bed never get tired (docs/game/creature-behavior.md). A type with no bed object (creature data
+		// + 0x771, the Lair Object) can never sleep, but the five royals (Prince Tristran, King Reginald, Prince Felix, Lord of
+		// the Land, Prince Balder) and Jack still have a sleep length: they grew tired, could never sleep it off, and stayed
+		// tired until they left. Such a type's sleep length is made 0, as the stock data does for the Imp, Skeleton and
+		// Horny: the tiredness step (0x477C20) and the trip to bed (0x46F440) both skip a type with sleep length 0. Their
+		// "no lair" anger was never the cause: the game adds it (0x478B80, kind 2) only to types that have a bed object (the mood step 0x478D00 checks data + 0x771).
+		// Checked before every world tick, so a new level and a loaded game are both covered from their first turn; every
+		// machine does the same on the same turn.
+		bool bedlessLogged = false;
+		void KeepBedlessAwake(std::uint8_t* world) {
+			const auto count = WorldMethod<WorldCountFn>(world, Game::Offset::WorldCreatureTypeCount)(world, nullptr);
+			std::string changed;
+			for (std::uint32_t index = 0; index < count; ++index) {
+				const auto type = WorldMethod<WorldTypeAtFn>(world, Game::Offset::WorldCreatureTypeAt)(world, nullptr, index);
+				auto* data = WorldMethod<WorldDataFn>(world, Game::Offset::WorldCreatureData)(world, nullptr, type);
+				if (data == nullptr || data[Game::Offset::CreatureDataLairObject] != 0) continue;
+				auto* sleepLength = reinterpret_cast<std::int32_t*>(data + Game::Offset::CreatureDataSleepLength);
+				if (*sleepLength == 0) continue;
+				*sleepLength = 0;
+				changed += std::string(changed.empty() ? "" : ", ") + std::to_string(type);
+			}
+			if (changed.empty()) return;
+			// Creatures of those types already tired (a loaded game, or a level's first turns): their sleep is cleared.
+			std::uint32_t cleared = 0;
+			for (std::uintptr_t player = Thing(Field<std::uint16_t>(reinterpret_cast<std::uintptr_t>(world), Game::Offset::WorldPlayers)); player != 0;
+				player = Thing(Field<std::uint16_t>(player, Game::Offset::PlayerNext))) {
+				for (std::uintptr_t creature = Thing(Field<std::uint16_t>(player, Game::Offset::PlayerFirstCreature)); creature != 0;
+					creature = Thing(Field<std::uint16_t>(creature, Game::Offset::CreatureNextOwned))) {
+					const auto* data = Field<const std::uint8_t*>(creature, Game::Offset::CreatureData);
+					if (data == nullptr || data[Game::Offset::CreatureDataLairObject] != 0) continue;
+					if (Field<std::int32_t>(creature, Game::Offset::CreatureSleepLeft) == 0) continue;
+					*reinterpret_cast<std::int32_t*>(creature + Game::Offset::CreatureSleepLeft) = 0;
+					++cleared;
+				}
+			}
+			if (!bedlessLogged || cleared != 0) {
+				bedlessLogged = true;
+				Logger::Info("Creature fixes: creature types with no bed (" + changed + ") never get tired now (they could never sleep); "
+					+ std::to_string(cleared) + " tired creature(s) of theirs rested.");
+			}
+		}
+
+		// ---- Gold piles are not obstacles (docs/game/creature-behavior.md). Of the gold objects only Gold Pile 1 (type 3: the
+		// heaps on Treasury tiles and gold dropped on the floor) has the obstacle flag (Objects.kwd), so the pathfinder made
+		// creatures steer round every heap and they got caught on them crossing a Treasury. Gold and Gold Bags never had it.
+		// The flag is cleared in the type's data, before every world tick (cheap once done; a new level loads the data
+		// again), the same on every machine. Imps still pick the gold up as before.
+		bool goldLogged = false;
+		void LetCreaturesThroughGold(std::uint8_t* world) {
+			using ObjectDataFn = std::uint8_t*(__fastcall*)(void* world, void* unused, std::uint32_t type);
+			auto* data = WorldMethod<ObjectDataFn>(world, Game::Offset::WorldObjectData)(world, nullptr, Game::Offset::GoldPileObjectType);
+			if (data == nullptr) return;
+			auto* flags = reinterpret_cast<std::uint32_t*>(data + Game::Offset::ObjectDataFlags);
+			if ((*flags & Game::Offset::ObjectFlagObstacle) == 0) return;
+			*flags &= ~Game::Offset::ObjectFlagObstacle;
+			if (!goldLogged) {
+				goldLogged = true;
+				Logger::Info("Creature fixes: gold piles are no longer obstacles; creatures walk through them.");
+			}
+		}
+
+		// ---- Creatures stuck walking (log_level debug only; nothing is changed): a creature in a walking state that has not
+		// moved a quarter of a tile in StuckTicks world ticks is logged once, with its type, states, tile and owner, so the
+		// cause can be found (seen: creatures pushing into a Hatchery wall instead of eating).
+		struct WalkWatch {
+			std::int32_t x;
+			std::int32_t y;
+			std::uint32_t since;
+			bool logged;
+		};
+		std::unordered_map<std::uintptr_t, WalkWatch> walkWatches;
+		std::uint32_t worldTicks = 0;
+		constexpr std::uint32_t StuckTicks = 80;
+		constexpr std::int32_t StuckDistance = 4096 / 4;
+		bool Walking(std::uint8_t state) { return state == 3 || state == 4 || state == 6 || state == 7; }
+		void WatchStuckWalkers(std::uint8_t* world) {
+			++worldTicks;
+			if (Logger::GetMinimumLevel() > LogLevel::Debug) return;
+			// Every 8 ticks is plenty to see a creature standing still for StuckTicks.
+			if (worldTicks % 8 != 0) return;
+			std::unordered_map<std::uintptr_t, WalkWatch> seen;
+			for (std::uintptr_t player = Thing(Field<std::uint16_t>(reinterpret_cast<std::uintptr_t>(world), Game::Offset::WorldPlayers)); player != 0;
+				player = Thing(Field<std::uint16_t>(player, Game::Offset::PlayerNext))) {
+				for (std::uintptr_t creature = Thing(Field<std::uint16_t>(player, Game::Offset::PlayerFirstCreature)); creature != 0;
+					creature = Thing(Field<std::uint16_t>(creature, Game::Offset::CreatureNextOwned))) {
+					const auto state = Field<std::uint8_t>(creature, Game::Offset::CreatureState);
+					if (!Walking(state)) continue;
+					const auto x = Field<std::int32_t>(creature, Game::Offset::ThingPositionX);
+					const auto y = Field<std::int32_t>(creature, Game::Offset::ThingPositionY);
+					WalkWatch watch{ x, y, worldTicks, false };
+					const auto found = walkWatches.find(creature);
+					if (found != walkWatches.end() && std::abs(found->second.x - x) < StuckDistance && std::abs(found->second.y - y) < StuckDistance) {
+						watch = found->second;
+						if (!watch.logged && worldTicks - watch.since >= StuckTicks) {
+							watch.logged = true;
+							Logger::Debug("Creature fixes: a creature seems stuck walking: type " + std::to_string(Field<std::uint8_t>(creature, Game::Offset::CreatureType))
+								+ ", player " + std::to_string(Field<std::uint8_t>(player, Game::Offset::PlayerNumber)) + ", state " + std::to_string(state)
+								+ ", arriving to state " + std::to_string(Field<std::uint8_t>(creature, Game::Offset::CreatureArrivalState)) + ", at tile "
+								+ std::to_string(x >> 12) + "," + std::to_string(y >> 12) + " (" + std::to_string(x & 0xFFF) + "," + std::to_string(y & 0xFFF)
+								+ " in it), for " + std::to_string(worldTicks - watch.since) + " ticks.");
+						}
+					}
+					seen[creature] = watch;
+				}
+			}
+			walkWatches.swap(seen);
+		}
+
 		bool OwnsType(std::uintptr_t player, std::uint8_t type) {
 			for (std::uintptr_t creature = Thing(Field<std::uint16_t>(player, Game::Offset::PlayerFirstCreature)); creature != 0;
 				creature = Thing(Field<std::uint16_t>(creature, Game::Offset::CreatureNextOwned))) {
@@ -487,7 +597,17 @@ namespace KeeperForge2 {
 		}
 	}
 
+	void CreatureFixes::BeforeWorldTick(std::uint8_t* world) {
+		if (world == nullptr) return;
+		KeepBedlessAwake(world);
+		LetCreaturesThroughGold(world);
+		WatchStuckWalkers(world);
+	}
+
 	void CreatureFixes::OnLevelStart() {
+		bedlessLogged = false;
+		goldLogged = false;
+		walkWatches.clear();
 		poolChecked.fill(false);
 		for (auto& waiting : poolWaiting) waiting.fill(false);
 	}

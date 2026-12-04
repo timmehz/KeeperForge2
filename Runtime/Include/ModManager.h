@@ -10,10 +10,12 @@ namespace KeeperForge2 {
 			static bool Initialize();
 			static void Shutdown();
 			static bool IsInitialized();
+			// The mods in use: those with a DLL, and folders with none that have a content.yml or a data folder.
 			static std::size_t GetModCount();
 		private:
 			struct LoadedMod;
 			static std::vector<std::unique_ptr<LoadedMod>> mods;
+			static std::size_t noCodeMods;
 			static void LoadModFolders();
 			static bool Start(std::unique_ptr<LoadedMod> loaded);
 	};

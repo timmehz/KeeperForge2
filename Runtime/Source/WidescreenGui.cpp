@@ -434,6 +434,51 @@ namespace KeeperForge2 {
 			*targetSize /= scale;
 		}
 
+		// The side panel's open tabs share a width of 1800, which ends at the 4:3 layout's keeper icon. With the Creatures tab open they
+		// share the spare width as well, so it shows as many portraits as fit before the icon at the screen's right edge.
+		constexpr std::int32_t PanelWidth = 1800;
+		constexpr std::int32_t CreaturesTab = 4;
+		constexpr std::int32_t CreaturesWindow = 5;
+		// In the Creatures tab: its buttons at the left, then the portraits, the first one 20 in, 108 wide and 136 apart.
+		constexpr std::int32_t CreatureButtonsWidth = 432;
+		constexpr std::int32_t FirstPortrait = 20;
+		constexpr std::int32_t PortraitWidth = 108;
+		constexpr std::int32_t PortraitStep = 136;
+		// The game makes this many portraits for the tab (its window's 980 x 432 over 128 x 128).
+		constexpr std::int32_t MostPortraits = 25;
+		using GuiWindowByIdFn = std::uint8_t*(__fastcall*)(void* manager, void* unused, std::int32_t id);
+		std::uint8_t* PanelWindow(std::uint8_t* playerInterface, std::int32_t id) {
+			return reinterpret_cast<GuiWindowByIdFn>(Game::Resolve(Game::Address::GuiWindowById))(playerInterface + Game::Offset::InterfaceGuiManager, nullptr, id);
+		}
+		std::int32_t PanelSpareWidth(const std::uint8_t* playerInterface) {
+			const auto* manager = playerInterface + Game::Offset::InterfaceGuiManager;
+			return IsGameManager(manager) ? 2 * static_cast<std::int32_t>(std::lround(SideExtra(ScreenWidth(manager), ScreenHeight(manager)))) : 0;
+		}
+		using PanelWindowsLayoutFn = void(__fastcall*)(std::uint8_t* playerInterface);
+		// In place of the only call of the layout, as the level editor hooks the function itself.
+		void __fastcall LayOutPanelWindows(std::uint8_t* playerInterface) {
+			const auto spare = PanelSpareWidth(playerInterface);
+			const bool creatures = spare > 0 && *reinterpret_cast<const std::int32_t*>(PanelWindow(playerInterface, CreaturesTab) + Game::Offset::WindowShown) == 1;
+			const auto width = PanelWidth + (creatures ? spare : 0);
+			const auto at = Game::Resolve(Game::Address::PanelSharedWidth) + 1;
+			if (Memory::Read<std::int32_t>(at) != width) { Memory::Write<std::int32_t>(at, width); }
+			reinterpret_cast<PanelWindowsLayoutFn>(Game::Resolve(Game::Address::PanelWindowsLayout))(playerInterface);
+		}
+		using PanelButtonsLayoutFn = void(__fastcall*)(std::uint8_t* playerInterface, void* unused, std::int32_t window);
+		PanelButtonsLayoutFn originalPanelButtonsLayout = nullptr;
+		void __fastcall PanelButtonsLayoutDetour(std::uint8_t* playerInterface, void* unused, std::int32_t window) {
+			originalPanelButtonsLayout(playerInterface, unused, window);
+			if (window != CreaturesWindow || PanelSpareWidth(playerInterface) == 0) { return; }
+			// The game counts a column for every 116 but puts them 136 apart: over the 4:3 width that comes out right, over more the
+			// last ones would lie under the keeper icon. The workers' portrait, at the tab's left, counts as one.
+			const auto room = *reinterpret_cast<const std::int32_t*>(PanelWindow(playerInterface, window) + Game::Offset::WindowWidth) - CreatureButtonsWidth
+				- FirstPortrait + (PortraitStep - PortraitWidth);
+			const auto fitting = 1 + (std::clamp)(room / PortraitStep, 0, MostPortraits);
+			auto& columns = *reinterpret_cast<std::int32_t*>(playerInterface + Game::Offset::InterfaceCreatureColumns);
+			columns = (std::min)(columns, fitting);
+			*reinterpret_cast<std::int32_t*>(playerInterface + Game::Offset::InterfaceCreaturesShown) = columns;
+		}
+
 		struct Hook {
 			std::uintptr_t virtualAddress;
 			void* detour;
@@ -546,6 +591,18 @@ namespace KeeperForge2 {
 			|| !HookManager::EnableHook(flyingIconDraw)) {
 			HookManager::RemoveHook(flyingIconDraw);
 			Logger::Warning("Widescreen: could not hook the flying notification icon, it stays at its original size.");
+		}
+		// Also independent: without it the Creatures tab shows ten portraits on any screen. The buttons' hook comes first, as the wider
+		// tab needs it.
+		const auto panelWindows = Game::Resolve(Game::Address::PanelWindowsLayoutCall);
+		const auto panelButtons = Game::Resolve(Game::Address::PanelButtonsLayout);
+		if (!Memory::Matches(panelWindows, { 0xE8, 0x20, 0x03, 0x00, 0x00 }) || !Memory::Matches(panelButtons, { 0x83, 0xEC, 0x3C, 0x53, 0x55, 0x56 })
+			|| !Memory::Matches(Game::Resolve(Game::Address::PanelSharedWidth), { 0xB8, 0x08, 0x07, 0x00, 0x00 })
+			|| !HookManager::CreateHook(panelButtons, reinterpret_cast<void*>(&PanelButtonsLayoutDetour), reinterpret_cast<void**>(&originalPanelButtonsLayout))
+			|| !HookManager::EnableHook(panelButtons)
+			|| !Memory::WriteCall(panelWindows, reinterpret_cast<const void*>(&LayOutPanelWindows))) {
+			HookManager::RemoveHook(panelButtons);
+			Logger::Warning("Widescreen: unexpected side panel code; the Creatures tab shows no more portraits than on a 4:3 screen.");
 		}
 		return true;
 	}

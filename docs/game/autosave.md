@@ -31,6 +31,18 @@ autosave [reference: Flame]. Code: Runtime/Source/Autosave.cpp.
 - A game is running while the player interface's session (0x6CEA10 + 4) is set. The play mode is 0x75AD4B (3 is
   multiplayer). The game turn is 0x517490 (thiscall (world)); turns per second at the world's session (+ 4) + 8.
 
-## Not done yet
-- Flame also adds two buttons to the in-game save window (autosave interval and how many to keep). Here both are only in
-  config.yml for now.
+## The Save window's buttons [written; not built or tested]
+[reference: Flame btn_autosave]
+- The options menu's Save window (0x696C78, id 0x18, 2560x1280 at layout y 180; buttons at 0x694A28: title, list,
+  name, Continue (id 4), Back, then the end entry with id -1) [verified in the export, the same as Flame's layout]
+  gets two more buttons, copies of Continue at Flame's places: x 1280 and 1800, y 100, 400x72. Its button list is
+  copied with them added, and the window points at the copy.
+- "autosave in N min" / "autosave disabled": left click raises (1 to 5 one at a time, then by 5, up to 30), right
+  click lowers to 0 (off). "keep last N autosaves" (shown while autosave is on): 1 to 20. Each change is written to
+  `autosave` / `autosave_keep` in config.yml and used at once; a value above the buttons' range from config.yml stays
+  until lowered.
+- They are drawn as the window's own text buttons (0x428A30) draw: the button's layout box (+ 0x14) to screen pixels
+  (0x52C630 on the interface's GUI manager + 0x10C6), brightness 0xFF with the mouse over it (+ 0x38 and + 0x49 set),
+  else 200, the font copied from 0x741370, into the menu's view (interface + 0x2737) by 0x42CB60 with alignment 0x11
+  (Flame's arguments: not cleared first, uploaded).
+- The frame hook stays in place with autosave off, so the buttons can turn it on.

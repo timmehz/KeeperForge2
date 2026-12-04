@@ -130,7 +130,9 @@ Target: DKII-DX.exe v1.70 with the GOG patch.dll.
   present hook, right before the frame is shown.
 - Screenshots.cpp changes the pattern to ".PNG" (same length), so the
   free-name search looks at PNG files, and after the writer returns it
-  re-encodes that file as PNG with WIC.
+  re-encodes that file as PNG with WIC, off the game's thread: in the
+  renderer process when there is one, else on a thread of its own
+  (RendererCore's PictureFiles; renderer-process.md step 12).
 - Cooldown: after a screenshot is taken, further requests are ignored for 2
   seconds (real clock, UI only), so holding Print Screen does not save one per
   frame. Only with the present hook (the delayed path); untested.

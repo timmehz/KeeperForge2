@@ -1,5 +1,6 @@
 #include "CoopCampaign.h"
 #include "CoopHands.h"
+#include "CreatureFixes.h"
 #include "CustomCampaign.h"
 #include "GameAddresses.h"
 #include "HookManager.h"
@@ -580,6 +581,7 @@ namespace KeeperForge2 {
 		using WorldTickFn = std::uint32_t(__fastcall*)(std::uint8_t* world, void* unused, const std::uint8_t* actions);
 		WorldTickFn originalWorldTick = nullptr;
 		std::uint32_t __fastcall WorldTickDetour(std::uint8_t* world, void* unused, const std::uint8_t* actions) {
+			CreatureFixes::BeforeWorldTick(world);
 			if (LevelEditor::InSession()) {
 				const auto* kept = LevelEditor::BeforeWorldTick(world, actions);
 				const auto held = originalWorldTick(world, unused, kept);
@@ -651,11 +653,16 @@ namespace KeeperForge2 {
 				SendChoices();
 			}
 		}
-		// In the last free byte of the first rows of the creature list: the level, and each part with a mark, as zeros
-		// also mean a list that was never written.
-		constexpr std::uint32_t ChoiceRows = 3;
+		// In the last free byte of creature list rows: row 0 the level, row 4 both parts (the host's in bits 0-1, the other
+		// player's in bits 2-3) with a mark, as zeros also mean a list that was never written. Rows 1 to 4's other free
+		// bytes are ModCheck's; row 4's last one is the one it leaves unused (rows 1 and 2 clashed with it before).
+		constexpr std::uint32_t ChoiceRows = 5;
+		constexpr std::uint32_t PartsRow = 4;
 		constexpr std::size_t ChoiceByte = Game::CreatureListFreeByte + 2;
 		constexpr std::uint8_t ChoiceWritten = 0x80;
+		constexpr std::uint8_t PartBits = 2;
+		constexpr std::uint8_t PartMask = 0x3;
+		static_assert(RoleCount <= PartMask + 1, "each part must fit in its two bits");
 		std::uint8_t* ChoiceRow(const std::uint8_t* frontEnd, std::uint32_t row) {
 			if (Memory::Read<std::uint32_t>(reinterpret_cast<std::uintptr_t>(frontEnd) + Game::Offset::LobbyCreatureCount) < ChoiceRows) return nullptr;
 			return *reinterpret_cast<std::uint8_t* const*>(frontEnd + Game::Offset::LobbyCreatureList) + row * Game::CreatureListEntrySize;
@@ -663,8 +670,7 @@ namespace KeeperForge2 {
 		void WriteChoicesToList(std::uint8_t* frontEnd) {
 			if (ChoiceRow(frontEnd, 0) == nullptr) return;
 			ChoiceRow(frontEnd, 0)[ChoiceByte] = choices.level;
-			ChoiceRow(frontEnd, 1)[ChoiceByte] = static_cast<std::uint8_t>(choices.roles[0] | ChoiceWritten);
-			ChoiceRow(frontEnd, 2)[ChoiceByte] = static_cast<std::uint8_t>(choices.roles[1] | ChoiceWritten);
+			ChoiceRow(frontEnd, PartsRow)[ChoiceByte] = static_cast<std::uint8_t>((choices.roles[0] & PartMask) | (choices.roles[1] & PartMask) << PartBits | ChoiceWritten);
 		}
 		void ReadChoicesFromList(const std::uint8_t* frontEnd) {
 			// The game reads the list back when a game starts, just before the host sends it. The list was written when the
@@ -675,10 +681,12 @@ namespace KeeperForge2 {
 				return;
 			}
 			hostMachine = false;
-			if (ChoiceRow(frontEnd, 0) == nullptr || (ChoiceRow(frontEnd, 1)[ChoiceByte] & ChoiceWritten) == 0) return;
-			const auto role = [](std::uint8_t value) { const auto part = static_cast<std::uint8_t>(value & ~ChoiceWritten); return part < RoleCount ? part : static_cast<std::uint8_t>(RoleShared); };
+			if (ChoiceRow(frontEnd, 0) == nullptr) return;
+			const std::uint8_t parts = ChoiceRow(frontEnd, PartsRow)[ChoiceByte];
+			if ((parts & ChoiceWritten) == 0) return;
+			const auto role = [](std::uint8_t value) { const auto part = static_cast<std::uint8_t>(value & PartMask); return part < RoleCount ? part : static_cast<std::uint8_t>(RoleShared); };
 			choices.level = LevelName(ChoiceRow(frontEnd, 0)[ChoiceByte]) != nullptr ? ChoiceRow(frontEnd, 0)[ChoiceByte] : 0;
-			choices.roles = { role(ChoiceRow(frontEnd, 1)[ChoiceByte]), role(ChoiceRow(frontEnd, 2)[ChoiceByte]) };
+			choices.roles = { role(parts), role(static_cast<std::uint8_t>(parts >> PartBits)) };
 		}
 
 		// Our lobby rows: text the host can click (left: next, right: back). They share a space left free in the lobby.

@@ -161,6 +161,7 @@ it [reference, editor]. Where stock data was checked, it says so.
   the level it comes at. [verified: Warlock's are Warlock Fireball at 1, Warlock Heal Creature at 2, Warlock Firebomb at 8,
   each 2.77 s] Melee: attack +0xF50 (byte; which list it names depends on flag bit 11, not decoded), recharge time +0xEF8 and
   range +0xEEC (fixed), damage +0xF14 (16 bit), shot delay +0xCF9 (fixed), play animation flag bit 29.
+- More than three spells: creature-spells.md.
 - Resistances: four of { type, percent 0 to 100 } at +0xE0C. Types: 1 Melee Blade, 2 Melee Blunt, 3 Melee Body, 4 Fire,
   5 Movement, 6 Lightning, 7 Gas, 8 Projectile, 9 Enhance Other, 10 Enhance Self, 11 Close Combat, 12 Generation, 13 Physical
   Trap, 14 Non-Lethal Trap, 15 Melee Scythe. [verified: Bile Demon has Gas 100] Salamander has a type 16 the editor does not

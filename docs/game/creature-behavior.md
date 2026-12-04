@@ -33,6 +33,23 @@
 - CreatureFixes hooks both. For a creature whose type has no bed object they
   return 0 at once, so it drops the job. [unverified: in game]
 
+## Creatures with no bed never get tired
+- [verified: Creatures.kwd] The bedless types that still sleep are the five royals (Prince Tristran 2, King Reginald 21,
+  Prince Felix 26, Lord Of The Land 29, Prince Balder 31; awake 330 or 360, sleep 8 or 9) and Jack (46; awake 300,
+  sleep 9). The other bedless types already have sleep 0 and awake 32767: Imp, Skeleton, Horny, Unique Skeleton.
+- [verified] The tiredness step (0x477C20) makes a creature tired only when its type's sleep length (data + 0x5D6) is
+  not 0, and the trip to bed (0x46F440) does nothing for such a type either. A tired royal could never sleep it off (it
+  has no bed to make), so it stayed tired. [user: a royal from the Mercenary Portal wanted to leave the dungeon]
+- [verified] "No lair" anger is not the cause: the mood step 0x478D00 adds it (0x478B80, kind 2, amount from data +
+  0x6C1) only to a creature with no bed whose type has a bed object (data + 0x771 not 0). The royals' anger values
+  (record + 0xF28, No Lair 70 to 130) are never used.
+- A dead end: the creature record's anger fields are not at a fixed shift in the in-memory data. The converter
+  (0x568E30) writes to a buffer whose layout differs (Sleep Duration and Lair Object land at different shifts), and data
+  + 0x63A, where such a shift put No Lair, is a distance (a random spread around the creature's position, 0x48E54B).
+- CreatureFixes, before every world tick: any type with no bed object and a sleep length gets sleep length 0 (as the
+  stock data has for the Imp), and creatures of those types that are already tired get their sleep left (creature +
+  0x2A6) cleared; logged once a level. Same on every machine on the same turn. [unverified: in game]
+
 ## Map changes reset walking creatures
 - [verified] 0x4E8D30 (fastcall, player) goes through the player's creatures
   (first at player + 6, next at creature + 0x10, tags into 0x6EE540). For
@@ -116,3 +133,23 @@
   creature needed: the rules were just set), its length put on the game's scale (length² / 16 for 1/256 tile, the
   squared distance / 4096 of 12.12), the straight line when no path is found. 0x464515 keeps that measure as the best,
   as payday does. All or none: every call's bytes are checked before any is changed. [unverified: in game]
+
+## Gold piles are not obstacles
+- [verified: Objects.kwd] An object record's flags are at + 0x344; the obstacle bit is 0x4000. Of the gold objects only
+  Gold Pile 1 (type 3: the heaps on Treasury tiles and gold dropped on the floor) has it (flags 0x14140); Gold (1) and
+  Gold Bag (2) do not (0x810140). The others with it are furniture: beds, pillars, the Heart, tomb stones, the workshop's
+  pieces and so on.
+- [verified] In memory an object type's data is found by the world's vtable + 0x188 (0x50DB20, thiscall (world, type)):
+  the array at world + 0x15F4, 0x11D bytes each, the type at + 0x113. A thing's object data is at thing + 0x12D, its
+  flags at data + 0xF4. The pathfinder (0x4D12B0) adds every object with flag 0x4000 as a round obstacle (size from data
+  + 0xF8) to steer round, and 0x453600 takes a tile holding one as blocked.
+- So creatures crossing a Treasury steered round every heap of gold and got caught on them [user]. CreatureFixes clears
+  the obstacle bit of type 3's data before every world tick (once it is clear it stays so until a level loads its data
+  again); every machine does the same. [unverified: in game]
+
+## Creatures stuck walking (a log for now)
+- [user] Creatures were seen pushing into a Hatchery wall instead of eating. Not found in the code yet. One guess: the
+  Hatchery's pillars are obstacles (type 78), and a chicken right beside one against the wall may be out of reach.
+- With log_level debug, CreatureFixes logs once a creature in a walking state (3, 4, 6, 7) that has not moved a quarter
+  of a tile in 80 world ticks: its type, player, state, the state it walks to, its tile and its place in it. Nothing is
+  changed. The next log of it should show what it was doing.

@@ -51,6 +51,34 @@ namespace KeeperForge2 {
 			if (StringUtils::ToLower(value) == "game") { return true; }
 			return value.size() == 6 && std::ranges::all_of(value, [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; });
 		}
+		// auto, or x,y,width,height (whole numbers, x and y may be below 0).
+		bool ValidWindowPlace(const std::string& value) {
+			if (StringUtils::ToLower(value) == "auto") { return true; }
+			std::size_t parts = 0;
+			std::size_t start = 0;
+			while (start <= value.size()) {
+				const std::size_t comma = std::min(value.find(',', start), value.size());
+				std::string_view part = std::string_view(value).substr(start, comma - start);
+				if (!part.empty() && part.front() == '-' && parts < 2) { part.remove_prefix(1); }
+				if (!WholeNumber(part) || ++parts > 4) { return false; }
+				start = comma + 1;
+			}
+			return parts == 4;
+		}
+		// auto, off, or an IPv4 address (four numbers 0 to 255 joined with dots).
+		bool ValidLanAddress(const std::string& value) {
+			const std::string lower = StringUtils::ToLower(value);
+			if (lower == "auto" || lower == "off") { return true; }
+			std::size_t parts = 0;
+			std::size_t start = 0;
+			while (start <= value.size()) {
+				const std::size_t dot = std::min(value.find('.', start), value.size());
+				const auto part = WholeNumber(std::string_view(value).substr(start, dot - start));
+				if (!part || *part > 255 || dot - start > 3 || ++parts > 4) { return false; }
+				start = dot + 1;
+			}
+			return parts == 4;
+		}
 		// One or two room ids (up to three digits each) joined with +. Whether the ids are rooms is checked where they
 		// are used.
 		bool ValidRoomIds(const std::string& value) {
@@ -104,8 +132,12 @@ namespace KeeperForge2 {
 			{ "renderer", "vulkan",
 				"dx11, dx12 or vulkan. If it cannot start, the others are tried." },
 			{ "window_mode", "borderless",
-				"borderless (a window filling the screen) or fullscreen (minimized when you switch away).",
-				OneOf({ "borderless", "fullscreen" }) },
+				"borderless (a window filling the screen), fullscreen (minimized when you switch away), or windowed (a window you\n"
+				"can move and resize, which keeps its place; edge scrolling is off, from Flame).",
+				OneOf({ "borderless", "fullscreen", "windowed" }) },
+			{ "window_place", "auto",
+				"With window_mode windowed: where the window opens, x,y,width,height (kept up to date as you move it), or auto.",
+				ValidWindowPlace },
 			{ "anti_aliasing", "smaa x4",
 				"off, or fxaa, smaa or msaa with x2, x4 or x8 (such as smaa x4). msaa is sharpest but slowest." },
 			{ "bump_mapping", "all",
@@ -116,16 +148,32 @@ namespace KeeperForge2 {
 				"Bump mapping of the Temple's pool too, when water is bump mapped: on or off.", onOff },
 			{ "bump_luminance", "off",
 				"Bump mapping also makes the liquid lighter and darker: on or off.", onOff },
-			{ "model_detail", "full",
-				"Creatures and objects: full (every model whole at any distance) or game (the game's own: fewer triangles far away).",
-				OneOf({ "full", "game" }) },
+			{ "model_detail", "auto",
+				"Creatures and objects: auto (whole up close, the game's own detail when zoomed out, which is faster), full (every "
+				"model whole at any distance) or game (the game's own: fewer triangles far away).",
+				OneOf({ "auto", "full", "game" }) },
 			{ "texture_filtering", "anisotropic x16",
 				"Textures far away and at an angle: anisotropic x2, x4, x8 or x16 (sharpest), trilinear, or off (the game's own, "
 				"which shimmers in the distance).",
 				OneOf({ "off", "trilinear", "anisotropic x2", "anisotropic x4", "anisotropic x8", "anisotropic x16" }) },
+			{ "renderer_process", "auto",
+				"Draw through KeeperForge2Renderer.exe, a 64-bit program, so graphics memory stops sharing the game's 4 GB: "
+				"on, auto (when KeeperForge2Renderer.exe is beside KeeperForge2.dll) or off.", OneOf({ "off", "on", "auto" }) },
+			{ "texture_upscale", "x2",
+				"The world's textures made sharper up close, as they are (an edge-keeping filter, nothing redrawn): x2, x4 (more memory) or off.",
+				OneOf({ "off", "x2", "x4" }) },
 			{ "model_smoothing", "medium",
 				"Creatures and objects drawn rounder with more triangles: low, medium, high or off.",
 				OneOf({ "off", "low", "medium", "high" }) },
+			{ "wall_smoothing", "on",
+				"Walls drawn rounder too, with model_smoothing's detail (floors and wall tops stay flat): on or off.", onOff },
+			{ "fog_smoothing", "on",
+				"Fog of war drawn softer (rounded banks, low lumps, an even dark lid), with model_smoothing's detail: on or off.", onOff },
+			{ "rock_smoothing", "on",
+				"Seen rock, gold and gems shaped like the fog of war (rounded edges, low lumps), with model_smoothing's detail: on or off.", onOff },
+			{ "highlight_bulge", "medium",
+				"Highlights and selections follow the rounded models and walls and stand a little outside them: small, medium, large or off.",
+				OneOf({ "off", "small", "medium", "large" }) },
 			{ "panel_text_cache", "on",
 				"Redraw panel text only when it changes (off = every frame, for finding drawing problems).", onOff },
 			{ "gpu_blits", "on",
@@ -135,6 +183,9 @@ namespace KeeperForge2 {
 				"Ray traced lighting with KeeperForge2's own tracer (any card with compute shaders, every renderer): on or off; "
 				"its parts are ray_tracing_occlusion, ray_tracing_shadows, ray_tracing_reflections and ray_tracing_bounce.",
 				onOff },
+			{ "ray_tracing_hardware", "on",
+				"With ray_tracing on and Vulkan in the renderer process: use the graphics card's ray tracing hardware (RTX and others) when it has it: "
+				"on, or off (KeeperForge2's own compute-shader tracer, as on cards without it).", onOff },
 			{ "ray_tracing_occlusion", "on",
 				"With ray_tracing on: ray traced ambient occlusion (corners and things nearby shade each other): on or off.", onOff },
 			{ "ray_tracing_shadows", "on",
@@ -163,7 +214,7 @@ namespace KeeperForge2 {
 			{ "wheel_zoom", "on",
 				"Mouse wheel zooms the view.", onOff },
 			{ "middle_click_camera_reset", "on",
-				"Middle mouse button puts the view's zoom and rotation back as at the level's start (it stays where it is).", onOff },
+				"Middle mouse button puts the view's zoom and rotation back to the game's default (it stays where it is).", onOff },
 			{ "windows_mouse", "on",
 				"Mouse from Windows instead of DirectInput: Windows' pointer speed and acceleration, no lag, same speed at any "
 				"resolution (from Flame, on there too). Needs dx11, dx12 or vulkan. off = the game's own mouse.", onOff },
@@ -202,6 +253,9 @@ namespace KeeperForge2 {
 			{ "steam_multiplayer", "on",
 				"Online play through Steam (needs steam_api.dll and Steam running). TCP/IP games go through Steam.\n"
 				"This and steam_player_name start on when steam_api.dll is in the game or KeeperForge2 folder, else off.", onOff },
+			{ "steam_start_wait", "60",
+				"When Steam is not running, the launcher starts it (where Steam's registry entry says it is) and waits until\n"
+				"Steam has signed in, at most this many seconds (5 to 300), before starting the game.", Number(5, 300) },
 			{ "steam_lobby", "public",
 				"public: every hosted game gets its own Steam lobby and shows in everyone's TCP/IP session list,\n"
 				"no need to be friends (refreshed every 15 s, F5 there for at once). friends: only friends you invite.",
@@ -211,6 +265,20 @@ namespace KeeperForge2 {
 				"Empty = no password. Use quotes if it has a # in it. Everyone in a lobby must type the same one." },
 			{ "steam_player_name", "on",
 				"Use your Steam name in multiplayer (first 16 characters). off = the name you type.", onOff },
+			{ "wireframe_key", "off",
+				"For developers (from Flame): f1 to f12 switches the 3D world between filled and wireframe, or off.",
+				OneOf({ "off", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12" }) },
+			{ "debug_heap", "off",
+				"For finding crashes (from Flame): zero (the game's memory from a heap of its own, zeroed, stopping at a bad free)\n"
+				"or guard (also every block ends at memory nothing may touch, so an overrun crashes where it happens; uses much\n"
+				"more memory). off for playing.", OneOf({ "off", "zero", "guard" }) },
+			{ "game_registry_file", "on",
+				"on: the game's own settings (what it kept in the Windows registry) are kept in KeeperForge2\\game-registry-config.yml,\n"
+				"copied from the registry the first time (from Flame). off = the registry, as the original game.", onOff },
+			{ "lan_address", "auto",
+				"LAN games (steam_multiplayer off) on a computer with several network adapters: auto gives each player the\n"
+				"host's address on that player's network (from Flame); or this computer's address to use, such as 192.168.1.5;\n"
+				"off = the game's own choice (its first address).", ValidLanAddress },
 			{ "mercenary-portal-spawns", "mercenary",
 				"Mercenary Portal: mercenary (heroes and the game's mercenaries), normal (heroes only) or off.\n"
 				"In multiplayer every player uses the host's mercenary-portal settings.",
@@ -242,6 +310,14 @@ namespace KeeperForge2 {
 			{ "create-imp-price-rises", "on",
 				"Create Imp (and Create Dwarf) costs more for each worker the keeper has; off keeps it at its base price\n"
 				"(the host's setting in multiplayer).", onOff },
+			{ "room_limit", "100",
+				"Rooms each keeper may have: 96 (the game's) to 252 (from Flame, experimental there); 100 by default. The host's setting in\n"
+				"multiplayer. Load a game saved with a higher limit with that limit set again.", Number(96, 252) },
+			{ "melee-bonus-damage", "on",
+				"Melee hits from behind or the side do up to 51% more damage; off = no bonus (from Flame; the host's setting\n"
+				"in multiplayer).", onOff },
+			{ "creature_spell_limit", "100",
+				"Most spells a creature can have when mods give it more: 3 (the game's) to 100. The host's setting in multiplayer.", Number(3, 100) },
 		};
 		ConfigFile file;
 	}

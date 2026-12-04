@@ -45,6 +45,8 @@ digits (RRGGBB) or `game` for the game's own. Each is named by the keeper's own 
   - Size at + 4 / + 8, the pixel format at + 0x10 (bytes a pixel at + 8, masks at + 0x1C to + 0x28).
 
 ## How KeeperColors recolors them
+- The paint hook (0x590450) is ModTextures' since 2026-12-02 (docs/game/mod-textures.md): it calls KeeperColors'
+  recolor after each paint into a cache page, before mods' texture callbacks.
 - While the two mesh loads run, every material 0x57C850 returns is noted under the loading player (from the name in
   0x740C20). So are its textures. After the wall tops have loaded, a texture that only one keeper's meshes use counts as
   that keeper's. The log names them at log_level debug.

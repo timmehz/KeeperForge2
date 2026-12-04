@@ -2,9 +2,9 @@
 #include "Config.h"
 #include "GameAddresses.h"
 #include "HookManager.h"
+#include "LevelEditor.h"
 #include "Logger.h"
 #include "Memory.h"
-#include "SessionOptions.h"
 #include "StringUtils.h"
 #include <algorithm>
 #include <atomic>
@@ -39,6 +39,7 @@ namespace KeeperForge2 {
 		constexpr std::int32_t KeyLeft = 0xCB;
 		constexpr std::int32_t KeyRight = 0xCD;
 		constexpr std::int32_t KeyDown = 0xD0;
+		constexpr std::int32_t KeyDelete = 0xD3;
 		// Ctrl + S and Alt + A are the game's own, so WASD does not move the view with Ctrl or Alt held.
 		constexpr std::uint32_t CtrlOrAlt = 2 | 4;
 
@@ -84,23 +85,16 @@ namespace KeeperForge2 {
 			return true;
 		}
 
-		// ---- Middle click: the view's zoom and angles go back to what they were when the level started (taken at the
-		// first poll of the view's keys in a level, after any opening camera path), through the game's own smooth move
-		// (as when changing views), with the view staying over the same spot. Only this machine's view changes: nothing
-		// goes into the game's simulation or over the network.
+		// ---- Middle click: the view's zoom and angles go back to the game's defaults, through the game's own smooth move
+		// (as when changing views), with the view staying over the same spot. Not to what they were when the level started:
+		// a level loaded while another runs (a test in the editor, a restart) starts with the zoom the last one had. Only this
+		// machine's view changes: nothing goes into the game's simulation or over the network.
 		constexpr ULONGLONG ResetForgetMs = 500;
 		constexpr std::int32_t ResetMoveMs = 500;
 		std::atomic<ULONGLONG> resetClick = 0;
-		// Set at each level start; the view is taken at the next poll in a keeper view.
-		std::atomic<bool> startViewWanted = false;
-		struct StartView {
-			bool taken = false;
-			std::int32_t zoom = 0;
-			std::uint16_t turn = 0;
-			std::uint16_t tilt = 0;
-			std::uint16_t lean = 0;
-		};
-		StartView startView;
+		// The turn the game gives a new camera (0x4496F1).
+		constexpr std::uint16_t DefaultTurn = 0x100;
+		constexpr std::uint32_t FirstKeeperView = 3;
 
 		std::uint8_t* World() { return *reinterpret_cast<std::uint8_t**>(Game::Resolve(Game::Address::WorldPointer)); }
 		// This machine's camera (the bridge's), or nullptr outside a level.
@@ -121,40 +115,53 @@ namespace KeeperForge2 {
 				default: return false;
 			}
 		}
-		void OnLevelStart() {
-			startViewWanted = true;
-			resetClick = 0;
+		// The views from a fixed side, which have angles of their own.
+		bool FixedAngles(std::uint32_t mode) { return mode >= 13 && mode <= 15; }
+		// The game's own settings of a view (GlobalVariables.kwd's, where it keeps them in the camera).
+		const std::uint8_t* ViewRecord(const std::uint8_t* camera, std::uint32_t mode) {
+			// The views of fixed angles share one.
+			const std::uint32_t record = FixedAngles(mode) ? 9 : mode;
+			return camera + Game::Offset::CameraViewRecords + record * Game::Offset::CameraViewRecordSize;
 		}
 		// Called each time the game polls the view's keys (it does only while the view can be moved by the player).
 		void ServiceReset() {
-			const bool wantStart = startViewWanted.load();
 			const ULONGLONG click = resetClick.load();
-			if (!wantStart && click == 0) return;
+			if (click == 0) return;
 			auto* camera = LocalCamera();
 			if (camera == nullptr) return;
 			const auto mode = Load<std::uint32_t>(camera + Game::Offset::CameraMode);
 			if (!KeeperView(mode) || Load<std::uint32_t>(camera + Game::Offset::CameraTweenEnd) != 0) return;
-			if (startViewWanted.exchange(false)) {
-				startView.taken = true;
-				startView.zoom = Load<std::int32_t>(camera + Game::Offset::CameraZoom);
-				startView.turn = Load<std::uint16_t>(camera + Game::Offset::CameraTurn);
-				startView.tilt = Load<std::uint16_t>(camera + Game::Offset::CameraTilt);
-				startView.lean = Load<std::uint16_t>(camera + Game::Offset::CameraLean);
-				Logger::Debug("Camera controls: the level's starting view is zoom " + std::to_string(startView.zoom) + ", turn " + std::to_string(startView.turn)
-					+ ", tilt " + std::to_string(startView.tilt) + ".");
-			}
-			if (click == 0) return;
 			resetClick = 0;
-			if (!startView.taken || GetTickCount64() - click > ResetForgetMs) return;
+			if (GetTickCount64() - click > ResetForgetMs) return;
+			const auto oldZoom = Load<std::int32_t>(camera + Game::Offset::CameraZoom);
+			auto turn = Load<std::uint16_t>(camera + Game::Offset::CameraTurn);
+			auto tilt = Load<std::uint16_t>(camera + Game::Offset::CameraTilt);
+			auto lean = Load<std::uint16_t>(camera + Game::Offset::CameraLean);
+			const auto oldTurn = turn;
+			const auto oldTilt = tilt;
+			const auto* record = ViewRecord(camera, mode);
+			auto zoom = Load<std::int32_t>(record + Game::Offset::ViewRecordZoom);
+			if (zoom > 0 && !FixedAngles(mode)) {
+				turn = DefaultTurn;
+				tilt = Load<std::uint16_t>(record + Game::Offset::ViewRecordTilt) & 0x7FF;
+				lean = Load<std::uint16_t>(record + Game::Offset::ViewRecordLean) & 0x7FF;
+			}
+			// A view the game's data has no settings for: the normal view's zoom.
+			if (zoom <= 0) zoom = Load<std::int32_t>(ViewRecord(camera, FirstKeeperView) + Game::Offset::ViewRecordZoom);
+			if (zoom <= 0) return;
+			const auto least = Load<std::int32_t>(camera + Game::Offset::CameraZoomMin);
+			const auto most = Load<std::int32_t>(camera + Game::Offset::CameraZoomMax) - 1;
+			if (least < most) zoom = std::clamp(zoom, least, most);
 			// Already there: nothing to move.
-			if (Load<std::int32_t>(camera + Game::Offset::CameraZoom) == startView.zoom && Load<std::uint16_t>(camera + Game::Offset::CameraTurn) == startView.turn
-				&& Load<std::uint16_t>(camera + Game::Offset::CameraTilt) == startView.tilt) return;
-			// The move's targets: the same spot, values and mode, but the starting zoom and angles.
+			if (oldZoom == zoom && oldTurn == turn && oldTilt == tilt) return;
+			Logger::Debug("Camera controls: back to zoom " + std::to_string(zoom) + ", turn " + std::to_string(turn) + ", tilt " + std::to_string(tilt) + " from zoom "
+				+ std::to_string(oldZoom) + ", turn " + std::to_string(oldTurn) + ", tilt " + std::to_string(oldTilt) + " (view " + std::to_string(mode) + ").");
+			// The move's targets: the same spot, values and mode, but the default zoom and angles.
 			std::memcpy(camera + Game::Offset::CameraTweenPosition, camera + Game::Offset::CameraPosition, 3 * sizeof(std::int32_t));
-			Store<std::int32_t>(camera + Game::Offset::CameraTweenZoom, startView.zoom);
-			Store<std::uint16_t>(camera + Game::Offset::CameraTweenTurn, startView.turn);
-			Store<std::uint16_t>(camera + Game::Offset::CameraTweenTilt, startView.tilt);
-			Store<std::uint16_t>(camera + Game::Offset::CameraTweenLean, startView.lean);
+			Store<std::int32_t>(camera + Game::Offset::CameraTweenZoom, zoom);
+			Store<std::uint16_t>(camera + Game::Offset::CameraTweenTurn, turn);
+			Store<std::uint16_t>(camera + Game::Offset::CameraTweenTilt, tilt);
+			Store<std::uint16_t>(camera + Game::Offset::CameraTweenLean, lean);
 			Store<std::int32_t>(camera + Game::Offset::CameraTweenViewA, Load<std::int32_t>(camera + Game::Offset::CameraViewA));
 			Store<std::int32_t>(camera + Game::Offset::CameraTweenViewB, Load<std::int32_t>(camera + Game::Offset::CameraViewB));
 			Store<std::uint32_t>(camera + Game::Offset::CameraTweenMode, mode);
@@ -167,6 +174,8 @@ namespace KeeperForge2 {
 		std::uint32_t __fastcall ActionHeldDetour(void* self, void* unused, std::int32_t action, std::uint32_t modifiers, std::int32_t ignoreModifiers) {
 			// Zoom out is polled once per pass of the view's keys (0x4066A0), only while the player can move the view.
 			if (cameraReset && action == ActionZoomOut) ServiceReset();
+			// In the level editor Delete deletes; it would also turn the view (its default key).
+			if (ActionKey(action) == KeyDelete && LevelEditor::InSession()) return 0;
 			const std::uint32_t held = originalActionHeld(self, unused, action, modifiers, ignoreModifiers);
 			if (held != 0) return held;
 			if (wheelZoom && action == ActionZoomIn) return TakeZoomPoll(1) ? 1 : 0;
@@ -253,6 +262,27 @@ namespace KeeperForge2 {
 			minimum = keptMinimum;
 			maximum = keptMaximum;
 		}
+		// Back from a creature the game goes to the zoom the player had, but cut to its own limits, so a view further out than those
+		// came back closer. It also moved slower: the game scrolls by the zoom [user]. The cut is undone here.
+		using ChangeViewFn = std::int32_t(__fastcall*)(std::uint8_t* camera, void* unused, std::uint32_t mode, std::uint32_t tag);
+		ChangeViewFn originalChangeView = nullptr;
+		std::int32_t __fastcall ChangeViewDetour(std::uint8_t* camera, void* unused, std::uint32_t mode, std::uint32_t tag) {
+			const bool comingBack = !KeeperView(Load<std::uint32_t>(camera + Game::Offset::CameraMode)) && KeeperView(mode);
+			const auto result = originalChangeView(camera, unused, mode, tag);
+			if (!comingBack || Load<std::uint32_t>(camera + Game::Offset::CameraTweenMode) != mode) return result;
+			const auto least = Load<std::int32_t>(camera + Game::Offset::CameraZoomMin);
+			const auto most = Load<std::int32_t>(camera + Game::Offset::CameraZoomMax) - 1;
+			const auto kept = Load<std::int32_t>(camera + Game::Offset::CameraKeptZoom);
+			const auto target = Load<std::int32_t>(camera + Game::Offset::CameraTweenZoom);
+			const bool cut = (target == most && kept > most) || (target == least && kept > 0 && kept < least);
+			if (!cut) return result;
+			const auto zoom = std::clamp(kept, least > ZoomInMore ? least - ZoomInMore : least, most + ZoomOutMore);
+			Store<std::int32_t>(camera + Game::Offset::CameraTweenZoom, zoom);
+			// No smooth move: it is there already.
+			if (Load<std::uint32_t>(camera + Game::Offset::CameraTweenEnd) == 0) Store<std::int32_t>(camera + Game::Offset::CameraZoom, zoom);
+			Logger::Debug("Camera controls: back in view " + std::to_string(mode) + " at zoom " + std::to_string(zoom) + " (the game's limit would be " + std::to_string(target) + ").");
+			return result;
+		}
 		void InstallWideZoom() {
 			if (!SettingOn("wide_zoom")) return;
 			// "test byte [ecx+0xD92], 8; jnz; mov eax, [ecx+0xDD8]"
@@ -260,6 +290,11 @@ namespace KeeperForge2 {
 				reinterpret_cast<void*>(&ZoomByDetour), reinterpret_cast<void**>(&originalZoomBy))) {
 				Logger::Warning("Camera controls: unexpected game code at the camera's zoom, the wider zoom is off.");
 				return;
+			}
+			// "sub esp, 0xC8; push ebx; push ebp; mov ebp, ecx" [verified in the assembly at 0x44ACE0].
+			if (!Hook(Game::Resolve(Game::Address::CameraChangeView), { 0x81, 0xEC, 0xC8, 0x00, 0x00, 0x00, 0x53, 0x55, 0x8B, 0xE9 },
+				reinterpret_cast<void*>(&ChangeViewDetour), reinterpret_cast<void**>(&originalChangeView))) {
+				Logger::Warning("Camera controls: unexpected game code at the camera's view change; a wider zoom is lost after possessing a creature.");
 			}
 			Logger::Info("Camera controls: wider zoom range on.");
 		}
@@ -273,11 +308,10 @@ namespace KeeperForge2 {
 		const bool wantWasd = SettingOn("wasd_camera");
 		const bool wantWheel = SettingOn("wheel_zoom");
 		const bool wantReset = SettingOn("middle_click_camera_reset");
-		if (!wantWasd && !wantWheel && !wantReset) return;
 		// "mov ecx, [esp + 4]; push esi; mov eax, [ecx * 8 + action key table]"
 		if (!Hook(Game::Resolve(Game::Address::IsActionKeyHeld), { 0x8B, 0x4C, 0x24, 0x04, 0x56, 0x8B, 0x04, 0xCD, 0x8F, 0x9D, 0x75, 0x00 },
 			reinterpret_cast<void*>(&ActionHeldDetour), reinterpret_cast<void**>(&originalActionHeld))) {
-			Logger::Warning("Camera controls: unexpected game code at the key actions, WASD, wheel zoom and the middle click reset are off.");
+			Logger::Warning("Camera controls: unexpected game code at the key actions, WASD, wheel zoom and the middle click reset are off, and Delete also turns the view in the level editor.");
 			return;
 		}
 		if (wantWasd) {
@@ -297,7 +331,6 @@ namespace KeeperForge2 {
 			if (wantReset && mouseHooked && !moveFound) Logger::Warning("Camera controls: unexpected game code at the camera's move, the middle click reset is off.");
 			wheelZoom = wantWheel && mouseHooked;
 			cameraReset = wantReset && mouseHooked && moveFound;
-			if (cameraReset) SessionOptions::OnLevelStart(&OnLevelStart);
 		}
 		Logger::Info(std::string("Camera controls: WASD ") + (wasdCamera ? "on" : "off") + ", wheel zoom " + (wheelZoom ? "on" : "off")
 			+ ", middle click reset " + (cameraReset ? "on" : "off") + ".");

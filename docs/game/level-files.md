@@ -183,6 +183,16 @@ opening its copy has not been tried yet.
 - Room (0xCC): +0 x and +4 y of the room's center tile, +0x12 the room's terrain id (14 for a Dungeon Heart), +0x13 the player. Every
   stock heart also has +0xF 1 and +0x10 100, the rest 0; not understood. [verified by eye in Small and Swiss Cheese] A stock heart is 5x5
   heart tiles in a ring of the keeper's Reinforced Wall, the record at the middle tile.
+- The record's maker (0x521420) [verified in the assembly]: it finds the room on the record's tile (built from the map's tiles), then by
+  terrain: 12, a health below 100 (+0x10) damages it (0x4E5300); 14 (heart), its health goes to 0x4DB700; 37 (Hero Gate 3x1), +0xE
+  0, 2, 4 or 6 sets the room's direction (+0x9B) to 0 to 3 (odd values nothing) and 0x4EF6C0 (thiscall (world + 0x9BE, room)) runs.
+  Any other terrain, nothing: 2x2 and Final hero gates are their tiles alone.
+- Hero gates in all 67 stock levels [verified: a script over the stock files]: terrains 33 Hero Gate [ 2x2 ], 37 [ 3x1 ], 28 [ Final ]
+  (also 29 [ Tile ] and 39 Mercenary Gate, both marked not used, and 34 [ FrontEnd ]). All the Good player's (tiles and record player 1).
+  - 2x2: four tiles, the record at the top left; +0xE 0, 2, 4 or 6 (the maker does not read it), +0xF 0 or 1, +0x10 100.
+  - 3x1: three tiles, the record at the middle; across (x - 1 to x + 1) with +0xE 0 or 4, down (y - 1 to y + 1) with 2 or 6.
+  - Final: only in Level 20, and with no record: 3 across and 5 down (x 48 to 50, y 4 to 8) and one more below the middle (49, 9).
+    A Portal Gem object (type 28, which the object maker skips) sits at 49, 5.
 - Tiles: the third byte is 1 on every stock tile; the fourth is 0 or 1, 1 on most. [verified: counted over all stock maps]
 - Map size: no largest in the game (docs/game/level-editor.md, New map). Stock maps run from 30x30 to 121x66; width and height often
   differ. The level's .kwd holds no copy of the size. [verified: no stock .kwd holds its map's width and height as two 16 or 32 bit numbers]

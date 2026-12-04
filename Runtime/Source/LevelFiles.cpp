@@ -1,5 +1,6 @@
 #include "LevelFiles.h"
 #include "CreatureRegistry.h"
+#include "RoomRegistry.h"
 #include "Logger.h"
 #include "ModData.h"
 #include "Paths.h"
@@ -1322,6 +1323,15 @@ namespace KeeperForge2::LevelFiles {
 			const auto& record = table->records[i];
 			const auto icon = static_cast<std::uint16_t>(record[TerrainIconOffset] | (record[TerrainIconOffset + 1] << 8));
 			types.push_back({ record[TerrainIdOffset], table->names[i], icon });
+		}
+		// The terrains of rooms mods added, which the game reads from the merged list (RoomRegistry), unless the file had them.
+		for (const auto& record : RoomRegistry::AddedTerrainRecords()) {
+			if (record.size() <= TerrainIdOffset || record.size() <= TerrainIconOffset + 1) continue;
+			const auto* text = reinterpret_cast<const char*>(record.data());
+			const std::string name(text, strnlen(text, (std::min<std::size_t>)(record.size(), 32)));
+			if (std::ranges::any_of(types, [&](const TerrainType& type) { return type.id == record[TerrainIdOffset] || type.name == name; })) continue;
+			const auto icon = static_cast<std::uint16_t>(record[TerrainIconOffset] | (record[TerrainIconOffset + 1] << 8));
+			types.push_back({ record[TerrainIdOffset], name, icon });
 		}
 		std::sort(types.begin(), types.end(), [](const TerrainType& a, const TerrainType& b) { return a.id < b.id; });
 		return types;

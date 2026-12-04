@@ -18,6 +18,9 @@ namespace KeeperForge2 {
 			static bool WriteJump(uintptr_t address,const void* destination,std::size_t size);
 			// Overwrites the 5-byte "call rel32" at address so it calls destination instead.
 			static bool WriteCall(uintptr_t address,const void* destination);
+			// Points every slot of module's import table that holds function at replacement instead; original gets
+			// function. False if no slot held it (the module does not import it, or another patch got there first).
+			static bool PatchImport(HMODULE module,void* function,void* replacement,void** original);
 		private:
 			static HMODULE moduleHandle;
 	};

@@ -73,6 +73,11 @@ namespace KeeperForge2::Game {
 		constexpr std::uintptr_t CurrentDrawSurface = 0x0079D060;
 		// The in-game window table passed to GuiCreateElements (the main menu uses 0x6AE4E0)
 		constexpr std::uintptr_t GameWindowTable = 0x00693EF8;
+		// The options menu's Save window (id 0x18, 0x44 bytes; buttons at + 0x3E: title, list, name, Continue, Back), and the
+		// font its text buttons (0x428A30) use for a button that is not the window's chosen one.
+		constexpr std::uintptr_t SaveWindowConfig = 0x00696C78;
+		constexpr std::uintptr_t SaveWindowButtons = 0x00694A28;
+		constexpr std::uintptr_t OptionsButtonFont = 0x00741370;
 		// Minimap "N" (north) sprite, drawn at a fixed pixel size: "mov eax, 8" (width and height), "sub ecx, 6" (y nudge)
 		// and "sub eax, 3" (x nudge)
 		constexpr std::uintptr_t MinimapNorthSize = 0x0041EE7D;
@@ -222,6 +227,17 @@ namespace KeeperForge2::Game {
 		constexpr std::uintptr_t MapRevealAll = 0x00451EF0;
 		// A game text by id, cdecl (id). Returns the text in the game's own drawing format.
 		constexpr std::uintptr_t TextById = 0x00553A60;
+		// What TextById calls: the text manager's lookup, thiscall (manager, id) ret 4, which gives 0 for an id at or past the
+		// manager's count (manager + 8); and the game's text manager (a pointer at this address, which TextById passes).
+		// An entry is a word (1, and the text's length with its zero in bits 8 and up), the text, zeros to a whole word and
+		// a zero word; the lookup gives the text's address (entry + 4), or 0 when the type or the end word is wrong. Only
+		// ModTexts hooks it (GoodPlayer's Create Dwarf names are its filter): HookManager takes one hook per address.
+		constexpr std::uintptr_t TextLookup = 0x0062D960;
+		constexpr std::uintptr_t TextManager = 0x00741550;
+		// The other reader of the text manager's table: formats a text with its arguments, thiscall (manager, formatter, id,
+		// arguments) ret 0xC. It takes the entry at [manager + 0xC] + id * 4 with no check of the id, then walks its parts
+		// (a word each: the type in the low byte, 0 the end, 1 a text of the length in bits 8 and up).
+		constexpr std::uintptr_t TextFormat = 0x0062D6F0;
 		// Milliseconds into the current game turn, thiscall (communication). Drawing's blend between turns comes from it.
 		constexpr std::uintptr_t TimeIntoTurn = 0x00521C80;
 		// The player interface's left and right clicks on the world, thiscall (interface, pressed, what is under the hand),
@@ -235,6 +251,11 @@ namespace KeeperForge2::Game {
 		constexpr std::uintptr_t InterfaceReleaseViews = 0x00419C00;
 		// A window by id, thiscall (manager, id), ret 4. Opens or closes the side panel, cdecl (0, 0, interface).
 		constexpr std::uintptr_t GuiWindowById = 0x0052C540;
+		// The side panel's tabs laid out (WidescreenGui, docs/game/screen-resolution.md): the only call of PanelWindowsLayout (below), the
+		// width the tabs share in it (`mov eax, 1800`), and one tab's buttons, thiscall (interface, window id) ret 4.
+		constexpr std::uintptr_t PanelWindowsLayoutCall = 0x00416FEB;
+		constexpr std::uintptr_t PanelSharedWidth = 0x0041735E;
+		constexpr std::uintptr_t PanelButtonsLayout = 0x00417470;
 		constexpr std::uintptr_t PanelOpenOrClose = 0x004167D0;
 		// The interface's mouse button handler, cdecl (button 0xF0 left 0xF1 right, pressed, x, y, interface).
 		constexpr std::uintptr_t InterfaceMouseEvent = 0x00406530;
@@ -272,6 +293,84 @@ namespace KeeperForge2::Game {
 		// placer (0x4DE220 for a Hatchery), which takes the first tiles of the room's chain that fit; then objects one per middle
 		// tile, seeded by the tile's x and y. *(this + 6) is the object whose vtable + 0x1D8 gives a tile by x, y [verified].
 		constexpr std::uintptr_t RoomsPlaceObjects = 0x004EDFC0;
+		// After setting a 3x1 hero gate's direction (room + RoomGateDirection, 0 to 3), the room record's maker (0x521420, for
+		// terrain 37 only: record + 0xE 0, 2, 4, 6 give 0 to 3, odd ones nothing) runs this, thiscall (world + WorldRooms, room)
+		// ret 4; it walks the room's tile chain. The maker does nothing for 2x2 and Final gates, which are built from their tiles.
+		constexpr std::uintptr_t RoomsApplyGateDirection = 0x004EF6C0;
+		// A Dungeon Heart room's own objects, thiscall (heart room, health percent) ret 4: clears the room's objects (0x4E6BC0),
+		// then walks its tile chain and on the 13th tile (the middle of a 5x5 built row by row) makes the heart (object 13) with
+		// that health, its three rings (88) and its Arches (86), and on the 8th, 17th and 19th object 94. Level load runs it from
+		// the heart's room record (the record maker 0x521420, terrain 14); a heart built from tiles alone has none of them.
+		constexpr std::uintptr_t HeartMakeObjects = 0x004DB700;
+		// Clears every object a room holds (its list at room + 0xE): each is taken off the list and destroyed (0x4B7B10). fastcall
+		// (room), nothing on the stack. The refresh and HeartMakeObjects run it before placing objects again.
+		constexpr std::uintptr_t RoomClearObjects = 0x004E6BC0;
+		// What each room type does: 26 entries of RoomHandlerEntrySize bytes from type 1 (type byte, six function pointers, four
+		// dwords). Read at these twelve places, each "cmp al, 0x1A; ja" at - 0x10 and "lea eax, [eax + ecx*8 + 0x6A1E9F]" (or edx) here
+		// (type * 0x29 + 0x6A1E9F); a type past 26 gets no entry. docs/game/room-types.md.
+		constexpr std::uintptr_t RoomHandlerTable = 0x006A1EC8;
+		constexpr std::uintptr_t RoomHandlerSites[] = { 0x004E39EA, 0x004E3E00, 0x004E44BE, 0x004E4B23, 0x004E585A, 0x004E6CAC, 0x004E6CEC,
+			0x004E6D2C, 0x004E9003, 0x004E905D, 0x004E3993, 0x004E8F48 };
+		// A player's state for a room type (1 not available), thiscall (player, type) ret 4; the side panel's Rooms tab asks it.
+		constexpr std::uintptr_t PlayerRoomAvailability = 0x004BAB20;
+		// Whether a Library (room in EBX here) has room for another book, 0x4E11A0: books kept in it against twice its Book Cases
+		// (object 64). Here "test eax, eax; jz LibraryBooksCounted; mov cl, 64" before the loop over its objects.
+		constexpr std::uintptr_t LibraryBookCases = 0x004E11F4;
+		constexpr std::uintptr_t LibraryBookCasesLoop = 0x004E11FA;
+		constexpr std::uintptr_t LibraryBooksCounted = 0x004E1217;
+		// The level's drawing (0x43B220) takes the tag of the thing lit up under the hand from the bridge (ESI, + 0x34): "mov bx, [esi +
+		// 0x34]; mov dword [esp + 0x9C], 4", 15 bytes, then draws it with no check that there is one or that it has a picture yet.
+		constexpr std::uintptr_t DrawLitThing = 0x0043BE40;
+		// Further on, the lit thing's highlight is set with 0x4B45B0 (thing + 0x44; look, 0, also see-through parts): "mov eax, [look]",
+		// 5 bytes, with the thing in EDI and the last argument in ECX (1 only for one door and one trap type).
+		constexpr std::uintptr_t DrawLitThingLook = 0x0043BF1F;
+		// The line about a room in the panel's text bar, thiscall (room, wide text of 0x200 characters) ret 4, in its vtable at + 8: a
+		// text for each room type with the name written in it, and "owned" from PlayerRoomCount; another player's room has one for all.
+		constexpr std::uintptr_t RoomTextLine = 0x004E9250;
+		// A room object's vtable (every room of the world's array has it at + 0; its constructor 0x4E3790 sets it).
+		constexpr std::uintptr_t RoomVtable = 0x0066DB7C;
+		// Every comparison of a room type at room + 0x18 directly followed by a conditional jump: "cmp byte [reg + 0x18], imm8"
+		// (80 /7), "cmp byte [reg + 0x18], r8" (38) or "cmp r8, byte [reg + 0x18]" (3A), with a jcc (7x or 0F 8x) right after;
+		// the PNG loader's left out. Found by a script over the listing (docs/game/room-types.md, "Step 5").
+		constexpr std::uintptr_t RoomTypeComparisons[] = {
+			0x004059E4, 0x00407490, 0x00408A64, 0x00408B2D, 0x00409A9E, 0x0040BA28, 0x0040BAFE, 0x0040BF4C,
+			0x0041172B, 0x00411837, 0x00415F5F, 0x00415F89, 0x00415FC9, 0x00416007, 0x00416BCE, 0x0041D1D5,
+			0x00422FF4, 0x0042DC28, 0x004449D2, 0x00454082, 0x0045731A, 0x004583ED, 0x00459A7A, 0x00459B94,
+			0x0045DA3E, 0x0045E352, 0x00460BC8, 0x00462881, 0x0046344C, 0x004679B3, 0x00467C4F, 0x004682CE,
+			0x004684A5, 0x0046BE72, 0x0046BFBF, 0x0046E99B, 0x00475336, 0x0047AF8D, 0x0047B16D, 0x0047B56E,
+			0x0047B947, 0x00480C9F, 0x00489257, 0x00489346, 0x0049BF1E, 0x004ADE78, 0x004B1130, 0x004B1688,
+			0x004BFB0C, 0x004C5FE8, 0x004C647B, 0x004C64CE, 0x004C687D, 0x004C68D9, 0x004C695A, 0x004C6D0D,
+			0x004C6D70, 0x004C6DE8, 0x004C6E88, 0x004C6EC8, 0x004C8038, 0x004C809A, 0x004D7645, 0x004D7709,
+			0x004D790C, 0x004D855B, 0x004D873F, 0x004D88C3, 0x004D8A83, 0x004DB1D6, 0x004DB9B3, 0x004DBEDF,
+			0x004DC05E, 0x004DC074, 0x004DC1AF, 0x004DC779, 0x004DC79A, 0x004DC91E, 0x004DDCC4, 0x004DED3D,
+			0x004DEE75, 0x004E04BB, 0x004E066B, 0x004E2557, 0x004E2713, 0x004E3123, 0x004E4616, 0x004E5C4A,
+			0x004E5CCD, 0x004E5E0A, 0x004E6386, 0x004E8ADB, 0x004EE0E1, 0x004F1A73, 0x004F1C05, 0x004F29D5,
+			0x004F2AEE, 0x004F2BCE, 0x004F2D82, 0x004F35B3, 0x004F3745, 0x004F39A8, 0x004F3CB2, 0x004F3F1B,
+			0x004F4040, 0x004F4352, 0x004F43DF, 0x004F46A9, 0x004F4700, 0x004F6254, 0x004F6405, 0x004FCAF2,
+			0x004FCB0B, 0x004FCB10, 0x0051443E,
+		};
+		// Of those, the ones left exact (an added room is not taken for its original there): the side panel's room button
+		// right-click (0x415F00, thiscall (panel button, room type), also from the keyboard handler at 0x405C76), which
+		// moves the view to the player's next room of the button's type, so it cycles only rooms of that very type.
+		constexpr std::uintptr_t RoomTypeComparisonsExact[] = { 0x00415F5F, 0x00415F89, 0x00415FC9, 0x00416007 };
+		// Where the game takes a room's type into a register, "mov r8, [reg + 0x18]" (8A), to switch over it or compare it there:
+		// what a room does, is drawn as or is searched for. Nothing jumps between it and the next instructions (to 5 bytes and
+		// more). Left out of the 141 such reads: other things than rooms, the handler table's, and those that use the type as it
+		// is (tiles joined into a room, the interface's and scripts' messages, the room's own dump and sum). room-types.md.
+		constexpr std::uintptr_t RoomTypeReads[] = {
+			0x00404879, 0x00443F7A, 0x00444886, 0x00444F74, 0x00450CCE, 0x004539FD, 0x00453A37, 0x00453C46,
+			0x0045413D, 0x004545EF, 0x00454660, 0x004546F5, 0x00455CB7, 0x00457050, 0x00457163, 0x00464446,
+			0x00466B01, 0x00467E61, 0x0046808E, 0x004681E2, 0x0046C2C2, 0x0046C48C, 0x0046F018, 0x0046F28C,
+			0x004723CC, 0x00480A66, 0x00480AAC, 0x004892DC, 0x0048B982, 0x004A1310, 0x004A473E, 0x004B1403,
+			0x004B14E5, 0x004B2F7E, 0x004B9F71, 0x004BA4F1, 0x004BA69B, 0x004BF634, 0x004C3B80, 0x004C6038,
+			0x004C6216, 0x004C6309, 0x004C6413, 0x004C653B, 0x004C6642, 0x004C6782, 0x004C6A2D, 0x004C6B14,
+			0x004DA826, 0x004DAAB2, 0x004DAAF1, 0x004DAF11, 0x004DAF5A, 0x004DB335, 0x004DCBE7, 0x004DCE4A,
+			0x004DCE7B, 0x004E3ED9, 0x004E4302, 0x004E4362, 0x004E4511, 0x004E45A9, 0x004E53C3, 0x004E5486,
+			0x004E5874, 0x004E5A89, 0x004E5B8E, 0x004E5D51, 0x004E6518, 0x004E7F98, 0x004E7FEA, 0x004E8667,
+			0x004E8955, 0x004E8DE1, 0x004E8F2B, 0x004E913A, 0x004E937F, 0x004ECEC6, 0x004ED51C, 0x004ED668,
+			0x004ED6F4, 0x004EDFE8, 0x004EF5F8, 0x004F3E2D, 0x004F3EC7, 0x004F40E7, 0x004F4264, 0x004F42FE,
+			0x004F4455, 0x004F47E3, 0x00505A3D, 0x0050B8D2, 0x0050C1C7, 0x00517C05, 0x00517D30, 0x00517E60,
+		};
 		// An egg's hatching (object state 0x20, set in the object state table at 0x6E4DBC), fastcall (egg) returning int. It
 		// makes a chicken (object type 9) at the egg's position with the egg's owner (+ 0x28), wherever that is. The egg got
 		// there from its pen: at 4 seconds old its own state (0x18, 0x4A21C0) throws it off the pen at the pen's facing plus
@@ -402,6 +501,9 @@ namespace KeeperForge2::Game {
 		constexpr std::uintptr_t ObjectInit = 0x0056F6E0;
 		constexpr std::uintptr_t ObjectRead = 0x0056F730;
 		constexpr std::uintptr_t ObjectMake = 0x00520BB0;
+		// Makes an object, thiscall (world + WorldCreatures; type byte, owner's tag, position x y z in 1/4096ths of a tile, object **)
+		// ret 0x10: 1 when made. 0 for a type the object list does not have (world vtable + 0x184) or when things run out [verified].
+		constexpr std::uintptr_t ObjectCreate = 0x004B7A90;
 		// Draws one map tile, thiscall (tile drawer, x, y, pass) ret 0xC, 1 when it went well (vtable 0x66CDC8). On pass 0 it also
 		// draws the hand's box: if the tile is on the box's border it moves the drawer's box piece there, sets which sides show
 		// and has the renderer draw it. The box is the engine interface's (*(drawer +4) +0x10) +0x10 or +0x4E, x1 y1 x2 y2 with
@@ -421,6 +523,53 @@ namespace KeeperForge2::Game {
 		// its sounds and set its health to 0, for its next tick to remove it. Room tiles sell through PlayerRemoveRoomTile.
 		constexpr std::uintptr_t PlayerSellDoor = 0x004C3670;
 		constexpr std::uintptr_t PlayerSellTrap = 0x004C3A20;
+		// ---- Traps mods add (TrapRegistry, docs/game/trap-types.md) [all verified in the assembly].
+		// A player places a trap, thiscall (player, tile x, tile y, type in the low byte) ret 0xC: checks the tile, pays, makes it
+		// unfinished and asks the Workshop for it. 1 when placed. Called by the player's action 0x34 (0x513270) and the AI (0x4FFF9A).
+		constexpr std::uintptr_t PlayerPlaceTrap = 0x004C3860;
+		// Whether a player may put a trap on a tile (world vtable + 0x24C), thiscall (world, x, y, player tag) ret 0xC: their own
+		// claimed floor with no room, door or trap. It is not told which trap.
+		constexpr std::uintptr_t WorldCanPlaceTrap = 0x00509430;
+		// The interface's frame while a trap is held, to color the cursor, fastcall (interface).
+		constexpr std::uintptr_t InterfaceTrapCursor = 0x0040B4F0;
+		// A player's availability of a trap type, thiscall (player, type in the low byte) ret 4 (State... below). The AI asks at two
+		// places when it chooses a trap to build; these are where those calls return to.
+		constexpr std::uintptr_t PlayerTrapAvailability = 0x004BAE30;
+		constexpr std::uintptr_t AiTrapAvailabilityReturns[] = { 0x004FFDCC, 0x004FFE0A };
+		// A trap is finished: its unfinished flag goes and its mana use counts, fastcall (trap).
+		constexpr std::uintptr_t TrapFinish = 0x004A96D0;
+		// Whether a player may reinforce a tile, thiscall (tile, player tag) ret 4: the test an Imp looks for work with (0x46AEF1),
+		// and the one it goes on with, works by and finishes by (0x466432, 0x4694EB, 0x49799C, 0x497A42).
+		constexpr std::uintptr_t TileWantsReinforcing = 0x00453E90;
+		constexpr std::uintptr_t TileCanBeReinforced = 0x00453DC0;
+		// The map's tiles (16 bytes each, row by row) and its width in tiles, as the tile functions use them (0x4545C0).
+		constexpr std::uintptr_t MapTiles = 0x006DA49C;
+		constexpr std::uintptr_t MapTilesWidth = 0x006DA490;
+		// How many rooms of a type a player has, thiscall (player, type) ret 4.
+		constexpr std::uintptr_t PlayerRoomCount = 0x004C5FD0;
+		// What is said about what is under the hand: the line in the text bar and the name beside the cursor, both fastcall
+		// (interface), 1 with a wide text (0x200 characters) at HoverText. docs/game/tile-texts.md.
+		constexpr std::uintptr_t HoverLine = 0x0042D1F0;
+		constexpr std::uintptr_t HoverName = 0x0042D4A0;
+		constexpr std::uintptr_t HoverText = 0x00740780;
+		// The Workshop's list of things to make, thiscall (player + PlayerManufactureList, kind: 1 a trap, type) ret 8: takes one out;
+		// 1 when it was the one being made. The list of unfinished things, thiscall (player + PlayerBlueprints, thing tag) ret 4.
+		constexpr std::uintptr_t ManufactureListRemove = 0x005069E0;
+		constexpr std::uintptr_t BlueprintListRemove = 0x005056E0;
+		// ---- For mods' simulation code (IModGame) [all verified in the assembly].
+		// A player's gold changes, thiscall (player, amount, count only, tile x, tile y) ret 0x10. With a place it goes into their
+		// Treasuries and Heart; what does not fit falls on that tile.
+		constexpr std::uintptr_t PlayerChangeGold = 0x004BA420;
+		// Damage (an amount below 0) to a creature, door, trap or object, thiscall (thing, amount, attacking player's tag, flag) ret 0xC.
+		constexpr std::uintptr_t ThingTakeDamage = 0x004B2CE0;
+		// Whether another player is this one's enemy, thiscall (player, other player's tag) ret 4.
+		constexpr std::uintptr_t PlayerIsEnemy = 0x004BF390;
+		// Whether a creature is in the air now, fastcall (creature).
+		constexpr std::uintptr_t CreatureIsFlying = 0x0048ED40;
+		// In a creature's turn right after its speed has moved it (0x48A20B): not 0 when it does not walk this turn, fastcall (creature).
+		constexpr std::uintptr_t CreatureSkipsWalking = 0x004739C0;
+		// A thing's look moves on a turn (its animation's frame), fastcall (thing + ThingLook).
+		constexpr std::uintptr_t ThingLookAdvance = 0x004B3AD0;
 		// The percent of its cost that anything sells for (a byte), read by all three prices (0x4A77E0, 0x4AABB0, 0x4EBF20).
 		constexpr std::uintptr_t SellPercent = 0x006F28EA;
 		// Shows money floating up from a place, thiscall (world, ...4 arguments) ret 0x10.
@@ -583,6 +732,64 @@ namespace KeeperForge2::Game {
 		// thiscall (world, action), ret 4: data3 bit 0x8000000 is a melee hit at what is in front. Leaving a creature, an
 		// action handler that reads only the action's player tag, thiscall (world, action), ret 4.
 		constexpr std::uintptr_t PossessedAttackAction = 0x00514830;
+		// Creatures' spells (CreatureSpells, docs/game/creature-spells.md). A type's spell by its place (from 0), thiscall (type's
+		// data, place) ret 4: 0x13 bytes, or an empty one past its count. A spell's time to recharge for a creature, thiscall
+		// (spell, creature) ret 4.
+		constexpr std::uintptr_t CreatureSpellEntry = 0x004943F0;
+		// Where the game tests a shot's number (EffectRegistry, docs/game/effects.md): 0x1E, a spell cast by the AI, by a possessed
+		// creature with a target and with none (the number is the spell data's + 0x44); 0x2B, a shot (+ 0x124) hitting a creature.
+		constexpr std::uintptr_t SpellCastShotRule = 0x004986E3;
+		constexpr std::uintptr_t PossessedTargetShotRule = 0x00515287;
+		constexpr std::uintptr_t PossessedNoTargetShotRule = 0x0051535C;
+		constexpr std::uintptr_t ShotHitRule = 0x004ADC5B;
+		constexpr std::uintptr_t SpellRechargeTime = 0x004F7AB0;
+		// The AI's choice of a ready spell: the best one's time of use, the candidate's, and the two recharge calls.
+		constexpr std::uintptr_t SpellChoiceBestTime = 0x0045CDBE;
+		constexpr std::uintptr_t SpellChoiceCandidateTime = 0x0045CDF6;
+		constexpr std::uintptr_t SpellChoiceRecharges[] = { 0x0045CDE0, 0x0045CE1B };
+		// Every other place that reads or writes a spell's time of use (creature + 0x41B, three of them).
+		constexpr std::uintptr_t SpellTimeStores[] = { 0x0045FBE5, 0x004600B2, 0x0046523C, 0x0046533E, 0x00485744, 0x005153B0 };
+		constexpr std::uintptr_t SpellTimeSetUp = 0x00487623;
+		constexpr std::uintptr_t SpellReadyTime = 0x0048C83F;
+		constexpr std::uintptr_t SpellReadyAddTime = 0x0048C886;
+		constexpr std::uintptr_t SpellProgressTime = 0x0048C8F8;
+		// The loops over a creature's spells, each ending at a fixed 3 (the second is the AI's choice).
+		constexpr std::uintptr_t SpellLoops[] = { 0x0045ABFA, 0x0045CE52, 0x0046526B, 0x004F2FCD };
+		// Possession: choosing a spell, thiscall (interface, number) ret 4; the key handler before its melee and spell keys and where it ends;
+		// the loop for the first spell; the icons' loop; the number after the last spell, which is Group; and the action's reader.
+		constexpr std::uintptr_t InterfaceChooseSpell = 0x0040F9E0;
+		constexpr std::uintptr_t PossessionKeys = 0x004058D3;
+		constexpr std::uintptr_t PossessionKeyHandled = 0x00406514;
+		constexpr std::uintptr_t PossessionFirstSpell = 0x0040FE7E;
+		constexpr std::uintptr_t PossessionIcons = 0x0042184C;
+		// The melee icon: just before it is drawn (the possession icon is, and the place of the next one is known), and after it.
+		constexpr std::uintptr_t PossessionMeleeIcon = 0x00421459;
+		constexpr std::uintptr_t PossessionMeleeIconEnd = 0x0042161A;
+		constexpr std::uintptr_t PossessionGroupKey = 0x00405954;
+		constexpr std::uintptr_t PossessionGroupChosen = 0x0040FA04;
+		constexpr std::uintptr_t PossessionGroupKept = 0x0040FA23;
+		constexpr std::uintptr_t PossessionGroupAim = 0x0040BE38;
+		constexpr std::uintptr_t PossessionGroupAttack = 0x004104E7;
+		constexpr std::uintptr_t PossessionGroupIcon = 0x00421D4D;
+		constexpr std::uintptr_t PossessedActionGroup = 0x0051503F;
+		constexpr std::uintptr_t PossessedActionSpell = 0x005148F2;
+		// Pages of spells. The interface's own lookups of a spell by its place: aiming, choosing (two), its icon (two); how far it has
+		// recharged; whether the chosen one is ready; and where the attack action's three data words are stored.
+		constexpr std::uintptr_t PossessionSpellEntries[] = { 0x0040BE48, 0x0040FA3D, 0x0040FA54, 0x00421629, 0x00421646 };
+		constexpr std::uintptr_t PossessionSpellProgress = 0x00421679;
+		constexpr std::uintptr_t PossessionSpellReady = 0x004104F8;
+		constexpr std::uintptr_t PossessedActionWords = 0x0041052E;
+		// The AI's chosen spell, four bits of creature + 0x529: the three places that write one, and those that read it (its entry,
+		// ready, and starting the cast state).
+		constexpr std::uintptr_t ChosenSpellWrites[] = { 0x0045DE66, 0x0045DF9F, 0x0045AC97 };
+		constexpr std::uintptr_t ChosenSpellEntry = 0x0045A5FE;
+		constexpr std::uintptr_t ChosenSpellReady[] = { 0x0045FB70, 0x0046001C };
+		constexpr std::uintptr_t ChosenSpellCast[] = { 0x0045FB96, 0x00460042 };
+		// Is a creature's spell ready, thiscall (creature, type's data, place) ret 8; how far it has recharged (0 to 100), the same;
+		// starting a state, thiscall (creature, state, frames, spell's place, target, flag) ret 0x14.
+		constexpr std::uintptr_t CreatureSpellReady = 0x0048C800;
+		constexpr std::uintptr_t CreatureSpellProgress = 0x0048C8B0;
+		constexpr std::uintptr_t CreatureStartState = 0x004969D0;
 		constexpr std::uintptr_t StopPossessionAction = 0x00514590;
 		// Whether a creature's melee is ready, thiscall (creature, creature data), ret 4.
 		constexpr std::uintptr_t CreatureMeleeReady = 0x0048C9B0;
@@ -681,9 +888,17 @@ namespace KeeperForge2::Game {
 		// held (+ 0xD92 bit 8, or a move under way at + 0xDD8), zoom (+ 0xD80) += amount, kept from the minimum
 		// (+ 0xD50) to the maximum (+ 0xD54) - 1. The zoom keys and the mouse wheel go through it.
 		constexpr std::uintptr_t CameraZoomBy = 0x00449CA0;
+		// The camera's change to another view, thiscall (camera, mode, thing's tag) ret 8. Leaving a keeper view it keeps the zoom
+		// (CameraKeptZoom); coming back to one it goes to that, but within the game's own limits.
+		constexpr std::uintptr_t CameraChangeView = 0x0044ACE0;
 		// The network object and its data send, thiscall (network, data, size, target), ret 0xC. Target 0xFFFF is everyone.
 		constexpr std::uintptr_t NetworkObject = 0x00758160;
 		constexpr std::uintptr_t NetworkSendData = 0x0055AC20;
+		// The same for guaranteed data (thiscall (network, data, size, target), ret 0xC), and the network library's message
+		// callback, stdcall (sender's slot, message, size, kind, network) ret 0x14: kinds 1, 2, 3, 0xA, 0xC system, 4 data,
+		// 5 guaranteed, 6 chat [reference: Flame MLDPlay_HandleMessage_callback].
+		constexpr std::uintptr_t NetworkSendGuaranteed = 0x0055AC90;
+		constexpr std::uintptr_t NetworkMessageCallback = 0x00559ED0;
 		// Multiplayer lobby (front end window 32): its window config and button list (Add Computer Player is id 528
 		// there too, the player list selection is PlayerListSelection, the chat is 0x1CD / 0x1CC)
 		constexpr std::uintptr_t MultiplayerWindowConfig = 0x006B39A0;
@@ -799,6 +1014,27 @@ namespace KeeperForge2::Game {
 		// 0xFFFF; add esp, 8" (8 bytes), then "and eax, 0x7FF" at the resume address. ESI is the target creature.
 		constexpr std::uintptr_t BackstabAngle = 0x004990DB;
 		constexpr std::uintptr_t BackstabAngleResume = 0x004990E3;
+		// The world's room array: made by RoomsCreate, thiscall (rooms, world) ret 4, as 96 * 7 = 0x2A0 rooms of 0xA9 bytes
+		// with the count in front ("push 0x1BBA4" to the allocator, "push 0x2A0" and "mov [eax], 0x2A0" for the
+		// constructor loop, "cmp eax, 0x1BBA0" ending its setup loop); a second loop over all of them ends with
+		// "cmp ecx, 0x1BBA0" (0x4EC3F7), and making a room stops at "cmp [esi + 0x12], 0x2A0" (0x4EC495). The four
+		// byte values sit at these places.
+		constexpr std::uintptr_t RoomsCreate = 0x004EC000;
+		constexpr std::uintptr_t RoomsAllocSize = 0x004EC01C;
+		constexpr std::uintptr_t RoomsConstructCount = 0x004EC044;
+		constexpr std::uintptr_t RoomsStoredCount = 0x004EC050;
+		constexpr std::uintptr_t RoomsSetupEnd = 0x004EC0F5;
+		constexpr std::uintptr_t RoomsResetEnd = 0x004EC3F9;
+		constexpr std::uintptr_t RoomsMakeLimit = 0x004EC498;
+		// Edge scrolling in the interface's key tick (0x406DF0): the four jumps that skip a move when the pointer is not
+		// within 5 pixels of an edge (jge, jle, jge, jle), with their opcodes.
+		struct EdgeScrollSkip {
+			std::uintptr_t address;
+			std::uint8_t opcode;
+		};
+		constexpr EdgeScrollSkip EdgeScrollSkips[] = { { 0x00406E71, 0x7D }, { 0x00406E83, 0x7E }, { 0x00406E97, 0x7D }, { 0x00406EAD, 0x7E } };
+		// "cmp eax, 0xF; jle +0x18": a bonus of 15% or less is none (EDX already holds the plain damage). jmp = never.
+		constexpr std::uintptr_t MeleeBonusTest = 0x00499122;
 		// Whether a creature can be attacked (0x45A8B0, fastcall (creature)): "mov eax, [esi + 0x25E]" (6 bytes) starts the
 		// test of its state's flags (0x6DA8C8 + state * 0x19, bit 4: a sleep-type state); the resume address follows it, and
 		// the skip address is past the test's "jnz" (on to the attacker slots).
@@ -1024,11 +1260,54 @@ namespace KeeperForge2::Game {
 		// (thiscall (primitive, index, entry) ret 8), and 0x58A150 draws it (cdecl ()); the draw calls happen there, or
 		// inside an add when the buffer is full (0x58A000) [verified in the assembly]. The models' adds: creatures'
 		// meshes (CEngineAnimMesh, vtable 0x66FD64) 0x5848B0 and objects' (CEngineDynamicMesh, vtable 0x66FD1C) 0x582CE0
-		// [vtables verified; class names reference: Flame's mapping]. Terrain is drawn by other primitives.
+		// [vtables verified; class names reference: Flame's mapping]. Terrain is drawn by other primitives: each tile's
+		// meshes (floors, walls, wall tops) are static meshes (CEngineStaticMesh, vtable 0x66FD8C, made by the engine
+		// interface's + 0xF0 0x59A200 and + 0xF4 0x59A050, called per tile from 0x43C310), whose add is 0x586150
+		// (mov eax, [ecx+0x2C]; xor edx, edx; mov dx, [ecx+0x1A]) [verified in the assembly]. Its + 0xF0 takes a last
+		// byte 1 (blue) or 2 (red) that tints the mesh and sets its flag 0x200 (the dig and highlight colors).
 		constexpr std::uintptr_t EngineBatchBegin = 0x00589D90;
 		constexpr std::uintptr_t EngineBatchDraw = 0x0058A150;
 		constexpr std::uintptr_t AnimMeshAddTriangles = 0x005848B0;
 		constexpr std::uintptr_t DynamicMeshAddTriangles = 0x00582CE0;
+		constexpr std::uintptr_t StaticMeshAddTriangles = 0x00586150;
+		// Fog of war (fog_smoothing) [verified in the assembly]. The tile drawer's 0x43C310 (thiscall (drawer, x, y, ...)
+		// ret 0x10; vtable 0x66CDC4; push -1; push 0x64A824) makes one tile's meshes: 0x43E320 (thiscall (drawer, x, y,
+		// terrain data, lists) ret 0x10; sub esp, 8; push ebx; push ebp; push esi; mov ebx, [esp+0x1C]) lists them, and
+		// for a tile the player has not seen it asks the world's terrain getter 0x508DD0 (thiscall (world, id) ret 4;
+		// mov eax, [esp+4]; mov ecx, [ecx+0x15A4]; world vtable 0x66E3EC + 0x70) for terrain 0x1B (Fog Of War, drawn with
+		// the Rock meshes) in place of the tile's own. Then 0x43C310 makes each piece through the engine interface's
+		// + 0xF0 / + 0xF4, and last, on some open tiles, a dark lid: terrain 0x1B asked for again, its mesh made through
+		// + 0xF4 with flags 0x2090, its color by the tile's distance from the view's middle. 0x59A050 places a piece at
+		// (x + 0.5, y + 0.5): tile (x, y) covers world x to x + 1. Every static mesh is made by 0x585F90 (thiscall (mesh,
+		// place, mesh data, texture, flags, color, scale, 0, highlight) ret 0x20; push -1; push 0x64FBF3), flags kept at
+		// mesh + 0x10. A batch's vertex count is 0x76F314 (the draw 0x58A000 hands it to DrawIndexedPrimitive, vertices
+		// from 0), its triangle count 0x76C2E4; batches with flag 0x200 (batch + 0x10) are gathered and drawn later.
+		// The + 0xF4 itself (0x59A050), thiscall (interface, x, y, mesh number, turn 0 to 3 of the table at 0x795640 (0 none),
+		// color (3 bytes), flags, ?, scale (4096 is 1), tint) ret 0x24; push -1; push 0x6500DB. Floors that are one mesh (the dirt
+		// path's, terrain data + 0xF) come through here with turn 0, made again every frame. A mesh number is an index of the
+		// names at *(0x766A6C) (0xC bytes each, the name first); 0x57EF30, cdecl (name, load now, 1, kind 2), gives a name's
+		// number, adding it when new; its file is then read when it is first drawn (0x57ED30) [verified in the assembly].
+		constexpr std::uintptr_t TilePieceMake = 0x0059A050;
+		constexpr std::uintptr_t MeshNumberByName = 0x0057EF30;
+		constexpr std::uintptr_t MeshNames = 0x00766A6C;
+		constexpr std::uintptr_t TileMeshes = 0x0043C310;
+		constexpr std::uintptr_t TileMeshList = 0x0043E320;
+		constexpr std::uintptr_t WorldTerrainData = 0x00508DD0;
+		constexpr std::uintptr_t StaticMeshConstruct = 0x00585F90;
+		constexpr std::uintptr_t EngineBatchVertexCount = 0x0076F314;
+		constexpr std::uintptr_t EngineBatchCurrent = 0x0076C2F0;
+		constexpr std::uint32_t FogTerrainId = 0x1B;
+		// rock_smoothing: seen Rock (2), Gold (6) and Gems (7) are shaped as the fog's Rock blocks are [verified: the ids in
+		// Terrain.kwd, record + 0x1D6; Fog Of War there is 27, the id the game asks for]. A tile's terrain id from its terrain
+		// data: (data - *(world + 0x15A4)) / 0x1CC, the world being *(*(drawer + 4) + 0x14) [verified in 0x43E320 and
+		// 0x508DD0].
+		constexpr std::uint32_t RockTerrainId = 2;
+		constexpr std::uint32_t GoldTerrainId = 6;
+		constexpr std::uint32_t GemsTerrainId = 7;
+		constexpr std::uintptr_t DrawerBridge = 0x4;
+		constexpr std::uintptr_t BridgeWorld = 0x14;
+		constexpr std::uintptr_t WorldTerrainTable = 0x15A4;
+		constexpr std::uintptr_t TerrainDataSize = 0x1CC;
 		// The engine's flags (0x10 bump du/dv in use, 0x20 with luminance). Liquid surfaces: thiscall 0x5873A0 makes one
 		// (arguments ..., 4 texture, 5 bump map, 6 environment map, 7 flags (0x8000 bump), 8 opacity, ...). Water tiles
 		// (engine method 0x5A2570) use the engine's BumpWater textures (engine + 0x72, + 0x76, + 0x7A) when bump is in use
@@ -1099,6 +1378,27 @@ namespace KeeperForge2::Game {
 		// folders after the WADs. 0x55BF40 (cdecl (int* status, manager, format, ...)) adds a folder; the game folder (with
 		// its last backslash) is at resources + 0x108.
 		constexpr std::uintptr_t ResourcesAddLooseFolders = 0x0055C700;
+		// Opens a picture by its name with no ending, cdecl (file, file manager, name, kinds): tries the endings of the kinds asked
+		// for (2 ".444", 4 ".bmp", 1 and 8 ".png", in the order 1, 2, 4, 8) and gives the picture reader for the one found, or 0. Loose
+		// PNG textures (0x43E0F0) and the menus' pictures (0x5540B0, 0x554240) go through it. Its file object: made empty and closed,
+		// fastcall (file). The reader reads a picture's size and format, thiscall (reader, status, file, picture) ret 0xC.
+		constexpr std::uintptr_t OpenPicture = 0x00554000;
+		constexpr std::uintptr_t GameFileInit = 0x005B6E40;
+		constexpr std::uintptr_t GameFileClose = 0x005B6E70;
+		constexpr std::uintptr_t PictureReadHeader = 0x005B6BE0;
+		// The name a texture asked for is known by, cdecl (resolved name's buffer, name, flags: 1 = "unique_" before it): 1 if the
+		// texture file or a loose PNG has it, else 0. Only called by the texture maker 0x5924A0, before it looks for the texture
+		// among those already made; the panel's pictures come through there too.
+		constexpr std::uintptr_t ResolveTextureName = 0x0059A3C0;
+		// The texture file (EngineTextures.dat): its names list ("<name>MM<level>"), which NameListFind, thiscall (list; name) ret 4,
+		// gives an index in (or below 0); entries of 12 bytes, at + 4 the offset in the file; and the open file (a C FILE*). A texture
+		// starts with its width and height, 4 bytes each (read so at 0x590F2D). The game's own fseek and fread, for that file.
+		constexpr std::uintptr_t NameListFind = 0x0058DF40;
+		constexpr std::uintptr_t TextureFileNames = 0x0079250C;
+		constexpr std::uintptr_t TextureFileEntries = 0x00792918;
+		constexpr std::uintptr_t TextureFile = 0x007920E0;
+		constexpr std::uintptr_t GameFseek = 0x00637EB0;
+		constexpr std::uintptr_t GameFread = 0x00638040;
 		// A player's set-up for a level, thiscall (player, value) ret 4: fills its portal table (+ 0xB57) with the world's
 		// creature types 0-45 in list order. The portal's per-tick pass over that table (0x4DBD90) takes the type for slot
 		// i from the world's list (place i) at 0x4DBDC7: "mov ecx, [world]; push eax; mov edx, [ecx]; call [edx + 0xB8]"
@@ -1192,6 +1492,14 @@ namespace KeeperForge2::Game {
 		// thiscall (settings, name) ret 4
 		constexpr std::uintptr_t SavePlayerName = 0x00561F60;
 		// cdecl (size) and cdecl (pointer)
+		// The C runtime's heap: __nh_malloc (cdecl (size, call new handler); malloc 0x637BB0 and new 0x634E80 go through
+		// it), free, realloc, calloc and _msize (the exit list's growth 0x6347BC uses it) [reference: Flame names, verified
+		// as the callers and bodies]. Only __nh_malloc reaches __heap_alloc 0x637C20.
+		constexpr std::uintptr_t CrtNewHandlerMalloc = 0x00637BD0;
+		constexpr std::uintptr_t CrtFree = 0x00638350;
+		constexpr std::uintptr_t CrtRealloc = 0x00637A00;
+		constexpr std::uintptr_t CrtCalloc = 0x00638650;
+		constexpr std::uintptr_t CrtSize = 0x006393F0;
 		constexpr std::uintptr_t GameAlloc = 0x005B75F0;
 		constexpr std::uintptr_t GameFree = 0x006341B0;
 		// Receiving the host's lobby message (199): "cmp eax, edx; jnz" (8 bytes) compares the message's size (EAX) with
@@ -1229,8 +1537,6 @@ namespace KeeperForge2::Game {
 		// The local player interface itself, a fixed object (used as ECX at 0x410710; its menu view, + 0x2737, was logged at
 		// 0x6D1147 in game).
 		constexpr std::uintptr_t PlayerInterface = 0x006CEA10;
-		// Looks up a text by id, thiscall (text table, id) ret 4. Returns the game's multibyte string, or 0.
-		constexpr std::uintptr_t TextGetString = 0x0062D960;
 		// Game multibyte text to wide text, cdecl (text, out, size). The reverse is ConvertText. Both return 1 on success.
 		constexpr std::uintptr_t TextToWide = 0x00553B90;
 		// The Good player's tag
@@ -1244,6 +1550,11 @@ namespace KeeperForge2::Game {
 		constexpr std::uintptr_t CreatureNextWorker = 0x004775EC;
 		// World setup: "cmp al, 3" before giving lobby AI to (or removing) keepers; keeper 1 (player 3) was skipped
 		constexpr std::uintptr_t WorldSetupKeeperCheck = 0x0050CB97;
+		// The lobby's AI list world setup reads there (0x50CBA4): a dword per keeper slot (player number - 3), the AI type,
+		// 0xFF for a human, 9 for an empty slot; written when a skirmish starts (docs/game/skirmish-lobby.md).
+		constexpr std::uintptr_t SkirmishSlotAi = 0x0075AF4B;
+		constexpr std::uint32_t SkirmishSlotCount = 4;
+		constexpr std::uint32_t SkirmishSlotHuman = 0xFF;
 	}
 	// Offsets inside the GOG patch.dll (from its module base)
 	namespace GogPatch {
@@ -1253,6 +1564,17 @@ namespace KeeperForge2::Game {
 		// "cmp [ScaleMode setting], 0" in its present rectangle setup, and the setting (0 = stretch, 1 = keep shape)
 		constexpr std::uintptr_t PresentReadsScaleMode = 0x1826;
 		constexpr std::uintptr_t ScaleModeSetting = 0x24DA8;
+	}
+	// The game's network library (WEANETR.dll): its UDP packets. Each starts with a 12-byte header: 0xBF, then the
+	// packet's kind. Kind 6 is a game (session) description, 0xB0 bytes: the header, then the 0xA4-byte description
+	// copied from the service + 0x186 (at 0x10002341, 0x10005A80). The description's + 0x50 is the host's socket
+	// (port, SOCKET, IPv4 address: 2 + 4 + 4 bytes, copied from the service + 0x571 at 0x10001E5C), so the address
+	// joiners connect to is at packet + 0x62. Every send goes through 0x10005E90 to sendto.
+	namespace NetworkLibrary {
+		constexpr std::uint8_t PacketSignature = 0xBF;
+		constexpr std::uint8_t SessionDescriptionKind = 6;
+		constexpr std::size_t SessionDescriptionSize = 0xB0;
+		constexpr std::size_t SessionDescriptionAddress = 0x62;
 	}
 	namespace Offset {
 		constexpr std::uintptr_t GuiViewTiles = 0x4;
@@ -1377,18 +1699,31 @@ namespace KeeperForge2::Game {
 		constexpr std::uintptr_t TileRoom = 0x2;
 		constexpr std::uintptr_t TileOwner = 0x8;
 		constexpr std::uintptr_t TileTerrain = 0xA;
+		// Whether this machine's player has seen the tile: + 9 bit 0x20, or + 0xB bit 0x40 (the tile drawer draws unseen ones as
+		// Fog Of War, with Rock's own meshes).
+		constexpr std::uintptr_t TileSeen = 0x9;
+		constexpr std::uint8_t TileSeenBit = 0x20;
+		constexpr std::uintptr_t TileScanned = 0xB;
+		constexpr std::uint8_t TileScannedBit = 0x40;
 		// A room's tiles are a chain: the room holds its first and last as two bytes, x then y (0, 0 for none), and each tile the
 		// next the same way. Their order is the order they were added, and the room's object placing walks it in that order
 		// (0x4DE220 for a Hatchery, 0x4EF1F0) [verified in code].
 		constexpr std::uintptr_t TileNextInRoom = 0x4;
 		constexpr std::uintptr_t RoomFirstTile = 0x2D;
 		constexpr std::uintptr_t RoomLastTile = 0x2F;
+		// A 3x1 hero gate's direction (int, 0 to 3), set by the room record's maker 0x521420.
+		constexpr std::uintptr_t RoomGateDirection = 0x9B;
 		// A terrain's flags: bit 0x10, this terrain is part of a room. A room type's flags: bit 1, built over water; bit 2, over
 		// lava.
 		constexpr std::uintptr_t TerrainFlags = 0x17B;
 		constexpr std::uintptr_t RoomDataFlags = 0x43D;
+		// A room type's data: the text id of its name. A room: its type's data.
+		constexpr std::uintptr_t RoomDataNameText = 0x443;
+		constexpr std::uintptr_t RoomData = 0x19;
 		// The player interface: what is under the hand. Tile x and y, kept inside the map.
 		constexpr std::uintptr_t InterfaceUnderHand = 0x1068;
+		// What the hover text was last about (16 bit): a tag, or x + y + 1 for a tile itself.
+		constexpr std::uintptr_t InterfaceHoverSubject = 0x10BE;
 		constexpr std::uintptr_t UnderHandTileX = 0x8;
 		constexpr std::uintptr_t UnderHandTileY = 0xC;
 		// The player interface: its GUI manager, the view the options menu draws into (made 2560x1280 in layout units, drawn
@@ -1396,7 +1731,15 @@ namespace KeeperForge2::Game {
 		constexpr std::uintptr_t InterfaceGuiManager = 0x10C6;
 		// A window: drawn and clickable. The interface: the side panel is out, a byte.
 		constexpr std::uintptr_t WindowShown = 0x48;
+		constexpr std::uintptr_t WindowWidth = 0x1C;
+		// The side panel's Creatures tab: how many portraits are shown, the workers' at its left included, and columns of them.
+		constexpr std::uintptr_t InterfaceCreaturesShown = 0x91;
+		constexpr std::uintptr_t InterfaceCreatureColumns = 0xD9;
 		constexpr std::uintptr_t InterfacePanelOut = 0x109;
+		// A thing that is drawn (creature, object, trap, door): its picture's resource, 0 while it has none.
+		constexpr std::uintptr_t ThingPicture = 0x6C;
+		// The interface: whether each of the side panel's four tabs has its panel open, 32 bits each, the first at + 4 from here.
+		constexpr std::uintptr_t InterfacePanelOpen = 0x65;
 		constexpr std::uintptr_t InterfaceMenuView = 0x2737;
 		constexpr std::uintptr_t InterfaceObjectiveOpen = 0x2726;
 		// A view: bits per pixel, pixels, pitch, width and height in pixels.
@@ -1434,6 +1777,7 @@ namespace KeeperForge2::Game {
 		constexpr std::uintptr_t CameraPosition = 0xD68;
 		constexpr std::uintptr_t CameraZoom = 0xD80;
 		// The zoom's limits, as CameraZoomBy keeps it.
+		constexpr std::uintptr_t CameraKeptZoom = 0xDE0;
 		constexpr std::uintptr_t CameraZoomMin = 0xD50;
 		constexpr std::uintptr_t CameraZoomMax = 0xD54;
 		constexpr std::uintptr_t CameraTurn = 0xD84;
@@ -1441,6 +1785,12 @@ namespace KeeperForge2::Game {
 		constexpr std::uintptr_t CameraLean = 0xD88;
 		constexpr std::uintptr_t CameraViewA = 0xD8A;
 		constexpr std::uintptr_t CameraViewB = 0xD8E;
+		// Camera: the game's settings for each view (mode), 0x98 bytes each from its data: the zoom it starts with, its lean and tilt.
+		constexpr std::uintptr_t CameraViewRecords = 0x28;
+		constexpr std::uintptr_t CameraViewRecordSize = 0x98;
+		constexpr std::uintptr_t ViewRecordZoom = 0x74;
+		constexpr std::uintptr_t ViewRecordLean = 0x92;
+		constexpr std::uintptr_t ViewRecordTilt = 0x94;
 		// Camera: where its own smooth move (a view change; CameraFinishTween with a time starts one) goes, the same
 		// values in the same order, then the mode it ends in.
 		constexpr std::uintptr_t CameraTweenPosition = 0xDB6;
@@ -1471,6 +1821,8 @@ namespace KeeperForge2::Game {
 		// Next player in the world's list (from world + 0x7A), and mana
 		constexpr std::uintptr_t PlayerNext = 0x3A;
 		constexpr std::uintptr_t PlayerMana = 0x82;
+		// A player's most mana: the mana income (0x4C10E0) keeps mana from 0 to this.
+		constexpr std::uintptr_t PlayerMaxMana = 0x10EA;
 		// Availability lists: count, then a pointer to 9-byte entries { id, state (int) }. Rooms, then doors and traps
 		// (in the order the map script's "make available" uses: 3 = +0x5E list, 4 = +0x66 list).
 		constexpr std::uintptr_t PlayerRoomCount = 0x56;
@@ -1488,6 +1840,16 @@ namespace KeeperForge2::Game {
 		constexpr std::uintptr_t WorldFirstCreatureType = 0xAC;
 		constexpr std::uintptr_t WorldNextCreatureType = 0xB0;
 		constexpr std::uintptr_t WorldCreatureData = 0xC0;
+		// World vtable + 0x188 (0x50DB20, thiscall (world, object type) ret 4): an object type's data, from the array at world
+		// + 0x15F4 (0x11D bytes each, the type at + 0x113). A thing's object data is at thing + 0x12D. Its flags (Objects.kwd
+		// record + 0x344) are at data + 0xF4: 0x4000 an obstacle, which the pathfinder (0x4D12B0) steers round as a circle
+		// (data + 0xF8 its size) and 0x453600 counts as blocking its tile. Of the gold objects only Gold Pile 1 (type 3,
+		// the heaps on Treasury tiles and dropped gold) has it [verified in the export and Objects.kwd].
+		constexpr std::uintptr_t WorldObjectData = 0x188;
+		constexpr std::uintptr_t ThingObjectData = 0x12D;
+		constexpr std::uintptr_t ObjectDataFlags = 0xF4;
+		constexpr std::uint32_t ObjectFlagObstacle = 0x4000;
+		constexpr std::uint8_t GoldPileObjectType = 3;
 		constexpr std::uintptr_t WorldCreatureTypeCount = 0xC4;
 		// World vtable: the creature type at a place in the list (0 up), thiscall (world, index) ret 4, returns the type.
 		constexpr std::uintptr_t WorldCreatureTypeAt = 0xB8;
@@ -1625,6 +1987,13 @@ constexpr std::uintptr_t WorldGameSeed = 0x15A0;
 		// An object: its type, how solid it is drawn (0 to 255), and flags (bit 0: still fading in). The Dungeon Heart's Arches (86)
 		// and rings (88) start at 0 with that bit for the local player, and the heart's tick fades them in (0x4D9CB8).
 		constexpr std::uintptr_t ObjectType = 0x12C;
+		// The world's list of objects: the newest one's tag is at WorldCreatures + this (a 16 bit tag for each ThingList value),
+		// and each thing has the next older one's. A new one goes in front (0x4B4A10), the save writes the oldest first
+		// (0x4B6040) and the load makes them again in that order (0x4B65E0), so it stays by age [verified].
+		constexpr std::uintptr_t ObjectsNewest = 0x4;
+		constexpr std::uintptr_t ThingNextOlder = 0x8;
+		// Which way it is turned, 16 bits, 0x800 a full turn (the bed maker gives each bed a random one right after making it).
+		constexpr std::uintptr_t ObjectAngle = 0xF4;
 		// ThingList's value for an object (tested: the Dungeon Heart's Arches are found by it).
 		constexpr std::int32_t ObjectsList = 2;
 		constexpr std::uintptr_t ThingAlpha = 0x8F;
@@ -1633,6 +2002,35 @@ constexpr std::uintptr_t WorldGameSeed = 0x15A0;
 		constexpr std::uintptr_t ThingOwnerTag = 0x28;
 		constexpr std::uintptr_t TrapDoorType = 0xF6;
 		constexpr std::uintptr_t ThingRemoveSlot = 0x30;
+		// The slot that ends a thing's health: its next turn destroys it, as when it is sold [verified: 0x4C3B08].
+		constexpr std::uintptr_t ThingDestroySlot = 0x20;
+		// A trap: the turn it was made on (its idle effect, when its type has one, moves it on), and flags: 0x20 not finished.
+		constexpr std::uintptr_t TrapMadeTurn = 0x103;
+		constexpr std::uintptr_t TrapFlags = 0x10C;
+		constexpr std::uint8_t TrapUnfinishedFlag = 0x20;
+		// A player's first trap (the next at CreatureNextOwned); the Workshop's progress (16 bit), list and unfinished things.
+		constexpr std::uintptr_t PlayerFirstTrap = 0xC;
+		constexpr std::uintptr_t PlayerManufactureProgress = 0x217;
+		constexpr std::uintptr_t PlayerManufactureList = 0x219;
+		constexpr std::uintptr_t PlayerBlueprints = 0xA21;
+		// The interface: the trap type held.
+		constexpr std::uintptr_t InterfaceHeldTrap = 0x13E8;
+		// The world's effect maker, thiscall (world, effect, player tag, position, angle (16 bit), made thing) ret 0x14.
+		constexpr std::uintptr_t WorldMakeEffect = 0x38C;
+		// A thing's look: its animation's last frame and the present one.
+		constexpr std::uintptr_t ThingLook = 0x44;
+		constexpr std::uintptr_t LookLastFrame = 0x30;
+		constexpr std::uintptr_t LookFrame = 0x34;
+		// 1 and 0 for a thing on the map; 2 while it is nowhere (held in a hand).
+		constexpr std::uintptr_t ThingPlaced = 0x16;
+		constexpr std::int32_t ThingPlacedNowhere = 2;
+		// A creature: turns of poison left, what it takes a turn and whose it is; turns on fire left (flames and sound only) and
+		// whose fire it is. All 16 bit, counted down by 0x48E160 and saved with the game.
+		constexpr std::uintptr_t CreaturePoisonTurns = 0x45D;
+		constexpr std::uintptr_t CreaturePoisonDamage = 0x45F;
+		constexpr std::uintptr_t CreaturePoisonPlayer = 0x461;
+		constexpr std::uintptr_t CreatureFireTurns = 0x469;
+		constexpr std::uintptr_t CreatureFirePlayer = 0x46B;
 		// The tile drawer (TileDraw): its renderer, and the index of its box piece in EngineThingTable (0 for none). The renderer's
 		// slot +0xE8 draws an engine thing on a tile, thiscall (renderer, x, y, thing, 0), 0 when it failed.
 		constexpr std::uintptr_t DrawerRenderer = 0x9E;
@@ -1670,6 +2068,20 @@ constexpr std::uintptr_t WorldGameSeed = 0x15A0;
 		// target, when its melee last hit (game turn), the possessed creature it follows, and (on the possessed one) its
 		// number of followers (32 bit).
 		constexpr std::uintptr_t CreatureHunger = 0x29A;
+		// Hunger's growth (the state block's hunger step, 0x477C20, run by the creature's think 0x476FC0, which the creature
+		// tick skips while it is possessed, + 0x3E6 bit 0x80, at 0x48A026): every CreatureDataHungerPeriod turns (32 bit)
+		// since the last growth (CreatureLastHungerTurn, state block + 0x48, 32 bit) hunger grows by the type's rate (byte),
+		// at levels above 1 times the settings' percent table (16 bit by level) / 100. Workers (data flags + 0x686 bit 1)
+		// are never hungry (the think skips the step for them). A creature wants to eat once hunger reaches one step.
+		constexpr std::uintptr_t CreatureLastHungerTurn = 0x296;
+		constexpr std::uintptr_t CreatureDataHungerPeriod = 0x5CE;
+		constexpr std::uintptr_t CreatureDataHungerRate = 0x66D;
+		constexpr std::uintptr_t SettingsLevelHungerPercent = 0x171;
+		// Tiredness's growth, in the same step: when CreatureDataAwakeTime turns (32 bit) have passed since the last sleep
+		// (CreatureLastSleepTurn, state block + 0x54), sleep left (CreatureSleepLeft) is set to the sleep length and the
+		// last sleep to now (not in states whose table entry has flag 0x10). Sleep left above 0: the creature is tired.
+		constexpr std::uintptr_t CreatureLastSleepTurn = 0x2A2;
+		constexpr std::uintptr_t CreatureDataAwakeTime = 0x5D2;
 		// A player's gold (32 bit); the world's player events (passed to PlayerEvent).
 		constexpr std::uintptr_t PlayerGold = 0x7E;
 		constexpr std::uintptr_t WorldEvents = 0x2E54;
@@ -1785,6 +2197,11 @@ constexpr std::uintptr_t WorldGameSeed = 0x15A0;
 		// Live button (the button setup copies these from its config): shown (int, 1 = yes), id, and for text labels
 		// the text
 		constexpr std::uintptr_t ButtonShown = 0x61;
+		// Live button: its layout box (4 ints, for GuiBoxToScreen), highlighted when the mouse is over it, and the mouse over it
+		// (the options menu's text buttons, 0x428A30, draw at full brightness with both, else 200)
+		constexpr std::uintptr_t ButtonLayoutBox = 0x14;
+		constexpr std::uintptr_t ButtonHighlights = 0x38;
+		constexpr std::uintptr_t ButtonMouseOver = 0x49;
 		constexpr std::uintptr_t ButtonId = 0x74;
 		constexpr std::uintptr_t ButtonText = 0x80;
 		// Slider vtable: set value, thiscall (slider, value) ret 4, clamped to its range
@@ -1821,6 +2238,7 @@ constexpr std::uintptr_t WorldGameSeed = 0x15A0;
 	// Object types (ObjectType): an egg (laid in a Hatchery, hatches into a chicken, type 9).
 	constexpr std::uint8_t ObjectEgg = 0x2F;
 	constexpr std::uint8_t ObjectChicken = 9;
+	constexpr std::uint8_t ObjectWarlockBed = 27;
 	constexpr std::uint8_t CreateImpSpell = 4;
 	constexpr std::uint32_t SpellAvailable = 3;
 	// States in the room, door, trap and spell availability lists

@@ -5,6 +5,7 @@
 #include "HookManager.h"
 #include "Logger.h"
 #include "Memory.h"
+#include "RoomRegistry.h"
 #include "SessionOptions.h"
 #include <algorithm>
 #include <array>
@@ -258,7 +259,7 @@ namespace KeeperForge2 {
 		std::uint32_t RoomSize(const std::uint8_t* player, std::uint8_t roomType) {
 			std::uint32_t size = 0;
 			for (auto* room = Thing(Load<std::uint16_t>(player + Offset::PlayerFirstRoom)); room != nullptr; room = Thing(Load<std::uint16_t>(room + Offset::RoomNextOwned))) {
-				if (room[Offset::RoomType] == roomType) size += Load<std::uint16_t>(room + Offset::RoomSize);
+				if (RoomRegistry::BehavesAs(room[Offset::RoomType]) == roomType) size += Load<std::uint16_t>(room + Offset::RoomSize);
 			}
 			return size;
 		}
@@ -517,7 +518,7 @@ namespace KeeperForge2 {
 		std::int32_t __fastcall PortalTickDetour(std::uint8_t* room, void* unused, std::int32_t flag) {
 			// Every portal (keeper and Mercenary): creature pools the level forgot (CreatureFixes).
 			CreatureFixes::BeforePortalChoice(room);
-			auto* player = room[Offset::RoomType] == Room::Hero_Portal ? Thing(Load<std::uint16_t>(room + Offset::RoomOwner)) : nullptr;
+			auto* player = RoomRegistry::BehavesAs(room[Offset::RoomType]) == Room::Hero_Portal ? Thing(Load<std::uint16_t>(room + Offset::RoomOwner)) : nullptr;
 			if (player == nullptr || SessionOptions::Get(SessionOption::MercenaryPortalOff)) return originalPortalTick(room, unused, flag);
 			const auto number = player[Offset::PlayerNumber];
 			if (!portalSeen[number]) {

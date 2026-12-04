@@ -1,5 +1,7 @@
 #include "DirectDrawLayer.h"
-#include "ModelSmoothing.h"
+#include "DrawShaper.h"
+#include "TextureUpscale.h"
+#include "RemoteBackend.h"
 #include "RayScene.h"
 #include "ModelDetail.h"
 #include "RayTracing.h"
@@ -13,6 +15,8 @@
 #include <ddraw.h>
 #include <d3d.h>
 #include <algorithm>
+#include <cmath>
+#include <utility>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -76,6 +80,9 @@ namespace KeeperForge2::Render::Layer {
 		bool stretch = false;
 		Renderer::VideoAreaFn videoArea = nullptr;
 		bool videoAreaLogged = false;
+		Renderer::OverlayFn overlay = nullptr;
+		// The overlay's icons, made on the backend that draws them (0: not made for this backend yet).
+		std::uint32_t overlayIcons[3]{};
 		bool vsync = false;
 		bool depthClearPending = true;
 		// config.yml gpu_blits: blits onto and out of the frame done on the card, and the shown frame kept there at a flip
@@ -99,47 +106,49 @@ namespace KeeperForge2::Render::Layer {
 		std::uint32_t textureAnisotropy = 16;
 		// config.yml model_smoothing: how many pieces a curved edge of the 3D world is cut into (ModelSmoothing.h); 0 off.
 		std::uint32_t smoothingSegments = 3;
-		bool smoothingLogged = false;
-
-		// The next mip level of a BGRA picture (alpha in the top byte), our own box filter: each texel is the average of
-		// the 2x2 it covers (an odd last row or column is left out; a side of 1 stays 1). Colors are weighted by alpha, so
-		// see-through texels do not bleed their color into the rest. binaryAlpha: every alpha of the texture is 0 or 255
-		// (cut-outs, which the alpha test drops); it stays so, a texel opaque when at least half of what it covers is, so
-		// cut-outs keep their shape far away instead of thinning out.
-		void HalveMip(const std::uint32_t* from, std::uint32_t width, std::uint32_t height, std::uint32_t* to, bool binaryAlpha) {
-			const std::uint32_t toWidth = MipLevelSize(width, 1);
-			const std::uint32_t toHeight = MipLevelSize(height, 1);
-			for (std::uint32_t y = 0; y < toHeight; ++y) {
-				const std::uint32_t y0 = std::min<std::uint32_t>(y * 2, height - 1);
-				const std::uint32_t y1 = std::min<std::uint32_t>(y * 2 + 1, height - 1);
-				for (std::uint32_t x = 0; x < toWidth; ++x) {
-					const std::uint32_t x0 = std::min<std::uint32_t>(x * 2, width - 1);
-					const std::uint32_t x1 = std::min<std::uint32_t>(x * 2 + 1, width - 1);
-					const std::uint32_t texels[4] = { from[y0 * width + x0], from[y0 * width + x1], from[y1 * width + x0], from[y1 * width + x1] };
-					std::uint32_t alphaSum = 0;
-					std::uint32_t opaque = 0;
-					std::uint32_t weighted[3]{};
-					std::uint32_t plain[3]{};
-					for (const std::uint32_t texel : texels) {
-						const std::uint32_t alpha = texel >> 24;
-						alphaSum += alpha;
-						if (alpha >= 128) ++opaque;
-						for (std::uint32_t channel = 0; channel < 3; ++channel) {
-							const std::uint32_t value = (texel >> (channel * 8)) & 0xFF;
-							weighted[channel] += value * alpha;
-							plain[channel] += value;
-						}
-					}
-					std::uint32_t result = 0;
-					for (std::uint32_t channel = 0; channel < 3; ++channel) {
-						const std::uint32_t value = alphaSum != 0 ? (weighted[channel] + alphaSum / 2) / alphaSum : (plain[channel] + 2) / 4;
-						result |= std::min<std::uint32_t>(value, 255) << (channel * 8);
-					}
-					const std::uint32_t alpha = binaryAlpha ? (opaque * 2 >= 4 ? 255u : 0u) : (alphaSum + 2) / 4;
-					to[y * toWidth + x] = result | alpha << 24;
-				}
-			}
+		// config.yml highlight_bulge: how far (pixels at 1080 lines) highlights over models and walls stand out; 0 off.
+		float highlightBulge = 2.0f;
+		// config.yml fog_smoothing: the fog of war's blocks given soft banks and lumps, its lid evened out (FogShaping.h).
+		bool fogSmoothing = true;
+		// The view's zoom: how many pixels a tile takes at the middle of the view, scaled to a 1080 line frame (0 not known).
+		// model_detail auto and fog shaping's grid follow it. From the engine's camera as it drew the last frame: the ray
+		// through the view's middle meets the floor (height 1, world z -1) at distance t, and a tile there is focal / t
+		// pixels wide.
+		float viewTilePixels = 0.0f;
+		bool viewScaleLogged = false;
+		// Fog shaping's grid (pieces an edge) for this zoom: model_smoothing's plus one up close, fewer when zoomed out
+		// (the lumps and banks are a few pixels there), and far out only the corners moved (a tile is a few pixels; zoomed
+		// out over a busy dungeon shaping took 11 to 19 ms a frame in the renderer process). The same for every draw of a
+		// frame, so shared edges still match.
+		constexpr float ShapingFarPixels = 40.0f;
+		std::uint32_t FogSegmentsForView(std::uint32_t full) {
+			if (viewTilePixels <= 0.0f || viewTilePixels >= 100.0f) return full;
+			if (viewTilePixels >= 70.0f) return full > 2 ? full - 1 : 2;
+			if (viewTilePixels >= ShapingFarPixels) return 2;
+			return 1;
 		}
+		// Model smoothing's pieces for this zoom: model_smoothing's up close, the fewest (2) from 100 pixels a tile down,
+		// and none far out (a creature is a few pixels tall there; its highlights then go unrounded too, as the shape
+		// under them).
+		std::uint32_t ModelSegmentsForView(std::uint32_t full) {
+			if (full == 0 || viewTilePixels <= 0.0f || viewTilePixels >= 100.0f) return full;
+			if (viewTilePixels >= ShapingFarPixels) return (std::min)(full, 2u);
+			return 0;
+		}
+		// config.yml renderer_process: the backends run in KeeperForge2Renderer.exe (64-bit) instead of the game's process.
+		bool rendererProcess = false;
+		// config.yml texture_upscale: how many times larger the world's textures are made (TextureUpscale.h); 1 off.
+		std::uint32_t upscaleFactor = 2;
+		bool upscaleLogged = false;
+		// Model smoothing and fog shaping (RendererShaping's DrawShaper): done here when drawing in the game's process; with
+		// the renderer process, each draw is handed to it to shape (Backend::DrawShaped), with the fog's tile grid sent
+		// whenever it changed (the copy last sent, and the grid's version then; cleared for a new backend).
+		DrawShaper drawShaper{ "Renderer: " };
+		std::vector<std::uint8_t> sentFogGrid;
+		std::uint32_t sentFogGridVersion = 0;
+		bool shapingHandedLogged = false;
+
+		// HalveMip (the next mip level of a picture) is RendererCore's (TextureUpscale.h): the renderer process makes mip levels too.
 
 		// ---- Frame timing, for the log: where a frame's time goes. Reading the frame back from the graphics card
 		// waits for all the 3D work so far, so it is the cost to watch; every 10 s one line sums it up.
@@ -254,27 +263,8 @@ namespace KeeperForge2::Render::Layer {
 			format.dwBumpDvBitMask = bump == Bump::DuDvLuminance ? 0x03E0 : 0xFF00;
 			format.dwBumpLuminanceBitMask = bump == Bump::DuDvLuminance ? 0xFC00 : 0;
 		}
-		// One 16-bit bump texel as the card reads it (0xAARRGGBB).
-		std::uint32_t BumpTexel(std::uint16_t value, Bump bump) {
-			int du = 0;
-			int dv = 0;
-			int luminance = 255;
-			if (bump == Bump::DuDvLuminance) {
-				// 5-bit signed du and dv (-16..15) to the 8-bit range, 6-bit luminance to 0-255.
-				du = static_cast<int>(value & 0x1F);
-				dv = static_cast<int>((value >> 5) & 0x1F);
-				if (du >= 16) du -= 32;
-				if (dv >= 16) dv -= 32;
-				du *= 8;
-				dv *= 8;
-				luminance = static_cast<int>((value >> 10) & 0x3F) * 255 / 63;
-			}
-			else {
-				du = static_cast<std::int8_t>(value & 0xFF);
-				dv = static_cast<std::int8_t>(value >> 8);
-			}
-			return 0xFF000000u | static_cast<std::uint32_t>(du + 128) << 16 | static_cast<std::uint32_t>(dv + 128) << 8 | static_cast<std::uint32_t>(luminance);
-		}
+		// One 16-bit bump texel as the card reads it (0xAARRGGBB): RendererCore's (Backend.h), which the renderer process uses too.
+		std::uint32_t BumpTexel(std::uint16_t value, Bump bump) { return Render::BumpTexel(value, bump == Bump::DuDvLuminance); }
 
 		// ---- Pixel formats: everything is 32-bit, as patch.dll offers it.
 		void FillPixelFormat(DDPIXELFORMAT& format, bool alpha) {
@@ -306,9 +296,11 @@ namespace KeeperForge2::Render::Layer {
 		PresentSource lastPresent = PresentSource::Frame;
 
 		bool EnsureBackend();
+		void UpdateViewScale();
 		// Ray tracing: a solid draw's triangles kept for the frame's scene; at the end of the scene, the scene traced and
 		// its ambient occlusion laid over the frame; a scene never ended dropped before the frame is shown.
-		void RayCollect(const DrawState& state, const Vertex* vertices, std::uint32_t vertexCount, const std::uint16_t* indices, std::uint32_t indexCount);
+		float RayMaterialFor(const DrawState& state, std::uint32_t triangleCount);
+		void RayAdd(const Vertex* vertices, std::uint32_t vertexCount, const std::uint16_t* indices, std::uint32_t indexCount, float material);
 		void RayFinishScene();
 		void RayDropScene();
 		void MoveToWindow();
@@ -354,6 +346,16 @@ namespace KeeperForge2::Render::Layer {
 				bool gpuDirty = true;
 				// How many mip levels gpuTexture has (texture_filtering; 1 for none).
 				std::uint32_t gpuLevels = 1;
+				// texture_upscale: how many times larger gpuTexture is than the picture (1 as it is); where the sharper copy
+				// stands (None: not asked; Waiting: its key is with the worker; Done: gpuTexture is it; Never: not for this
+				// one), its key and factor, how often the game changed the picture after it was asked, and draws spent waiting.
+				enum class Upscale : std::uint8_t { None, Waiting, Done, Never };
+				std::uint32_t gpuScale = 1;
+				Upscale upscale = Upscale::None;
+				std::uint64_t upscaleKey = 0;
+				std::uint32_t upscaleFactor = 1;
+				std::uint32_t upscaleChanges = 0;
+				std::uint32_t upscaleWaits = 0;
 				// The render target: which copy is up to date.
 				bool cpuCurrent = true;
 				bool gpuCurrent = false;
@@ -1006,7 +1008,61 @@ namespace KeeperForge2::Render::Layer {
 		std::atomic<bool> borderless = true;
 		// Set while the window is being put in place, so the move it causes does not start another.
 		bool placingWindow = false;
+		// window_mode: windowed. The game never moves or sizes its window itself (0x5B4260 makes a popup the size of the
+		// screen; later it only sets it on top or not, with SWP_NOMOVE | SWP_NOSIZE), so once it has its frame every later
+		// change is the player's, remembered when a move or resize ends.
+		std::atomic<bool> windowed = false;
+		// wireframe_key (ported from Flame: show_wireframe): the key (a virtual key, 0 for none) switches the 3D draws
+		// between filled and wireframe. Flame's third mode, points, has no DirectX 11/12 counterpart and is left out.
+		std::atomic<UINT> wireframeKey = 0;
+		std::atomic<bool> wireframe = false;
+		RECT windowedPlace{};
+		void (*windowedPlaceChanged)(const RECT&) = nullptr;
+		bool inSizeMove = false;
+		RECT DefaultWindowedPlace(HWND handle) {
+			MONITORINFO monitor{};
+			monitor.cbSize = sizeof(monitor);
+			GetMonitorInfoW(MonitorFromWindow(handle, MONITOR_DEFAULTTOPRIMARY), &monitor);
+			const RECT& work = monitor.rcWork;
+			const LONG width = (work.right - work.left) * 5 / 6;
+			const LONG height = (work.bottom - work.top) * 5 / 6;
+			const LONG left = work.left + (work.right - work.left - width) / 2;
+			const LONG top = work.top + (work.bottom - work.top - height) / 2;
+			return { left, top, left + width, top + height };
+		}
+		void PlaceWindowed(HWND handle) {
+			if (placingWindow || IsIconic(handle)) return;
+			const LONG_PTR style = GetWindowLongPtrA(handle, GWL_STYLE);
+			const LONG_PTR extended = GetWindowLongPtrA(handle, GWL_EXSTYLE);
+			const bool framed = (style & WS_CAPTION) == WS_CAPTION && (style & WS_POPUP) == 0;
+			placingWindow = true;
+			if (!framed) {
+				SetWindowLongPtrA(handle, GWL_STYLE, (style & ~static_cast<LONG_PTR>(WS_POPUP)) | WS_OVERLAPPEDWINDOW);
+				SetWindowLongPtrA(handle, GWL_EXSTYLE, extended & ~static_cast<LONG_PTR>(WS_EX_TOPMOST));
+				RECT place = windowedPlace;
+				// A place that is on no monitor any more (one taken away) is not used.
+				if (IsRectEmpty(&place) || MonitorFromRect(&place, MONITOR_DEFAULTTONULL) == nullptr) place = DefaultWindowedPlace(handle);
+				SetWindowPos(handle, HWND_NOTOPMOST, place.left, place.top, place.right - place.left, place.bottom - place.top, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+				Logger::Debug("Renderer: the game's window is windowed, " + std::to_string(place.right - place.left) + "x" + std::to_string(place.bottom - place.top) + " at "
+					+ std::to_string(place.left) + "," + std::to_string(place.top) + ".");
+			}
+			else if ((extended & WS_EX_TOPMOST) != 0) {
+				// The game sets its window on top now and then; a window among others is not.
+				SetWindowPos(handle, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+			}
+			placingWindow = false;
+		}
+		void RememberWindowedPlace(HWND handle) {
+			if (placingWindow || inSizeMove || IsIconic(handle) || IsZoomed(handle)) return;
+			const LONG_PTR style = GetWindowLongPtrA(handle, GWL_STYLE);
+			if ((style & WS_CAPTION) != WS_CAPTION || (style & WS_POPUP) != 0) return;
+			RECT place{};
+			if (!GetWindowRect(handle, &place) || EqualRect(&place, &windowedPlace)) return;
+			windowedPlace = place;
+			if (windowedPlaceChanged) windowedPlaceChanged(place);
+		}
 		void PlaceBorderless(HWND handle) {
+			if (windowed) return PlaceWindowed(handle);
 			if (!borderless || placingWindow || IsIconic(handle)) return;
 			MONITORINFO monitor{};
 			monitor.cbSize = sizeof(monitor);
@@ -1032,6 +1088,14 @@ namespace KeeperForge2::Render::Layer {
 					area.left, area.top, static_cast<unsigned>(style));
 				Logger::Debug(text);
 			}
+		}
+		// The game hides Windows' pointer each time it comes to the front (ShowCursor, which counts per thread; 0x5BC280), and so
+		// over a window's frame as well, where the player needs it to move and size the window. Raised to just shown, no further:
+		// over the game itself it is kept away by having no shape (WM_SETCURSOR below).
+		void ShowPointerOverFrame() {
+			int count = ShowCursor(TRUE);
+			if (count > 0) ShowCursor(FALSE);
+			while (count < 0) count = ShowCursor(TRUE);
 		}
 		LRESULT CALLBACK WatchedWindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lParam) {
 			WNDPROC original = nullptr;
@@ -1059,6 +1123,10 @@ namespace KeeperForge2::Render::Layer {
 				char text[160];
 				std::snprintf(text, sizeof(text), "Renderer: the game's window got %s (wParam 0x%X)%s.", name, static_cast<unsigned>(wParam), IsIconic(handle) ? ", minimized" : "");
 				Logger::Trace(text);
+			}
+			if ((message == WM_KEYDOWN || message == WM_SYSKEYDOWN) && wireframeKey != 0 && wParam == wireframeKey && (lParam & (1 << 30)) == 0) {
+				wireframe = !wireframe;
+				Logger::Info(wireframe ? "Renderer: wireframe on (wireframe_key)." : "Renderer: wireframe off (wireframe_key).");
 			}
 			// The mouse from Windows' messages (windows_mouse), before focus-loss messages may be held back below.
 			WindowsMouse::OnWindowMessage(handle, message, wParam, lParam);
@@ -1091,7 +1159,15 @@ namespace KeeperForge2::Render::Layer {
 				ValidateRect(handle, nullptr);
 				return 0;
 			}
+			if (windowed && message == WM_SETCURSOR && LOWORD(lParam) != HTCLIENT) ShowPointerOverFrame();
 			const LRESULT result = CallWindowProcA(original, handle, message, wParam, lParam);
+			// Ported from Flame: hide_mouse_cursor_in_window. The game draws its own pointer, and its window class has none,
+			// so over the game Windows kept whatever shape it last had (a resize arrow from the edge). With the game in
+			// front and nothing else having set one (the editor's arrow answers TRUE), Windows' pointer is none.
+			if (message == WM_SETCURSOR && result == FALSE && appActive && LOWORD(lParam) == HTCLIENT) {
+				SetCursor(nullptr);
+				return TRUE;
+			}
 			// Full screen, the window covers the screen and stays on top, so it is minimized when the game loses focus (as
 			// with patch.dll); otherwise it stays over the program the player switched to. Borderless, that program comes
 			// in front of it as any window, and the game shows nothing new while it is behind (appActive).
@@ -1099,6 +1175,12 @@ namespace KeeperForge2::Render::Layer {
 			// The game sets its window's size and place again when its screen mode changes; borderless puts it back.
 			// 0x02E0 is WM_DPICHANGED: the window moved to a monitor with other scaling (the game is DPI-aware, Renderer.cpp).
 			if (message == WM_WINDOWPOSCHANGED || message == WM_DISPLAYCHANGE || message == 0x02E0 || (message == WM_ACTIVATEAPP && wParam != 0)) PlaceBorderless(handle);
+			// Windowed: the place the player gives the window, when a drag ends, or at once for a snap or a restore.
+			if (windowed) {
+				if (message == WM_ENTERSIZEMOVE) inSizeMove = true;
+				if (message == WM_EXITSIZEMOVE) inSizeMove = false;
+				if (message == WM_EXITSIZEMOVE || message == WM_WINDOWPOSCHANGED) RememberWindowedPlace(handle);
+			}
 			if (message == WM_ACTIVATEAPP || message == WM_SIZE) BackgroundRunning::SetSeen(appActive && !IsIconic(handle));
 			return result;
 		}
@@ -1121,6 +1203,8 @@ namespace KeeperForge2::Render::Layer {
 			// hides the taskbar while it is in front.
 			SetWindowPos(handle, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 			PlaceBorderless(handle);
+			// Ported from Flame: bring_to_foreground. Started by the launcher, the window could open behind it.
+			SetForegroundWindow(handle);
 		}
 
 		// A video: the player draws the film into a band of the screen (black around it), so only that band is shown,
@@ -1147,6 +1231,129 @@ namespace KeeperForge2::Render::Layer {
 			lastPresent = PresentSource::Screen;
 			return true;
 		}
+		// ---- The overlay (Renderer::SetOverlay): bars with an icon, drawn over the finished frame. The icons are drawn
+		// here in code, 16 pixels square (0xAARRGGBB).
+		constexpr std::uint32_t OverlayIconSize = 16;
+		std::vector<std::uint32_t> MakeOverlayIcon(int icon) {
+			std::vector<std::uint32_t> pixels(OverlayIconSize * OverlayIconSize, 0);
+			auto put = [&](int x, int y, std::uint32_t color) {
+				if (x >= 0 && y >= 0 && x < static_cast<int>(OverlayIconSize) && y < static_cast<int>(OverlayIconSize)) pixels[static_cast<std::size_t>(y) * OverlayIconSize + static_cast<std::size_t>(x)] = color;
+			};
+			if (icon == 1) {
+				// A drumstick: the meat, lighter on top, and the bone with its knob, down to the lower left.
+				for (int y = 0; y < 16; ++y) {
+					for (int x = 0; x < 16; ++x) {
+						const float dx = (x - 9.5f) / 5.5f;
+						const float dy = (y - 6.0f) / 4.5f;
+						if (dx * dx + dy * dy <= 1.0f) put(x, y, dy < -0.3f ? 0xFFD98A4Au : 0xFFB0602Au);
+					}
+				}
+				for (int i = 0; i < 6; ++i) {
+					put(5 - i, 9 + i, 0xFFF2EBDDu);
+					put(6 - i, 9 + i, 0xFFF2EBDDu);
+				}
+				constexpr int knob[6][2] = { { 0, 13 }, { 1, 13 }, { 0, 14 }, { 1, 15 }, { 2, 15 }, { 0, 12 } };
+				for (const auto& point : knob) put(point[0], point[1], 0xFFF2EBDDu);
+			}
+			else if (icon == 2) {
+				// "Zz": a big Z and a small one, pale blue.
+				auto z = [&](int left, int top, int size, std::uint32_t color) {
+					for (int i = 0; i < size; ++i) {
+						put(left + i, top, color);
+						put(left + i, top + size - 1, color);
+						put(left + size - 1 - i, top + i, color);
+					}
+				};
+				z(1, 6, 9, 0xFFBFE4FFu);
+				z(2, 7, 7, 0xFFBFE4FFu);
+				z(10, 1, 5, 0xFF8CC8FFu);
+			}
+			return pixels;
+		}
+		DrawState OverlayState(float width, float height, bool textured) {
+			DrawState state;
+			state.blend = true;
+			state.source = Blend::SrcAlpha;
+			state.destination = Blend::InvSrcAlpha;
+			state.depthTest = false;
+			state.depthWrite = false;
+			state.depthFunc = Compare::Always;
+			ShaderConstants& constants = state.constants;
+			std::memset(&constants, 0, sizeof(constants));
+			for (int stage = 0; stage < 4; ++stage) {
+				constants.colorOp[stage] = D3DTOP_DISABLE;
+				constants.alphaOp[stage] = D3DTOP_DISABLE;
+			}
+			constants.colorOp[0] = D3DTOP_SELECTARG1;
+			constants.colorArg1[0] = textured ? D3DTA_TEXTURE : D3DTA_DIFFUSE;
+			constants.alphaOp[0] = D3DTOP_SELECTARG1;
+			constants.alphaArg1[0] = textured ? D3DTA_TEXTURE : D3DTA_DIFFUSE;
+			constants.misc[1] = textured ? 1 : 0;
+			// As DeviceObject::MakeState sets them for the game's own draws.
+			constants.view[0] = 2.0f / width;
+			constants.view[1] = backend->FlipsY() ? 2.0f / height : -2.0f / height;
+			constants.view[2] = backend->FlipsY() ? -1.0f : 1.0f;
+			constants.depth[0] = 1.0f;
+			state.samplers[0] = { Address::Clamp, Address::Clamp, false };
+			return state;
+		}
+		void DrawOverlayQuad(const DrawState& state, float left, float top, float right, float bottom, std::uint32_t color) {
+			Render::Vertex corners[4]{};
+			const float places[4][4] = { { left, top, 0.0f, 0.0f }, { right, top, 1.0f, 0.0f }, { left, bottom, 0.0f, 1.0f }, { right, bottom, 1.0f, 1.0f } };
+			for (int i = 0; i < 4; ++i) {
+				corners[i].x = places[i][0] - 0.5f;
+				corners[i].y = places[i][1] - 0.5f;
+				corners[i].rhw = 1.0f;
+				corners[i].diffuse = color;
+				corners[i].uv[0][0] = places[i][2];
+				corners[i].uv[0][1] = places[i][3];
+			}
+			const std::uint16_t indices[6] = { 0, 1, 2, 2, 1, 3 };
+			backend->Draw(state, corners, 4, indices, 6);
+		}
+		void DrawOverlay(std::uint32_t frameWidth, std::uint32_t frameHeight) {
+			if (overlay == nullptr || !backend || frameWidth == 0 || frameHeight == 0) return;
+			Renderer::OverlayBar bars[4]{};
+			const std::size_t count = std::min<std::size_t>(overlay(bars, std::size(bars)), std::size(bars));
+			if (count == 0) return;
+			const float width = static_cast<float>(frameWidth);
+			const float height = static_cast<float>(frameHeight);
+			const DrawState plain = OverlayState(width, height, false);
+			// Sizes from the frame's height, so they look the same at any resolution.
+			const float icon = std::round(height * 0.04f);
+			const float barWidth = std::round(height * 0.26f);
+			const float barHeight = std::round(icon * 0.5f);
+			const float gap = std::round(icon * 0.35f);
+			const float left = std::round(width * 0.02f);
+			// Above the possession view's map at the bottom left [the user: at 80% it was partly behind it].
+			float bottom = std::round(height * 0.60f);
+			for (std::size_t i = 0; i < count; ++i) {
+				const auto& bar = bars[i];
+				const float top = bottom - icon;
+				const float barLeft = left + icon + gap;
+				const float barTop = top + (icon - barHeight) / 2.0f;
+				const float fill = std::clamp(bar.fill, 0.0f, 1.0f);
+				// A dark frame, the bar's empty part, then the filled part.
+				DrawOverlayQuad(plain, barLeft - 2.0f, barTop - 2.0f, barLeft + barWidth + 2.0f, barTop + barHeight + 2.0f, 0xC0101010u);
+				DrawOverlayQuad(plain, barLeft, barTop, barLeft + barWidth, barTop + barHeight, 0x80303030u);
+				if (fill > 0.0f) DrawOverlayQuad(plain, barLeft, barTop, barLeft + barWidth * fill, barTop + barHeight, bar.color);
+				if (bar.icon >= 1 && bar.icon <= 2) {
+					auto& texture = overlayIcons[bar.icon];
+					if (texture == 0) {
+						texture = backend->CreateTexture(OverlayIconSize, OverlayIconSize);
+						const auto pixels = MakeOverlayIcon(bar.icon);
+						if (texture != 0) backend->UpdateTexture(texture, pixels.data(), OverlayIconSize * 4);
+					}
+					if (texture != 0) {
+						DrawState textured = OverlayState(width, height, true);
+						textured.textures[0] = texture;
+						DrawOverlayQuad(textured, left, top, left + icon, top + icon, 0xFFFFFFFFu);
+					}
+				}
+				bottom = top - gap;
+			}
+		}
+
 		void PresentFrame() {
 			if (!renderTarget) return LogSkipped("no render target");
 			if (!appActive) {
@@ -1169,6 +1376,7 @@ namespace KeeperForge2::Render::Layer {
 				UploadFrameTimed(renderTarget->pixels.data(), renderTarget->Pitch());
 				renderTarget->gpuCurrent = true;
 			}
+			DrawOverlay(renderTarget->width, renderTarget->height);
 			const std::int64_t presentStarted = Ticks();
 			backend->Present(PresentSource::Frame, Target(renderTarget->width, renderTarget->height), vsync);
 			CountShownFrame(renderTarget->width, renderTarget->height, TicksToMs(Ticks() - presentStarted));
@@ -1455,6 +1663,9 @@ namespace KeeperForge2::Render::Layer {
 				}
 				STDMETHOD(BeginScene)() override {
 					Guard lock(layerMutex);
+					drawShaper.NewScene();
+					if (backend && backend->ShapesDraws()) backend->SendShapeData(ShapeDataNewScene, nullptr, 0);
+					UpdateViewScale();
 					if (depthClearPending && EnsureBackend()) {
 						backend->ClearDepth();
 						depthClearPending = false;
@@ -1588,12 +1799,63 @@ namespace KeeperForge2::Render::Layer {
 				// Render::Vertex: inside this class "Vertex" is IDirect3DDevice3::Vertex.
 				std::vector<Render::Vertex> vertexScratch;
 				std::vector<std::uint16_t> indexScratch;
-				// model_smoothing: the draw's triangles before culling, and the smoothed vertices and triangles (after a smoothed
-				// draw, smoothVertices and smoothIndices hold the game's own, for the ray tracer).
+				// Shaping (model_smoothing, fog_smoothing): the draw's triangles before culling, and each vertex's fog kind
+				// (ModelDetail::FogBlock, FogLid or 0).
 				std::vector<std::uint16_t> smoothInput;
-				std::vector<Render::Vertex> smoothVertices;
-				std::vector<std::uint16_t> smoothIndices;
+				std::vector<std::uint8_t> fogKinds;
+				// The renderer process shapes: the fog's tile grid sent when it changed since it was last sent.
+				void SendFogTiles() {
+					const std::uint32_t version = ModelDetail::FogGridVersion();
+					if (!sentFogGrid.empty() && version == sentFogGridVersion) return;
+					sentFogGridVersion = version;
+					const std::size_t bytes = static_cast<std::size_t>(ModelDetail::FogGridSize) * ModelDetail::FogGridSize;
+					const std::uint8_t* grid = ModelDetail::FogGrid();
+					// A lid's tile is cleared and set again every frame, so the version moves while the grid stays the same.
+					if (sentFogGrid.size() == bytes && std::memcmp(sentFogGrid.data(), grid, bytes) == 0) return;
+					sentFogGrid.assign(grid, grid + bytes);
+					backend->SendShapeData(ShapeDataFogTiles, grid, static_cast<std::uint32_t>(bytes));
+				}
+				// Marks fogKinds from the batch's fog vertex ranges; false when none of this draw's vertices are fog.
+				bool MarkFog(DWORD vertexCount) {
+					const auto& ranges = ModelDetail::FogRanges();
+					if (ranges.empty()) return false;
+					fogKinds.assign(vertexCount, 0);
+					bool any = false;
+					for (const auto& range : ranges) {
+						const std::uint32_t end = std::min<std::uint32_t>(range.end, vertexCount);
+						for (std::uint32_t i = range.first; i < end; ++i) fogKinds[i] = range.kind;
+						any = any || range.first < end;
+					}
+					return any;
+				}
+				// How the draw is blended, so a lid can fade out (FogShaping.h).
+				FogBlend FogBlendNow() const {
+					const DWORD source = renderStates[D3DRENDERSTATE_SRCBLEND];
+					const DWORD dest = renderStates[D3DRENDERSTATE_DESTBLEND];
+					if (dest == D3DBLEND_ONE) return FogBlend::Add;
+					if (source == D3DBLEND_DESTCOLOR || (source == D3DBLEND_ZERO && dest == D3DBLEND_SRCCOLOR)) return FogBlend::Multiply;
+					return FogBlend::Alpha;
+				}
 				// The 3D world: depth tested and written, not blended, and not water or lava (a bump mapping stage).
+				// highlight_bulge: a highlight or selection over a model or the terrain (the game draws the same mesh again, or the
+				// hand's box piece, with a highlight look): depth tested but blended or not written, and not a liquid.
+				bool OverlayFits() const {
+					const auto& rs = renderStates;
+					if (rs[D3DRENDERSTATE_ZENABLE] == D3DZB_FALSE) return false;
+					if (rs[D3DRENDERSTATE_ZWRITEENABLE] != 0 && rs[D3DRENDERSTATE_ALPHABLENDENABLE] == 0) return false;
+					for (std::size_t stage = 0; stage < StageCount; ++stage) {
+						const DWORD op = stageStates[stage][D3DTSS_COLOROP];
+						if (op == D3DTOP_DISABLE) break;
+						if (op == D3DTOP_BUMPENVMAP || op == D3DTOP_BUMPENVMAPLUMINANCE) return false;
+					}
+					return true;
+				}
+				// Which way is out for the triangles that are drawn (SmoothingOptions::outward): culling counter-clockwise keeps the
+				// ones clockwise on the screen, whose cross product points away from the camera, so out is the other way.
+				int OutwardSign() const {
+					const DWORD cull = renderStates[D3DRENDERSTATE_CULLMODE];
+					return cull == D3DCULL_CCW ? -1 : cull == D3DCULL_CW ? 1 : 0;
+				}
 				bool SmoothingFits() const {
 					const auto& rs = renderStates;
 					if (rs[D3DRENDERSTATE_ZENABLE] == D3DZB_FALSE || rs[D3DRENDERSTATE_ZWRITEENABLE] == 0 || rs[D3DRENDERSTATE_ALPHABLENDENABLE] != 0) return false;
@@ -1606,6 +1868,19 @@ namespace KeeperForge2::Render::Layer {
 				}
 				// The engine's projection when it has one that fits the frame (as the ray tracer takes it); else the frame's
 				// middle and WidescreenCamera's focal length.
+				// wall_smoothing: the world's up (its z) in the camera's space, from the engine's camera (as the ray tracer takes it: its
+				// rotation turns the camera's space into the world's, so up there is the rotation's last row). False without a camera.
+				bool WorldUp(float (&up)[3]) const {
+					RayCamera camera{};
+					if (!RayTracing::Camera(camera)) return false;
+					const float x = camera.rotation[6], y = camera.rotation[7], z = camera.rotation[8];
+					const float length = std::sqrt(x * x + y * y + z * z);
+					if (!(length > 0.5f) || !std::isfinite(length)) return false;
+					up[0] = x / length;
+					up[1] = y / length;
+					up[2] = z / length;
+					return true;
+				}
 				SmoothingProjection SmoothingCamera() const {
 					SmoothingProjection projection;
 					RayCamera camera{};
@@ -1781,6 +2056,7 @@ namespace KeeperForge2::Render::Layer {
 					state.depthWrite = state.depthTest && rs[D3DRENDERSTATE_ZWRITEENABLE] != 0;
 					const DWORD depthFunc = rs[D3DRENDERSTATE_ZFUNC];
 					state.depthFunc = depthFunc >= D3DCMP_NEVER && depthFunc <= D3DCMP_ALWAYS ? static_cast<Compare>(depthFunc) : Compare::LessEqual;
+					state.wireframe = wireframe;
 
 					ShaderConstants& constants = state.constants;
 					std::memset(&constants, 0, sizeof(constants));
@@ -1809,7 +2085,8 @@ namespace KeeperForge2::Render::Layer {
 						sampler.linear = states[D3DTSS_MAGFILTER] >= D3DTFG_LINEAR || states[D3DTSS_MINFILTER] >= D3DTFN_LINEAR;
 						state.textures[stage] = 0;
 						if (SurfaceObject* texture = boundTextures[stage]) {
-							state.textures[stage] = UploadTexture(texture);
+							state.textures[stage] = UploadTexture(texture, rs[D3DRENDERSTATE_ZENABLE] != D3DZB_FALSE, sampler.addressU == Address::Wrap,
+								sampler.addressV == Address::Wrap);
 							if (state.textures[stage] != 0) textureMask |= 1 << stage;
 						}
 					}
@@ -1846,8 +2123,53 @@ namespace KeeperForge2::Render::Layer {
 						break;
 					}
 				}
-				std::uint32_t UploadTexture(SurfaceObject* texture) {
+				// texture_upscale: the picture as uploaded (no alpha bits: opaque), in upscaleScratch.
+				std::vector<std::uint32_t> upscaleScratch;
+				UpscaleSource UpscaleSourceOf(SurfaceObject* texture, bool wrapU, bool wrapV) {
+					texture->PrepareRead();
+					upscaleScratch.resize(texture->pixels.size());
+					for (std::size_t i = 0; i < upscaleScratch.size(); ++i) upscaleScratch[i] = texture->alpha ? texture->pixels[i] : texture->pixels[i] | 0xFF000000;
+					UpscaleSource source;
+					source.pixels = upscaleScratch.data();
+					source.width = texture->width;
+					source.height = texture->height;
+					source.wrapU = wrapU;
+					source.wrapV = wrapV;
+					return source;
+				}
+				// The sharper copy in place of gpuTexture (with its mip levels made from it); false if the card would not take it.
+				bool UseUpscaled(SurfaceObject* texture, const UpscaledPicture& picture) {
+					const bool mips = texture->gpuLevels > 1;
+					const std::uint32_t levels = mips ? MipLevelCount(picture.width, picture.height) : 1;
+					const std::uint32_t made = backend->CreateTexture(picture.width, picture.height, levels);
+					if (made == 0) return false;
+					if (texture->gpuTexture != 0) backend->DestroyTexture(texture->gpuTexture);
+					texture->gpuTexture = made;
+					texture->gpuLevels = levels;
+					texture->gpuScale = picture.width / texture->width;
+					backend->UpdateTexture(made, picture.pixels.data(), picture.width * 4);
+					if (levels > 1) UploadMips(texture, picture.pixels.data(), picture.width, picture.height);
+					return true;
+				}
+				// world: drawn by a depth-tested draw (the 3D world; menus, panels and text are not upscaled). wrapU, wrapV: how
+				// the draw samples it.
+				std::uint32_t UploadTexture(SurfaceObject* texture, bool world, bool wrapU, bool wrapV) {
 					if (texture->kind == Kind::ZBuffer) return 0;
+					if (texture->gpuTexture == 0) {
+						// Made again (a new backend): from the picture as it is, upscaled again when next drawn in the world.
+						texture->gpuScale = 1;
+						if (texture->upscale != SurfaceObject::Upscale::Never) texture->upscale = SurfaceObject::Upscale::None;
+					}
+					else if (texture->gpuDirty && texture->upscale != SurfaceObject::Upscale::None && texture->upscale != SurfaceObject::Upscale::Never) {
+						// The game changed the picture: the sharper copy is of the old one. One that keeps changing (a moving or
+						// drawn-on texture) is left as it is from then on.
+						texture->upscale = ++texture->upscaleChanges > 2 ? SurfaceObject::Upscale::Never : SurfaceObject::Upscale::None;
+						if (texture->gpuScale != 1) {
+							backend->DestroyTexture(texture->gpuTexture);
+							texture->gpuTexture = 0;
+							texture->gpuScale = 1;
+						}
+					}
 					if (texture->gpuTexture == 0) {
 						// texture_filtering: the game's own textures get mip levels (not bump maps, whose texels are offsets).
 						const bool mips = textureMipmaps && texture->kind == Kind::Texture && texture->bump == Bump::None && (texture->width > 1 || texture->height > 1);
@@ -1858,6 +2180,19 @@ namespace KeeperForge2::Render::Layer {
 							texture->gpuTexture = backend->CreateTexture(texture->width, texture->height);
 						}
 						texture->gpuDirty = true;
+					}
+					if (texture->gpuTexture != 0 && texture->gpuDirty && backend->PreparesTextures()) {
+						// The renderer process converts the texels and makes the mip levels: only level 0 is sent, as the game has it.
+						texture->PrepareRead();
+						if (texture->bump != Bump::None) {
+							backend->UpdateTextureWhole(texture->gpuTexture, texture->pixels.data(), texture->width * 2,
+								texture->bump == Bump::DuDvLuminance ? TexelFormat::BumpDuDvLuminance : TexelFormat::BumpDuDv, false);
+						}
+						else {
+							backend->UpdateTextureWhole(texture->gpuTexture, texture->pixels.data(), texture->Pitch(), texture->alpha ? TexelFormat::Bgra : TexelFormat::BgraOpaque,
+								texture->gpuLevels > 1);
+						}
+						texture->gpuDirty = false;
 					}
 					if (texture->gpuTexture != 0 && texture->gpuDirty) {
 						texture->PrepareRead();
@@ -1879,15 +2214,56 @@ namespace KeeperForge2::Render::Layer {
 							top = uploadScratch.data();
 							backend->UpdateTexture(texture->gpuTexture, top, texture->Pitch());
 						}
-						if (top != nullptr && texture->gpuLevels > 1) UploadMips(texture, top);
+						if (top != nullptr && texture->gpuLevels > 1) UploadMips(texture, top, texture->width, texture->height);
 						texture->gpuDirty = false;
+					}
+					// texture_upscale: the first time it is drawn in the world, its picture goes to the worker; when the sharper copy is
+					// ready, it takes gpuTexture's place (the game's own picture is drawn until then).
+					if (texture->gpuTexture != 0 && world && upscaleFactor > 1 && texture->kind == Kind::Texture && texture->bump == Bump::None) {
+						if (texture->upscale == SurfaceObject::Upscale::None) {
+							texture->upscaleFactor = UpscaleFactorFor(texture->width, texture->height, upscaleFactor);
+							if (texture->upscaleFactor < 2) texture->upscale = SurfaceObject::Upscale::Never;
+							else if (backend->UpscalesTextures()) {
+								// The renderer process upscales it in its own memory and swaps the copy in by itself; here it stays
+								// the game's size (gpuScale 1). Done means only "handed over": a change of the picture hands it again.
+								const UpscaleSource source = UpscaleSourceOf(texture, wrapU, wrapV);
+								backend->UpscaleTexture(texture->gpuTexture, source.pixels, source.width, source.height, texture->upscaleFactor, wrapU, wrapV);
+								texture->upscale = SurfaceObject::Upscale::Done;
+								if (!upscaleLogged) {
+									upscaleLogged = true;
+									Logger::Debug("Renderer: texture upscaling is handed to the renderer process (first: " + std::to_string(texture->width) + "x"
+										+ std::to_string(texture->height) + ", x" + std::to_string(texture->upscaleFactor) + ").");
+								}
+							}
+							else {
+								const UpscaleSource source = UpscaleSourceOf(texture, wrapU, wrapV);
+								texture->upscaleKey = UpscaleKey(source, texture->upscaleFactor);
+								RequestUpscale(texture->upscaleKey, source, texture->upscaleFactor);
+								texture->upscale = SurfaceObject::Upscale::Waiting;
+								texture->upscaleWaits = 0;
+							}
+						}
+						if (texture->upscale == SurfaceObject::Upscale::Waiting) {
+							if (const auto picture = FindUpscaled(texture->upscaleKey)) {
+								texture->upscale = UseUpscaled(texture, *picture) ? SurfaceObject::Upscale::Done : SurfaceObject::Upscale::Never;
+								if (!upscaleLogged && texture->upscale == SurfaceObject::Upscale::Done) {
+									upscaleLogged = true;
+									Logger::Debug("Renderer: texture upscaling is drawing (first: " + std::to_string(texture->width) + "x" + std::to_string(texture->height)
+										+ " made " + std::to_string(picture->width) + "x" + std::to_string(picture->height) + ").");
+								}
+							}
+							else if (++texture->upscaleWaits % 2000 == 0) {
+								// Asked long ago and still not there (dropped from the kept pictures): asked again (once per key).
+								RequestUpscale(texture->upscaleKey, UpscaleSourceOf(texture, wrapU, wrapV), texture->upscaleFactor);
+							}
+						}
 					}
 					return texture->gpuTexture;
 				}
 				// The rest of a texture's mip levels from its picture (level 0, width x height, rows packed), each made from the
 				// one above it.
-				void UploadMips(SurfaceObject* texture, const std::uint32_t* top) {
-					const std::size_t count = static_cast<std::size_t>(texture->width) * texture->height;
+				void UploadMips(SurfaceObject* texture, const std::uint32_t* top, std::uint32_t topWidth, std::uint32_t topHeight) {
+					const std::size_t count = static_cast<std::size_t>(topWidth) * topHeight;
 					bool binaryAlpha = true;
 					for (std::size_t i = 0; i < count && binaryAlpha; ++i) {
 						const std::uint32_t alpha = top[i] >> 24;
@@ -1896,8 +2272,8 @@ namespace KeeperForge2::Render::Layer {
 					mipScratch[0].resize(count);
 					mipScratch[1].resize(count);
 					const std::uint32_t* from = top;
-					std::uint32_t width = texture->width;
-					std::uint32_t height = texture->height;
+					std::uint32_t width = topWidth;
+					std::uint32_t height = topHeight;
 					for (std::uint32_t level = 1; level < texture->gpuLevels; ++level) {
 						std::uint32_t* to = mipScratch[level & 1].data();
 						HalveMip(from, width, height, to, binaryAlpha);
@@ -1914,28 +2290,59 @@ namespace KeeperForge2::Render::Layer {
 					if (!ConvertVertices(format, vertices, vertexCount)) return D3D_OK;
 					BuildTriangles(type, indices, indexCount, vertexCount);
 					if (indexScratch.empty()) return D3D_OK;
-					// model_smoothing: the triangles of creatures and objects (ModelDetail::DrawingModels: never terrain, which overlays are drawn on) made round, from all of them (the ones facing away too, so an
-					// outline's both sides are known), then culled again. The ray tracer keeps the game's own.
-					DWORD drawnCount = vertexCount;
-					bool smoothed = false;
-					if (smoothingSegments != 0 && ModelDetail::DrawingModels() && SmoothingFits()) {
-						ListTriangles(type, indices, indexCount, vertexCount, false, smoothInput);
-						if (SmoothTriangles(vertexScratch.data(), vertexCount, smoothInput.data(), static_cast<std::uint32_t>(smoothInput.size()), SmoothingCamera(),
-							smoothingSegments, smoothVertices, smoothIndices)) {
-							smoothed = true;
-							if (!smoothingLogged) {
-								smoothingLogged = true;
-								Logger::Debug("Renderer: model smoothing is drawing (first draw: " + std::to_string(smoothInput.size() / 3) + " triangles into "
-									+ std::to_string(smoothIndices.size() / 3) + ").");
-							}
-							vertexScratch.swap(smoothVertices);
-							indexScratch.swap(smoothIndices);
-							drawnCount = static_cast<DWORD>(vertexScratch.size());
-							// smoothIndices now holds the game's own triangles (culled), for the ray tracer.
-							ListTriangles(D3DPT_TRIANGLELIST, indexScratch.data(), static_cast<DWORD>(indexScratch.size()), drawnCount, true, smoothInput);
-							indexScratch.swap(smoothInput);
-							if (indexScratch.empty()) return D3D_OK;
+					// model_smoothing: the triangles of creatures and objects (ModelDetail::DrawingModels) made round, from all of them (the ones facing away too, so an
+					// outline's both sides are known), then culled again. The ray tracer keeps the game's own. wall_smoothing: the terrain's too
+					// (ModelDetail::DrawingTerrain), but only its walls' sides: floors and wall tops stay flat. highlight_bulge: the highlights and
+					// selections drawn again over them (blended or not depth written, in the same kind of batch) are smoothed the same way and moved
+					// out a little along their normals, so they follow the rounded shape and show outside it.
+					// fog_smoothing: the fog of war's triangles in a terrain batch (ModelDetail::FogRanges says which vertices) are taken out and
+					// reshaped on their own (FogShaping.h); the rest of the draw goes on as above.
+					// What a draw needs is worked out here (ShapeRequest); the shaping itself is the DrawShaper's, here or in the renderer process.
+					const bool models = ModelDetail::DrawingModels();
+					float up[3]{};
+					const bool terrain = !models && ModelDetail::DrawingTerrain() && WorldUp(up);
+					const bool solid = SmoothingFits();
+					const bool overlay = !solid && highlightBulge > 0.0f && OverlayFits();
+					const std::uint32_t modelSegments = ModelSegmentsForView(smoothingSegments);
+					const bool smoothRest = modelSegments != 0 && (models || terrain) && (solid || overlay);
+					// A highlight outside those batches (the engine draws see-through triangles later, sorted by depth) is shaped only
+					// when it is the same mesh as a smoothed shape drawn under it, so the rounded shape does not hide it. Effects and
+					// shadows match nothing and are left alone.
+					const bool looseOverlay = modelSegments != 0 && overlay && !models && !ModelDetail::DrawingTerrain();
+					ShapeRequest request;
+					if (smoothRest) request.flags |= ShapeRequest::Smooth;
+					if (looseOverlay) request.flags |= ShapeRequest::Smooth | ShapeRequest::ReuseOnly;
+					RayCamera fogCamera{};
+					if (smoothingSegments != 0 && fogSmoothing && !models && (solid || OverlayFits()) && MarkFog(vertexCount) && RayTracing::Camera(fogCamera)) {
+						request.flags |= ShapeRequest::Fog;
+						std::memcpy(request.cameraPosition, fogCamera.position, sizeof(request.cameraPosition));
+						std::memcpy(request.cameraRotation, fogCamera.rotation, sizeof(request.cameraRotation));
+						request.fogBlend = static_cast<std::uint32_t>(FogBlendNow());
+						request.fogSegments = FogSegmentsForView(smoothingSegments + 1);
+						request.fogPullNearer = solid ? 0.0f : 0.003f;
+					}
+					const bool shape = request.flags != 0;
+					if (shape) {
+						request.segments = modelSegments;
+						request.cull = renderStates[D3DRENDERSTATE_CULLMODE];
+						const SmoothingProjection projection = SmoothingCamera();
+						request.focal = projection.focal;
+						request.centerX = projection.centerX;
+						request.centerY = projection.centerY;
+						if (terrain) {
+							request.flags |= ShapeRequest::FlatUp;
+							std::memcpy(request.flatUp, up, sizeof(request.flatUp));
 						}
+						if (solid) request.flags |= ShapeRequest::Remember;
+						if (overlay && (smoothRest || looseOverlay)) {
+							request.flags |= ShapeRequest::Reuse;
+							// highlightBulge is pixels at 1080 lines; the same share of the frame at any size.
+							request.bulgePixels = highlightBulge * static_cast<float>(renderTarget->height) / 1080.0f;
+							request.outward = OutwardSign();
+							// Half a percent of the depth: in front of a rounded body even where the highlight's corners are not the body's.
+							request.pullNearer = 0.005f;
+						}
+						ListTriangles(type, indices, indexCount, vertexCount, false, smoothInput);
 					}
 					if (!renderTarget->gpuCurrent) {
 						UploadFrameTimed(renderTarget->pixels.data(), renderTarget->Pitch());
@@ -1943,9 +2350,29 @@ namespace KeeperForge2::Render::Layer {
 					}
 					DrawState state;
 					MakeState(state);
-					backend->Draw(state, vertexScratch.data(), drawnCount, indexScratch.data(), static_cast<std::uint32_t>(indexScratch.size()));
-					if (smoothed) RayCollect(state, smoothVertices.data(), vertexCount, smoothIndices.data(), static_cast<std::uint32_t>(smoothIndices.size()));
-					else RayCollect(state, vertexScratch.data(), vertexCount, indexScratch.data(), static_cast<std::uint32_t>(indexScratch.size()));
+					// ray_tracing: whether this draw goes into the frame's scene (the game's own triangles, culled), as what
+					// material. With the renderer process making the scene, the mark goes before the draw it is for.
+					const float rayMaterial = RayMaterialFor(state, static_cast<std::uint32_t>(indexScratch.size() / 3));
+					if (rayMaterial >= 0.0f && backend->CollectsRayScene()) backend->RayCollectNext(rayMaterial);
+					const std::uint8_t* kinds = (request.flags & ShapeRequest::Fog) != 0 ? fogKinds.data() : nullptr;
+					if (shape && backend->ShapesDraws()) {
+						if (kinds != nullptr) SendFogTiles();
+						if (!shapingHandedLogged) {
+							shapingHandedLogged = true;
+							Logger::Debug("Renderer: model smoothing and fog shaping are done in the renderer process (see its log).");
+						}
+						backend->DrawShaped(state, &request, sizeof(request), vertexScratch.data(), vertexCount, kinds, smoothInput.data(),
+							static_cast<std::uint32_t>(smoothInput.size()));
+					}
+					else if (shape) {
+						drawShaper.UseFogTiles(&ModelDetail::FogTileState);
+						const ShapedDraw drawn = drawShaper.Shape(request, vertexScratch.data(), vertexCount, kinds, smoothInput.data(),
+							static_cast<std::uint32_t>(smoothInput.size()), &state);
+						if (drawn.indexCount != 0) backend->Draw(state, drawn.vertices, drawn.vertexCount, drawn.indices, drawn.indexCount);
+					}
+					else backend->Draw(state, vertexScratch.data(), vertexCount, indexScratch.data(), static_cast<std::uint32_t>(indexScratch.size()));
+					// The ray tracer takes the game's own triangles (culled), shaped or not.
+					if (rayMaterial >= 0.0f) RayAdd(vertexScratch.data(), vertexCount, indexScratch.data(), static_cast<std::uint32_t>(indexScratch.size()), rayMaterial);
 					renderTarget->cpuCurrent = false;
 					return D3D_OK;
 				}
@@ -2275,6 +2702,15 @@ namespace KeeperForge2::Render::Layer {
 		// config.yml anti_aliasing. Not for the hidden test window, which only checks the API can start.
 		AntiAliasing antiAliasingSetting = DefaultAntiAliasing;
 		std::unique_ptr<Backend> StartBackend(Api api, HWND target, bool probe = false) {
+			// renderer_process: the API in the 64-bit renderer process, drawing on the same window; if it cannot, in this
+			// process as before. The hidden test window only checks an API can start, so it stays in this process.
+			if (rendererProcess && !probe) {
+				auto remote = CreateRemoteBackend(api);
+				remote->SetAntiAliasing(antiAliasingSetting);
+				remote->SetAnisotropy(textureAnisotropy);
+				if (remote->Init(target)) return remote;
+				Logger::Warning(std::string("Renderer: the renderer process could not draw with ") + ApiName(api) + "; drawing in the game's process instead.");
+			}
 			auto made = CreateBackend(api);
 			if (!made) return nullptr;
 			if (!probe) {
@@ -2293,9 +2729,14 @@ namespace KeeperForge2::Render::Layer {
 		// Hands every surface the new backend needs to it: the frame (from memory) and, as they are used, the textures.
 		void AdoptBackend(std::unique_ptr<Backend> made) {
 			backend = std::move(made);
+			// A new renderer process has no fog tiles yet.
+			sentFogGrid.clear();
+			for (auto& icon : overlayIcons) icon = 0;
 			for (auto* texture : textures) {
 				texture->gpuTexture = 0;
 				texture->gpuDirty = true;
+				texture->gpuScale = 1;
+				if (texture->upscale != SurfaceObject::Upscale::Never) texture->upscale = SurfaceObject::Upscale::None;
 			}
 			// Their pictures belonged to the old backend; made again when next blitted.
 			for (auto* source : blitSources) {
@@ -2561,6 +3002,19 @@ namespace KeeperForge2::Render::Layer {
 		// The reflections' and the bounced light's textures (the same size as the lighting's).
 		std::uint32_t rayReflectionTexture = 0;
 		std::uint32_t rayBounceTexture = 0;
+		// The scene is made in the renderer process (Backend::CollectsRayScene) from the draws it gets: only marks go there
+		// before each draw, and the count of triangles is kept here. The backend the scene was begun with, so a scene is
+		// never finished on another one.
+		bool rayCollectRemote = false;
+		std::uint32_t rayRemoteTriangles = 0;
+		const Backend* rayCollectBackend = nullptr;
+		std::uint32_t RayTriangleCount() { return rayCollectRemote ? rayRemoteTriangles : rayScene.TriangleCount(); }
+		// The scene thrown away, on this side and the renderer process's.
+		void RayClear() {
+			if (rayScene.Begun() && rayCollectRemote && backend && backend.get() == rayCollectBackend) backend->RayDropScene();
+			rayScene.Clear();
+			rayRemoteTriangles = 0;
+		}
 		// ray_tracing_rate: a scene between traces is not collected (no triangles, no tree, no trace); at its end the last
 		// result is laid over the frame again, if it is recent and the frame's size has not changed.
 		bool raySkipping = false;
@@ -2582,20 +3036,24 @@ namespace KeeperForge2::Render::Layer {
 			return false;
 		}
 
-		void RayCollect(const DrawState& state, const Vertex* vertices, std::uint32_t vertexCount, const std::uint16_t* indices, std::uint32_t indexCount) {
-			if (!RayTracingActive() || !renderTarget) return;
+		// Whether a draw goes into the frame's scene, and as what (RayMaterialSolid or Mirror; below 0: not). Starts the scene
+		// with the frame's first such draw.
+		float RayMaterialFor(const DrawState& state, std::uint32_t triangleCount) {
+			if (!RayTracingActive() || !renderTarget || triangleCount == 0) return -1.0f;
 			// Solid draws (the world), and water and lava even when blended (they reflect; other rays pass through them).
 			const bool mirror = RayMirror(state);
-			if (!state.depthTest || (!mirror && (state.blend || !state.depthWrite))) return;
+			if (!state.depthTest || (!mirror && (state.blend || !state.depthWrite))) return -1.0f;
 			if (raySkipping) {
-				raySkippedTriangles += indexCount / 3;
-				return;
+				raySkippedTriangles += triangleCount;
+				return -1.0f;
 			}
 			if (!rayScene.Begun() && rayRate != 0 && rayLastTrace != 0 && TicksToMs(Ticks() - rayLastTrace) < 1000.0 / rayRate) {
 				raySkipping = true;
-				raySkippedTriangles = indexCount / 3;
-				return;
+				raySkippedTriangles = triangleCount;
+				return -1.0f;
 			}
+			// A scene begun with a backend that has since been replaced is not added to.
+			if (rayScene.Begun() && rayCollectBackend != backend.get()) return -1.0f;
 			if (!rayScene.Begun()) {
 				// The engine's own projection when it has one that fits this frame; else the middle and WidescreenCamera's
 				// focal length.
@@ -2606,18 +3064,28 @@ namespace KeeperForge2::Render::Layer {
 					rayScene.Begin(renderTarget->width, renderTarget->height, WidescreenCamera::FocalLength(renderTarget->height),
 						static_cast<float>(renderTarget->width) * 0.5f, static_cast<float>(renderTarget->height) * 0.5f);
 				}
+				rayCollectBackend = backend.get();
+				rayCollectRemote = backend->CollectsRayScene();
+				rayRemoteTriangles = 0;
+				if (rayCollectRemote) backend->RayBeginScene(rayScene.Width(), rayScene.Height(), rayScene.Focal(), rayScene.CenterX(), rayScene.CenterY());
 			}
-			rayScene.Add(vertices, vertexCount, indices, indexCount, mirror ? RayMaterialMirror : RayMaterialSolid);
+			if (rayCollectRemote) rayRemoteTriangles += triangleCount;
+			return mirror ? RayMaterialMirror : RayMaterialSolid;
+		}
+		// A draw's triangles into the scene made here (with the renderer process making it, its mark was sent instead).
+		void RayAdd(const Vertex* vertices, std::uint32_t vertexCount, const std::uint16_t* indices, std::uint32_t indexCount, float material) {
+			if (rayCollectRemote || !rayScene.Begun()) return;
+			rayScene.Add(vertices, vertexCount, indices, indexCount, material);
 		}
 
 		void RayDropScene() {
 			raySkipping = false;
 			if (!rayScene.Begun()) return;
-			if (!rayDroppedLogged && rayScene.TriangleCount() >= RayMinimumTriangles) {
+			if (!rayDroppedLogged && RayTriangleCount() >= RayMinimumTriangles) {
 				rayDroppedLogged = true;
-				Logger::Debug("Ray tracing: a frame was shown with its scene never ended (" + std::to_string(rayScene.TriangleCount()) + " triangles); not traced.");
+				Logger::Debug("Ray tracing: a frame was shown with its scene never ended (" + std::to_string(RayTriangleCount()) + " triangles); not traced.");
 			}
-			rayScene.Clear();
+			RayClear();
 		}
 
 		// The trace's results laid over the frame: the lighting multiplied in, the bounced light added in its own color, the
@@ -2697,13 +3165,22 @@ namespace KeeperForge2::Render::Layer {
 				return;
 			}
 			if (!rayScene.Begun()) return;
-			if (!RayTracingActive() || !renderTarget || !renderTarget->gpuCurrent || rayScene.TriangleCount() < RayMinimumTriangles
-				|| rayScene.Width() != renderTarget->width || rayScene.Height() != renderTarget->height) {
+			if (rayCollectBackend != backend.get()) {
+				// Begun with a backend that has been replaced: its scene went with it.
 				rayScene.Clear();
+				rayRemoteTriangles = 0;
+				return;
+			}
+			if (!RayTracingActive() || !renderTarget || !renderTarget->gpuCurrent || RayTriangleCount() < RayMinimumTriangles
+				|| rayScene.Width() != renderTarget->width || rayScene.Height() != renderTarget->height) {
+				RayClear();
 				return;
 			}
 			const std::int64_t started = Ticks();
-			rayScene.Build();
+			// The card's ray tracing hardware builds its own structures: the CPU's tree (most of this time with a big scene,
+			// on the game's thread) is not made then. With the renderer process making the scene, nothing is built here.
+			const bool rayTree = !rayCollectRemote && backend->NeedsRayTree();
+			if (!rayCollectRemote) rayScene.Build(rayTree);
 			const double buildMs = TicksToMs(Ticks() - started);
 			const std::uint32_t width = (renderTarget->width + rayDivisor - 1) / rayDivisor;
 			const std::uint32_t height = (renderTarget->height + rayDivisor - 1) / rayDivisor;
@@ -2725,10 +3202,10 @@ namespace KeeperForge2::Render::Layer {
 				rayTextureHeight = height;
 			}
 			if (rayTexture == 0) {
-				rayScene.Clear();
+				RayClear();
 				return;
 			}
-			const RaySceneData data = rayScene.Data();
+			const RaySceneData data = rayCollectRemote ? RaySceneData{} : rayScene.Data();
 			RayTraceSettings settings;
 			settings.width = width;
 			settings.height = height;
@@ -2737,7 +3214,9 @@ namespace KeeperForge2::Render::Layer {
 			settings.centerX = rayScene.CenterX();
 			settings.centerY = rayScene.CenterY();
 			settings.focal = rayScene.Focal();
-			settings.radius = (std::max)(rayScene.TypicalEdge() * RayAoReach, 1e-6f);
+			// With the renderer process making the scene, the reaches go in typical edges and are measured there.
+			const float typicalEdge = rayCollectRemote ? 1.0f : rayScene.TypicalEdge();
+			settings.radius = rayCollectRemote ? RayAoReach : (std::max)(typicalEdge * RayAoReach, 1e-6f);
 			// Fewer rays where fewer pixels are traced anyway: high 6, medium 4, low 3 (bounce light takes half, at least 2).
 			settings.rays = rayDivisor <= 2 ? RayAoRays : rayDivisor == 3 ? 4u : 3u;
 			settings.frame = (rayTraces & 1u) | (traceAll ? 2u : 0u);
@@ -2747,9 +3226,9 @@ namespace KeeperForge2::Render::Layer {
 			settings.shadows = rayShadows ? 1.0f : 0.0f;
 			settings.ambient = RayAmbient;
 			settings.reflections = rayReflections ? RayReflectionStrength : 0.0f;
-			settings.reflectReach = (std::max)(rayScene.TypicalEdge(), 0.05f) * RayReflectionReach;
+			settings.reflectReach = rayCollectRemote ? RayReflectionReach : (std::max)(typicalEdge, 0.05f) * RayReflectionReach;
 			settings.bounce = rayBounce ? RayBounceStrength : 0.0f;
-			settings.bounceReach = (std::max)(rayScene.TypicalEdge(), 0.05f) * RayBounceReach;
+			settings.bounceReach = rayCollectRemote ? RayBounceReach : (std::max)(typicalEdge, 0.05f) * RayBounceReach;
 			// The level's lights near what the camera sees, in the scene's space.
 			RaySceneData traced = data;
 			rayLights.clear();
@@ -2765,7 +3244,11 @@ namespace KeeperForge2::Render::Layer {
 			settings.lightCount = traced.lightCount;
 			const bool reflecting = rayReflections && rayReflectionTexture != 0;
 			const bool bouncing = rayBounce && rayBounceTexture != 0;
-			if (!backend->TraceAmbientOcclusion(traced, settings, rayTexture, reflecting ? rayReflectionTexture : 0, bouncing ? rayBounceTexture : 0)) {
+			if (rayCollectRemote) {
+				// Traced there from the scene made there; the textures are always written (white and clear if it could not).
+				backend->TraceCollected(settings, traced.lights, traced.lightCount, rayTexture, reflecting ? rayReflectionTexture : 0, bouncing ? rayBounceTexture : 0);
+			}
+			else if (!backend->TraceAmbientOcclusion(traced, settings, rayTexture, reflecting ? rayReflectionTexture : 0, bouncing ? rayBounceTexture : 0)) {
 				if (!rayFailureLogged) {
 					rayFailureLogged = true;
 					Logger::Warning(std::string("Ray tracing: ") + backend->Name() + " could not trace a frame; the picture is shown without it.");
@@ -2784,8 +3267,10 @@ namespace KeeperForge2::Render::Layer {
 
 			if (rayTraces < 3 || rayTraces % RayLogEvery == 0) {
 				char line[256];
-				std::snprintf(line, sizeof(line), "Ray tracing: %ux%u from %u triangles (%u tree nodes, built in %.2f ms), %u lights, focal %.1f, middle %.1f,%.1f (%s), reach %.4g.",
-					width, height, data.triangleCount, data.nodeCount, buildMs, settings.lightCount, settings.focal, settings.centerX, settings.centerY,
+				std::snprintf(line, sizeof(line), "Ray tracing: %ux%u from %u triangles (%s, built in %.2f ms), %u lights, focal %.1f, middle %.1f,%.1f (%s), reach %.4g.",
+					width, height, rayCollectRemote ? rayRemoteTriangles : data.triangleCount,
+					rayCollectRemote ? "scene made in the renderer process" : rayTree ? (std::to_string(data.nodeCount) + " tree nodes").c_str() : "no tree: the card builds its own",
+					buildMs, settings.lightCount, settings.focal, settings.centerX, settings.centerY,
 					rayCameraValid ? "engine" : "guessed", settings.radius);
 				Logger::Debug(line);
 				// Where the first light is, to check the world-to-camera turn: in front (z > 0) and near the picture.
@@ -2799,10 +3284,27 @@ namespace KeeperForge2::Render::Layer {
 				}
 			}
 			++rayTraces;
+			// The renderer process ends its scene with the trace.
 			rayScene.Clear();
+			rayRemoteTriangles = 0;
+		}
+
+		// renderer_process: the renderer process was lost (it crashed or stopped answering). Its picture and textures are
+		// gone with it; what the game's side keeps in memory is what is left: the frame's memory copy and every texture's
+		// picture, which AdoptBackend hands to the next backend. That one runs in the game's process for the rest of the
+		// session, with the same API.
+		void LeaveLostRenderer() {
+			Logger::Warning(std::string("Renderer: the renderer process was lost; drawing with ") + ApiName(selectedApi)
+				+ " in the game's process from now on (renderer_process is used again next time the game starts).");
+			if (renderTarget) renderTarget->cpuCurrent = true;
+			for (auto* texture : textures) texture->gpuTexture = 0;
+			backend.reset();
+			rendererProcess = false;
+			backendFailed = false;
 		}
 
 		bool EnsureBackend() {
+			if (backend && RemoteBackendLost(*backend)) LeaveLostRenderer();
 			if (backend) return true;
 			if (backendFailed || !window || !IsWindow(window)) return false;
 			// The chosen API, then the others in order, so the game always gets a picture.
@@ -2833,6 +3335,22 @@ namespace KeeperForge2::Render::Layer {
 		}
 
 		// A hidden window to try an API on before the game commits to it.
+		void UpdateViewScale() {
+			RayCamera camera{};
+			if (!renderTarget || renderTarget->height == 0 || !RayTracing::Camera(camera)) return;
+			// The view's forward way in the world: the rotation's third column (view to world).
+			const float forwardZ = camera.rotation[8];
+			if (std::fabs(forwardZ) < 1.0e-3f) return;
+			const float t = (-1.0f - camera.position[2]) / forwardZ;
+			if (!(t > 0.1f) || !std::isfinite(t)) return;
+			viewTilePixels = camera.focal / t * 1080.0f / static_cast<float>(renderTarget->height);
+			ModelDetail::SetViewScale(viewTilePixels);
+			if (!viewScaleLogged) {
+				viewScaleLogged = true;
+				Logger::Debug("Renderer: the view's zoom is read (a tile " + std::to_string(static_cast<int>(viewTilePixels)) + " pixels wide at 1080 lines).");
+			}
+		}
+
 		HWND MakeProbeWindow() {
 			static const wchar_t* className = L"KeeperForge2RendererProbe";
 			static bool registered = false;
@@ -2850,6 +3368,14 @@ namespace KeeperForge2::Render::Layer {
 
 	bool Select(Api api) {
 		Guard lock(layerMutex);
+		// renderer_process: the API is started by the renderer process on the game's window, and in this process only if
+		// that fails. Trying it here first on a test window would load its 32-bit driver into the game for good (memory the
+		// renderer process is there to save), so it is taken as it is.
+		if (rendererProcess) {
+			selectedApi = api;
+			Logger::Debug(std::string("Renderer: ") + ApiName(api) + " is not tried in the game's process first (the renderer process starts it).");
+			return true;
+		}
 		HWND probe = MakeProbeWindow();
 		if (!probe) return false;
 		bool works = false;
@@ -2946,6 +3472,11 @@ namespace KeeperForge2::Render::Layer {
 		y = MulDiv(y - shown.top, pictureHeight, height);
 	}
 
+	void SetOverlay(Renderer::OverlayFn value) {
+		Guard lock(layerMutex);
+		overlay = value;
+	}
+
 	void SetVideoArea(Renderer::VideoAreaFn area) {
 		Guard lock(layerMutex);
 		videoArea = area;
@@ -2957,6 +3488,15 @@ namespace KeeperForge2::Render::Layer {
 		vsync = value;
 	}
 	void SetBorderless(bool value) { borderless = value; }
+	void SetWindowed(const RECT& place, void (*placeChanged)(const RECT&)) {
+		windowedPlace = place;
+		windowedPlaceChanged = placeChanged;
+		// Not minimized on focus loss, as borderless.
+		borderless = true;
+		windowed = true;
+	}
+	bool IsWindowed() { return windowed; }
+	void SetWireframeKey(unsigned int virtualKey) { wireframeKey = virtualKey; }
 
 	void SetBumpMapping(int mode) { bumpMode = mode; }
 
@@ -2985,6 +3525,40 @@ namespace KeeperForge2::Render::Layer {
 	void SetModelSmoothing(std::uint32_t segments) {
 		Guard lock(layerMutex);
 		smoothingSegments = segments == 0 ? 0 : std::clamp<std::uint32_t>(segments, 2, 4);
+	}
+
+	bool ConvertPictureElsewhere(const std::wstring& path, const std::string& label) {
+		Guard lock(layerMutex);
+		if (!backend || !backend->ConvertsPictures()) return false;
+		backend->ConvertPictureToPng(path, label);
+		return true;
+	}
+
+	void Shutdown() {
+		// The game is ending: a renderer process is asked to stop (it would be ended anyway, with the game's job, but
+		// this way it closes its log). No lock: other threads may be gone already, and nothing draws any more. A backend
+		// in the game's own process is left alone, as before: its driver may be gone already too.
+		if (backend && IsRemoteBackend(*backend)) backend.reset();
+	}
+
+	void SetRendererProcess(bool on) {
+		Guard lock(layerMutex);
+		rendererProcess = on;
+	}
+
+	void SetTextureUpscale(std::uint32_t factor) {
+		Guard lock(layerMutex);
+		upscaleFactor = factor >= 4 ? 4 : factor >= 2 ? 2 : 1;
+	}
+
+	void SetFogSmoothing(bool on) {
+		Guard lock(layerMutex);
+		fogSmoothing = on;
+	}
+
+	void SetHighlightBulge(float pixels) {
+		Guard lock(layerMutex);
+		highlightBulge = std::isfinite(pixels) ? std::clamp(pixels, 0.0f, 8.0f) : 0.0f;
 	}
 
 	void SetTextureFiltering(bool mipmaps, std::uint32_t anisotropy) {

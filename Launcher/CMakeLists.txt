@@ -14,6 +14,7 @@ set_source_files_properties(Resources/Launcher.rc PROPERTIES
 target_link_libraries(KeeperForge2Launcher PRIVATE
 	KFShared
 	bcrypt
+	advapi32
 )
 # DK2 runs elevated, so the launcher must too (UAC prompt on start)
 if(MSVC)

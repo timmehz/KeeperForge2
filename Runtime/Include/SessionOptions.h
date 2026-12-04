@@ -17,6 +17,8 @@ namespace KeeperForge2 {
 		RoyalsOff,
 		// "create-imp-price-rises: off": Create Imp (and Create Dwarf) always costs its base price
 		CreateImpFlatPrice,
+		// "melee-bonus-damage: off": no extra melee damage by the angle of the hit (Flame's disable_bonus_damage)
+		NoMeleeBonusDamage,
 	};
 	class SessionOptions {
 		public:
@@ -29,6 +31,9 @@ namespace KeeperForge2 {
 			static bool UsesSessionValues();
 			// Called at each level start, before the simulation runs (after the values are settled).
 			static void OnLevelStart(void (*callback)());
+			// The same moment, with the world being set up (world setup, 0x50C800, also runs when a saved game is loaded:
+			// the world's flags at + 0x7239 then have 0x80).
+			static void OnWorldSetup(void (*callback)(void* world));
 			// For other session values kept in the lobby's creature list: called when this machine's values are written
 			// into the list, and when the list holds the values the game will use.
 			static void OnLobbyWrite(void (*callback)(std::uint8_t* frontEnd));

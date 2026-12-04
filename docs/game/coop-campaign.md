@@ -142,8 +142,10 @@ our export of DKII-DX.exe; what is untested is how they behave.
 - Host to others, for showing: message 0xD0 'K' 'F' level, part, part, twice a
   second, through 0x55AC20 on 0x758160 to target 0xFFFF. 0x544060 is hooked in
   SkirmishSwapKeeper.
-- At the start: the free byte at + 4 of creature list rows 0, 1, 2, carried by the
-  host's start message with SessionOptions' values. These have the last word.
+- At the start: the free byte at + 4 of creature list row 0 (the level) and row 4
+  (both parts: the host's in bits 0-1, the other player's in bits 2-3, 0x80 written),
+  carried by the host's start message with SessionOptions' values. These have the
+  last word. The list must have 5 rows. Rows 1 and 2, used before, are ModCheck's.
 
 ## The Good player's result
 - [verified] 0x4BE630 (thiscall (player, result)) gives a result at + 0x19A: 2 won, 1 and 3

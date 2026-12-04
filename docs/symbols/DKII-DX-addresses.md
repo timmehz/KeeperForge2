@@ -13,6 +13,26 @@ and the patch is skipped instead of corrupting code.
 | EnterGameScreen | 0x525D30 | sets in-game screen mode, 1 stack arg, ret 4 | [verified] |
 | EngineHeapAlloc | 0x57CEB0 | cdecl void* (int size) | [verified] |
 | EngineHeapFree | 0x57D0B0 | cdecl void (void* block) | [verified] |
+| ObjectCreate | 0x4B7A90 | thiscall (world + 8; type, owner's tag, position, object **) ret 0x10: makes an object, 0 for a type the list does not have; IModGame::AddObject | [verified] |
+| PlayerPlaceTrap | 0x4C3860 | thiscall (player, x, y, type) ret 0xC: a player places a trap; docs/game/trap-types.md | [verified] |
+| WorldCanPlaceTrap | 0x509430 | world vtable + 0x24C, thiscall (world, x, y, player tag) ret 0xC | [verified] |
+| InterfaceTrapCursor | 0x40B4F0 | fastcall (interface): the cursor while a trap is held | [verified] |
+| PlayerTrapAvailability | 0x4BAE30 | thiscall (player, type) ret 4: 1, 2 or 3 | [verified] |
+| TrapFinish | 0x4A96D0 | fastcall (trap) | [verified] |
+| PlayerChangeGold | 0x4BA420 | thiscall (player, amount, count only, x, y) ret 0x10 | [verified] |
+| ThingTakeDamage | 0x4B2CE0 | thiscall (thing, amount, attacker's player tag, flag) ret 0xC | [verified] |
+| TileWantsReinforcing | 0x453E90 | thiscall (tile, player tag) ret 4: an Imp looking for a wall to reinforce | [verified] |
+| TileCanBeReinforced | 0x453DC0 | thiscall (tile, player tag) ret 4: going on with it, working and finishing | [verified] |
+| PlayerRoomCount | 0x4C5FD0 | thiscall (player, room type) ret 4 | [verified] |
+| HoverLine | 0x42D1F0 | fastcall (interface): the text bar's line about what is under the hand, wide, at 0x740780 | [verified] |
+| HoverName | 0x42D4A0 | fastcall (interface): the name beside the cursor, the same way | [verified] |
+| OpenPicture | 0x554000 | cdecl (file, file manager, name, kinds): opens a panel or menu picture by name, gives its reader; docs/game/mod-textures.md | [verified] |
+| PlayerIsEnemy | 0x4BF390 | thiscall (player, other's tag) ret 4 | [verified] |
+| CreatureIsFlying | 0x48ED40 | fastcall (creature) | [verified] |
+| CreatureSkipsWalking | 0x4739C0 | fastcall (creature), in its turn after 0x4B2030 moved it by its speed | [verified] |
+| ThingLookAdvance | 0x4B3AD0 | fastcall (thing + 0x44): the animation's next frame | [verified] |
+| TextureHandleLoad | 0x590EC0 | fastcall (handle): loads a texture handle's surface when it has none (named "<name>MM<handle + 0x3C & 7>" in the cache); hooked by ModTextures to know which texture a surface is | [verified] |
+| EngineSurfacePaint | 0x590450 | thiscall (destination; source, x, y) ret 0xC: a surface's pixels into another, the texture cache's placing (0x5941B0) included; hooked by ModTextures (KeeperColors' recolor, mods' IModTextures) | [verified] |
 | TextureBufferAlloc | 0x5905D8 | inside 0x590580: the engine heap allocation of a texture buffer (width * height * bytes per texel), row size in EDI; padded by one row because the bump-map maker 0x591820 writes one row past it | [verified] |
 | EngineBumpFlags | 0x764BB8 | the engine's flags: 0x10 bump du/dv in use, 0x20 with luminance | [verified] |
 | LiquidSurfaceCreate | 0x5873A0 | thiscall: makes a liquid surface (args 4 texture, 5 bump map, 6 environment map, 7 flags, 8 opacity) | [verified] |
@@ -117,6 +137,8 @@ and the patch is skipped instead of corrupting code.
 | EngineThingMove | 0x446C70 | thiscall (thing, x y z position) ret 4, moves an engine thing to its tile's list | [verified] |
 | ObjectVtable | 0x66D654 | set at 0x4B720C; slot +0x30 is 0x49BEC0, which calls 0x4B7B10 to destroy and free it | [verified] |
 | RoomsRefreshAround | 0x4ECDB0 | thiscall (world + 0x9BE, x, y) ret 8, refreshes the rooms beside a tile (walls, own objects) | [verified] |
+| HeartMakeObjects | 0x4DB700 | thiscall (heart room, health percent) ret 4: clears the room's objects, then on its chain's 13th tile makes the heart (object 13), three rings (88) and the Arches (86), object 94 on the 8th, 17th and 19th; run by the room record maker 0x521420 for terrain 14; LevelEditor calls it for a placed heart | [verified] |
+| RoomClearObjects | 0x4E6BC0 | fastcall (room): takes every object off the room's list (room + 0xE) and destroys it (0x4B7B10); LevelEditor clears a heart's objects with it before its tiles go | [verified] |
 | ThreatStoreA..E | 0x4F9F1E, 0x4F9F85, 0x4FA37A, 0x4FA3B6, 0x4FEF82 | 16 bit stores of a 32 bit computer threat total into its response slot (cp + slot * 8 + 0x5A); each now jumps to a stub that clamps the value | [verified] |
 | BackstabAngle | 0x4990DB | in the melee hit 0x498E30, after the target-to-attacker angle (0x65FB54); resume 0x4990E3; ESI the target creature | [verified] |
 | AttackableStateTest | 0x45A93F | in 0x45A8B0 (can a creature be attacked): its sleep-state test; resume 0x45A945, skip 0x45A952 | [verified] |
@@ -220,3 +242,19 @@ and the patch is skipped instead of corrupting code.
 | StateBlockWalkTo | 0x471890 | walk somewhere, thiscall (state block, position, state on arrival, walking rules) ret 0xC | [verified] |
 | DirectionTableX / DirectionTableY | 0x6C1488 / 0x6C1C88 | direction tables (16.16 by angle 0 to 0x7FF): a heading's step across, and down (negated) | [verified] |
 | PossessedRangedInFront | 0x515520 | the ranged abilities' target search (world vtable + 0x338), thiscall (world, creature, position, angles, flag) ret 0x10 | [verified] |
+| MeleeBonusTest | 0x499122 | "cmp eax, 0xF; jle +0x18" before the melee bonus; the jle (0x499125) made jmp for melee-bonus-damage off | [verified] |
+| EdgeScrollSkips | 0x406E71, 0x406E83, 0x406E97, 0x406EAD | the interface key tick's (0x406DF0) jumps past an edge-scroll move (jge, jle, jge, jle); made jmp in windowed mode | [verified] |
+| RoomsCreate | 0x4EC000 | makes the world's room array, thiscall (rooms, world) ret 4; its numbers at 0x4EC01C (0x1BBA4 bytes), 0x4EC044 and 0x4EC050 (0x2A0 rooms), 0x4EC0F5 (0x1BBA0, setup loop end); also 0x4EC3F9 (0x1BBA0, the reset loop) and 0x4EC498 (0x2A0, making a room) | [verified] |
+| SaveWindowConfig / SaveWindowButtons | 0x696C78 / 0x694A28 | the options menu's Save window (id 0x18) and its buttons (title, list, name, Continue 4, Back) | [verified] |
+| OptionsButtonFont | 0x741370 | the font the options menu's text buttons (0x428A30) use for a button that is not the window's chosen one (0x7410D0 for that one) | [verified] |
+| NetworkSendGuaranteed | 0x55AC90 | guaranteed data send, thiscall (network, data, size, target) ret 0xC | [verified] |
+| NetworkMessageCallback | 0x559ED0 | the network library's message callback, stdcall (sender's slot, message, size, kind, network) ret 0x14 | [verified] |
+| CrtNewHandlerMalloc | 0x637BD0 | C runtime __nh_malloc, cdecl (size, call new handler); malloc 0x637BB0 and new 0x634E80 call it | [verified] |
+| CrtFree / CrtRealloc / CrtCalloc / CrtSize | 0x638350 / 0x637A00 / 0x638650 / 0x6393F0 | C runtime free (delete 0x6341B0 calls it), realloc, calloc, _msize | [verified] |
+| (WEANETR.dll) session description | packet + 0x62 | kind 6 packets (0xB0 bytes, 0xBF 6): the host's IPv4 address joiners connect to | [verified] |
+
+| StaticMeshAddTriangles | 0x586150 | the terrain's meshes (CEngineStaticMesh, vtable 0x66FD8C) adding their triangles to the engine's batch, thiscall (primitive, index, entry) ret 8; hooked for wall_smoothing | [verified] |
+| TileMeshes / TileMeshList | 0x43C310 / 0x43E320 | the tile drawer making one tile's meshes, and listing them (asks terrain 0x1B for fog); watched for fog_smoothing | [verified] |
+| WorldTerrainData | 0x508DD0 | world's terrain getter, thiscall (world, id) ret 4: world + 0x15A4 + id * 0x1CC | [verified] |
+| StaticMeshConstruct | 0x585F90 | CEngineStaticMesh's maker, thiscall (mesh, place, data, texture, flags, color, scale, 0, highlight) ret 0x20 | [verified] |
+| EngineBatchVertexCount | 0x76F314 | the engine batch's vertex count (data) | [verified] |

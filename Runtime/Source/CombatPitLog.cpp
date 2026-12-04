@@ -3,6 +3,7 @@
 #include "HookManager.h"
 #include "Logger.h"
 #include "Memory.h"
+#include "RoomRegistry.h"
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -55,7 +56,7 @@ namespace KeeperForge2 {
 			const auto roomTag = static_cast<std::uint16_t>(Field<std::uint16_t>(tile, TileRoom) & 0xFFF);
 			if (roomTag == 0) return false;
 			const auto* room = Thing(roomTag);
-			return room != nullptr && room[RoomTypeOffset] == Game::Room::Combat_Pit;
+			return room != nullptr && RoomRegistry::BehavesAs(room[RoomTypeOffset]) == Game::Room::Combat_Pit;
 		}
 		bool Watched(const std::uint8_t* creature) {
 			return IsCreature(creature) && ((Field<std::uint32_t>(creature, CreatureFlags) & PitFighterBit) != 0 || InCombatPit(creature));

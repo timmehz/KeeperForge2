@@ -18,6 +18,9 @@
 - Default keys [reference: Flame]: W, S, D and Y are not used alone; Ctrl + S
   and Alt + A are.
 
+- In the level editor the actions on Delete (turning the view by default) are
+  not seen as held, as Delete deletes there. [verified in-game]
+
 ## WASD
 - 0x4097E0 is hooked: an action that is not held by its own key is also held by
   W (up), S (down), A (left) or D (right), unless Ctrl or Alt is held, and only
@@ -48,8 +51,8 @@
 
 ## Middle click camera reset
 - Setting `middle_click_camera_reset` (default on). Pressing the middle mouse
-  button eases the view's zoom and angles back to what they were when the level
-  started. The spot the view looks at stays the same. [verified in-game]
+  button eases the view's zoom and angles back to the game's defaults. The spot
+  the view looks at stays the same. [verified in-game]
 - Camera fields (the bridge's camera, reached through world + 4 → session,
   + 0x10 → bridge, vtable + 0xD0 → camera) [verified]:
   - + 0xD68: the map point looked at (x, y, z).
@@ -71,27 +74,29 @@
     its target until the end time, then calls 0x44BD70 (camera, 0).
   - While + 0xDD8 is set, the view's keys are not polled (0x44D590).
 - How the reset works:
-  - At each level start a flag is set. At the next poll of the view's keys in a
-    keeper view, with no move running, the zoom and the three angles are taken.
-    The keys are not polled during an opening camera path, so the values are
-    taken after it.
+  - The defaults are the game's own: the camera keeps a record of 0x98 bytes for
+    each view (mode) at + 0x28 + mode * 0x98, with the zoom at + 0x74, the lean at
+    + 0x92 and the tilt at + 0x94 (0x44ACE0 reads them). Views 13 to 15 share
+    number 9's and have angles of their own, so only their zoom goes back. A new
+    camera's turn is 0x100 (0x4496F1). [verified]
+  - The normal view's (3) is in GlobalVariables.kwd: zoom 40960, from 16384 to
+    53248, tilt 220. [verified in the file, and the log of fresh levels]
+  - Until 2026-12-03 it was the view at the level's start. But the game uses a
+    record's zoom only the first time, then the zoom it had (+ 0xDE0). So a level
+    loaded while another runs (the editor's Test and back) started with the last
+    one's zoom, and the reset went to that. [log: 16384 and 22547]
   - The mouse data hook (0x5DDA90) sees the middle button: offset 0xE, data
     0x80 when pressed. The game passes it on as key 0xF2.
   - At the next poll (zoom out, action 0x0F, is polled once per pass of
     0x4066A0), the move's targets are set to the current point, view values and
-    mode, plus the starting zoom and angles. Then 0x44BD70 (camera, 500) starts
+    mode, plus the default zoom and angles. Then 0x44BD70 (camera, 500) starts
     the move. A click unused after 500 ms is dropped.
   - Only this machine's camera fields are written. No game action is queued.
 - [unverified] Whether the game's own key actions for zoom (type 7) and turning
   (type 8), which go through the turn's action list (0x4346E0), are sent to the
   other machines. The reset does not use them either way.
-- [unverified] Whether the level start callback also comes when a saved game is
-  loaded. If not, the reset uses the view taken at the last level start in this
-  run (or does nothing before one).
 - [unverified] Key 0xF2 is not bound to any action by default. If a player binds
   one to it, the middle button also does that.
-
-Not tested yet.
 
 ## Wider zoom (wide_zoom)
 - The camera's zoom by an amount is 0x449CA0, thiscall (camera, amount) ret 4 (raw bytes in our export; disassembled
@@ -101,3 +106,8 @@ Not tested yet.
 - With `wide_zoom: on` (default) it is hooked: the minimum is lowered by 2000 when it is above 2000, the maximum raised
   by 50000, the game's own code runs, and both are put back. Flame's amounts [reference: Flame increase_zoom_level].
   Other code that reads the limits (setting the zoom directly, the level's starting view) sees the game's own.
+- The view change (0x44ACE0, thiscall (camera, mode, tag) ret 8) keeps the zoom at + 0xDE0 when leaving a keeper view and goes back
+  to it after a creature, but within the game's own limits. So with a wider zoom the view came back closer. It is hooked to undo
+  that cut. [verified in the assembly; the fix not tested]
+- Scrolling (bridge, 0x441FB0, action 3: x and y from the keys times the ScrollSpeed setting) is multiplied by the zoom / 8192, so
+  a closer view also moves slower. [verified: disassembled from the raw bytes]

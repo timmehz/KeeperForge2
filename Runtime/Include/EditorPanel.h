@@ -11,7 +11,8 @@ namespace KeeperForge2::EditorPanel {
 	enum class Tab : std::int32_t { Rooms = 1, Terrain = 2, Workshop = 3, Creatures = 4, Objects = 5 };
 	struct Item {
 		std::string name;
-		// A bitmap in Data\editor\Graphics, and which 64x64 cell of it, left to right and top to bottom. Below 0 for no icon.
+		// A bitmap in Data\editor\Graphics (or a picture file's whole path), and which 64x64 cell of it, left to right and top to
+		// bottom. Below 0 for no icon.
 		std::wstring sheet;
 		std::int32_t icon = -1;
 		// For the level editor: what this item stands for.

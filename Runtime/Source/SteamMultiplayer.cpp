@@ -33,7 +33,7 @@
 namespace KeeperForge2 {
 	namespace {
 		using SteamId = std::uint64_t;
-		constexpr const char* AppId = "480"; // 2616460 - do not use since Dungeon Keeper 2 does nt have the features enabled that this project requires
+		constexpr const char* AppId = "480"; // 2616460 - do not use since Dungeon Keeper 2 does not have the features enabled that this project requires
 		// ---- steam_lobby public: every hosted game has a public Steam lobby, owned by its host and marked with this lobby
 		// data ("0" when not listed), the host's Steam account as "kf2host". Only marked lobbies are looked for: other
 		// programs use the same app id (480 is Steam's shared test app).
@@ -1322,25 +1322,6 @@ namespace KeeperForge2 {
 			}
 		}
 
-		// ---- WEANETR.dll's import table: its slots for these Winsock functions are pointed at ours.
-		bool PatchImport(HMODULE module, void* function, void* replacement, void** original) {
-			if (function == nullptr) return false;
-			const auto base = reinterpret_cast<std::uint8_t*>(module);
-			const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-			const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
-			const auto& directory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-			if (directory.VirtualAddress == 0) return false;
-			bool patched = false;
-			for (const auto* entry = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + directory.VirtualAddress); entry->Name != 0; ++entry) {
-				for (auto* slot = reinterpret_cast<IMAGE_THUNK_DATA32*>(base + entry->FirstThunk); slot->u1.Function != 0; ++slot) {
-					if (slot->u1.Function != reinterpret_cast<DWORD>(function)) continue;
-					*original = function;
-					Memory::Write<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&slot->u1.Function), reinterpret_cast<std::uint32_t>(replacement));
-					patched = true;
-				}
-			}
-			return patched;
-		}
 	}
 
 	namespace {
@@ -1592,6 +1573,8 @@ namespace KeeperForge2 {
 		Logger::Debug("Game stall: the game's automatic resync save took " + std::to_string(milliseconds) + " ms.");
 	}
 
+	bool SteamMultiplayer::IsActive() { return active; }
+
 	void SteamMultiplayer::Install() {
 		if (StringUtils::ToLower(Config::GetString("steam_multiplayer", "on")) == "off") {
 			Logger::Info("Steam: steam_multiplayer is off, multiplayer uses the network as the original game.");
@@ -1640,14 +1623,25 @@ namespace KeeperForge2 {
 		myHost.h_addrtype = AF_INET;
 		myHost.h_length = sizeof(in_addr);
 		myHost.h_addr_list = myHostAddresses.data();
+		// The password first: from the import patches on, Steam multiplayer is on (LanAddress relies on that).
+		const auto password = Config::GetString("steam_lobby_password", "");
+		if (!password.empty()) {
+			passwordTag = PasswordTag(password);
+			if (passwordTag.empty()) {
+				Logger::Warning("Steam: the lobby password could not be hashed, so Steam multiplayer is off.");
+				return;
+			}
+			Logger::Info("Steam: a lobby password is set; only players with the same steam_lobby_password are matched and can play together.");
+		}
+		// WEANETR.dll's import table: its slots for these Winsock functions are pointed at ours.
 		realSockName = reinterpret_cast<SockNameFn>(GetProcAddress(winsock, "getsockname"));
 		const bool hooked = realSockName != nullptr
-			&& PatchImport(network, reinterpret_cast<void*>(GetProcAddress(winsock, "sendto")), reinterpret_cast<void*>(&SendToDetour), reinterpret_cast<void**>(&realSendTo))
-			&& PatchImport(network, reinterpret_cast<void*>(GetProcAddress(winsock, "recvfrom")), reinterpret_cast<void*>(&RecvFromDetour), reinterpret_cast<void**>(&realRecvFrom))
-			&& PatchImport(network, reinterpret_cast<void*>(GetProcAddress(winsock, "select")), reinterpret_cast<void*>(&SelectDetour), reinterpret_cast<void**>(&realSelect))
-			&& PatchImport(network, reinterpret_cast<void*>(GetProcAddress(winsock, "ioctlsocket")), reinterpret_cast<void*>(&IoctlDetour), reinterpret_cast<void**>(&realIoctl))
-			&& PatchImport(network, reinterpret_cast<void*>(GetProcAddress(winsock, "gethostname")), reinterpret_cast<void*>(&HostNameDetour), reinterpret_cast<void**>(&realHostName))
-			&& PatchImport(network, reinterpret_cast<void*>(GetProcAddress(winsock, "gethostbyname")), reinterpret_cast<void*>(&HostByNameDetour), reinterpret_cast<void**>(&realHostByName));
+			&& Memory::PatchImport(network, reinterpret_cast<void*>(GetProcAddress(winsock, "sendto")), reinterpret_cast<void*>(&SendToDetour), reinterpret_cast<void**>(&realSendTo))
+			&& Memory::PatchImport(network, reinterpret_cast<void*>(GetProcAddress(winsock, "recvfrom")), reinterpret_cast<void*>(&RecvFromDetour), reinterpret_cast<void**>(&realRecvFrom))
+			&& Memory::PatchImport(network, reinterpret_cast<void*>(GetProcAddress(winsock, "select")), reinterpret_cast<void*>(&SelectDetour), reinterpret_cast<void**>(&realSelect))
+			&& Memory::PatchImport(network, reinterpret_cast<void*>(GetProcAddress(winsock, "ioctlsocket")), reinterpret_cast<void*>(&IoctlDetour), reinterpret_cast<void**>(&realIoctl))
+			&& Memory::PatchImport(network, reinterpret_cast<void*>(GetProcAddress(winsock, "gethostname")), reinterpret_cast<void*>(&HostNameDetour), reinterpret_cast<void**>(&realHostName))
+			&& Memory::PatchImport(network, reinterpret_cast<void*>(GetProcAddress(winsock, "gethostbyname")), reinterpret_cast<void*>(&HostByNameDetour), reinterpret_cast<void**>(&realHostByName));
 		if (!hooked) {
 			Logger::Warning("Steam: could not reach the game network library's socket calls, Steam multiplayer is off.");
 			return;
@@ -1662,15 +1656,6 @@ namespace KeeperForge2 {
 			Config::SetString("steam_lobby", "public");
 		}
 		publicLobbies = lobbyKind != "friends";
-		const auto password = Config::GetString("steam_lobby_password", "");
-		if (!password.empty()) {
-			passwordTag = PasswordTag(password);
-			if (passwordTag.empty()) {
-				Logger::Warning("Steam: the lobby password could not be hashed, so Steam multiplayer is off.");
-				return;
-			}
-			Logger::Info("Steam: a lobby password is set; only players with the same steam_lobby_password are matched and can play together.");
-		}
 		if (publicLobbies) Logger::Info("Steam: hosted games are listed for everyone running KeeperForge2; the session list shows them (every 15 s, F5 for at once).");
 		active = true;
 		if (HANDLE thread = CreateThread(nullptr, 0, &SteamThread, nullptr, 0, nullptr)) CloseHandle(thread);
@@ -1687,6 +1672,7 @@ namespace KeeperForge2 {
 	void SteamMultiplayer::Install() {
 		Logger::Info("Steam: this KeeperForge2 was built without the Steamworks SDK, Steam multiplayer is off.");
 	}
+	bool SteamMultiplayer::IsActive() { return false; }
 	void SteamMultiplayer::OnGameTurn() {}
 	void SteamMultiplayer::OnWorldSaved(std::uint64_t) {}
 	void SteamMultiplayer::SetIdentityProvider(std::string (*)()) {}

@@ -134,6 +134,8 @@ namespace KeeperForge2::LevelFiles {
 	namespace CreatureOffset {
 		inline constexpr std::size_t Name = 0;                       // 32 characters
 		inline constexpr std::size_t NameLength = 32;
+		inline constexpr std::size_t Icon = 0xC44;                   // 64 characters, its picture's name
+		inline constexpr std::size_t IconLength = 64;
 		inline constexpr std::size_t OlhiEffect = 0xCFD;             // 16 bit effect id, 0 none
 		inline constexpr std::size_t TranslationSoundCategory = 0xD17; // 32 characters
 		inline constexpr std::size_t CloneCreature = 0xD3B;          // creature id, 0 none

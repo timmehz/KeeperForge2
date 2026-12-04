@@ -36,12 +36,12 @@ Names are Flame's switch names, so each one can be found in Flame's code.
 | (sound thread stop) | Sound list thread waits in a loop without yielding | done | game/game-fixes.md ("Sound thread stop wait") |
 | null_surf_fix | A missing picture gives no surface and crashes | done | game/game-fixes.md. Also logs the missing file's name |
 | max_host_port_number_fix | Port number box takes one character too few | done | game/game-fixes.md ("Host port box") |
-| override_max_room_count | Room limit of 96 crashes when splitting rooms | done (our way) | We keep 96 and allow splits; Flame raises the limit. Raising it: ask |
+| override_max_room_count | Room limit of 96 crashes when splitting rooms; raise the limit | done | Crash: game/game-fixes.md. Raising it: `room_limit` (96 to 252, default 100, the host's in multiplayer), game/game-fixes.md ("Room limit option"). Tested in game |
 | (bridge without room) | Drawing a room tile with no room crashes | done | game/game-fixes.md ("Room tile with no room") |
 | (save path) | Long save path overflows a 64-byte buffer when loading | done | game/game-fixes.md ("Long save path") |
 | fix_keyboard_state_on_alt_tab | Keys stay held after alt-tab | done | game/game-fixes.md |
 | fix_close_window | Closing the window mid-game ends it abruptly | done | game/game-fixes.md ("Closing the window during a game") |
-| multi_interface_fix | LAN games pick the wrong address with several network adapters | todo | Hook the address lookup and connect; option for the address to use. Steam games are not affected |
+| multi_interface_fix | LAN games pick the wrong address with several network adapters | done | game/game-fixes.md ("Several network adapters"), `lan_address` (LanAddress). Not tested yet. Off while Steam multiplayer is on |
 | display_incompatible_reason | The session list does not say why a game cannot be joined | done | game/game-fixes.md ("Why a game cannot be joined") |
 | print_game_start_errors | Start-up failures close without a message | done | game/game-fixes.md ("Start-up errors") |
 
@@ -53,38 +53,41 @@ Names are Flame's switch names, so each one can be found in Flame's code.
 | increase_zoom_level | Zoom out further and in closer | done | game/camera-controls.md ("Wider zoom"), `wide_zoom` |
 | use_wheel_to_zoom | Mouse wheel zoom | covered | CameraControls |
 | use_wasd_by_default_patch | WASD camera keys | covered | CameraControls |
-| hide_mouse_cursor_in_window | Hide Windows' pointer over the game | todo | Our window procedure (WM_SETCURSOR) |
-| bring_to_foreground | Window comes to the front at start | todo | Our window procedure (on create) |
-| control_windowed_mode, windowed | Windowed mode | covered | Renderer's borderless window; a real windowed mode: ask |
-| remember_window_location_and_size | Window keeps its place and size | todo | Only matters with a windowed mode |
+| hide_mouse_cursor_in_window | Hide Windows' pointer over the game | done | game/renderer.md ("Windows' pointer") |
+| bring_to_foreground | Window comes to the front at start | done | game/renderer.md ("Windows' pointer") |
+| control_windowed_mode, windowed | Windowed mode, edge scrolling off | done | `window_mode: windowed`, game/renderer.md ("Windowed"). Not tested yet |
+| remember_window_location_and_size | Window keeps its place and size | done | `window_place`, game/renderer.md ("Windowed"). Not tested yet |
 | limit_tps | Cap the game loop at a rate for fast displays | covered | FrameRate (frame_rate) |
 | single core | Run on one CPU | covered | CpuThreads (cpu_threads) |
-| force_32bit_everything | 32-bit textures, depth and display | todo | Set the video settings after the command line is read; check with our renderers first |
-| use_cwd_as_dk2_home_dir | Use the working folder as the game folder | todo | Check whether the launcher needs it |
+| force_32bit_everything | 32-bit textures, depth and display | covered | Our DirectDraw only offers 32-bit display and texture formats (DirectDrawLayer) |
+| use_cwd_as_dk2_home_dir | Use the working folder as the game folder | skip | The game finds its folder from its exe's path; our launcher starts the real DKII-DX.exe in the game folder, so they are the same |
 | modern_windows_support | The game's Windows version check | done | game/game-fixes.md ("Windows version check") |
 | notify_another_instance_is_running | Message when the game is already running | done | game/game-fixes.md ("Start-up errors") |
 | skippable_title_screen | Skip the title screen with a key | done | game/game-fixes.md ("Title screen wait"), `title_screen_ms` |
-| autosave | Saves every few minutes, with switches in the save menu | done | game/autosave.md. Settings in config.yml; the save menu buttons are not done yet |
-| custom_campaign | Single Player menu button to play a custom campaign (folder of levels) | design | Flame's is switched off and unfinished (an empty list); our own design in game/custom-campaign.md, waiting for an OK |
+| autosave | Saves every few minutes, with switches in the save menu | done | game/autosave.md, with the Save window's two buttons (not tested yet) |
+| custom_campaign | Single Player menu button to play a custom campaign (folder of levels) | done (our own) | Flame's is switched off and unfinished; ours: game/custom-campaign.md (approved 2026-11-18, phases 1 and 2 written, not tested) |
 | alternative_resources | Load data folders (Flame packs) before the game's own | covered | ModData (flame_packs) |
-| registry_to_config, replace_gog_config | Game settings in a file instead of the registry | todo | Hook the game's registry reads/writes and keep them in our config; ask about the format |
+| registry_to_config | Game settings in a file instead of the registry | done | KeeperForge2\game-registry-config.yml (the owner's choice), `game_registry_file`, game/game-registry.md. Not tested yet |
+| replace_gog_config | patch.dll's Config.ini in our config | covered | Our renderer replaces patch.dll's display wrapper; its settings are in config.yml |
 | replace_mouse_dinput_to_user32 | Mouse from Windows messages instead of DirectInput | done | game/mouse.md, `windows_mouse` (WindowsMouse). Not tested yet. Adds holding the pointer to the window; drops Flame's modifier tracking (the game sets those bits itself) |
-| disable_bonus_damage | Option: no melee bonus damage | todo | Session option (all players must share it) |
+| disable_bonus_damage | Option: no melee bonus damage | done | `melee-bonus-damage: off`, a session option, game/game-fixes.md ("No melee bonus"). Not tested yet |
 | auto_network | Start straight into a network menu | skip | Developer shortcut |
 | original_compatible | Turns off fixes that break play with the original 1.7 | skip | All KeeperForge2 players run the same build (ModCheck) |
 | game_version_patch | Shows Flame's version | covered | MenuVersionText |
 | welcome_window | Start-up window with options (imgui) | skip | Our launcher and config.yml do this; imgui not allowed |
-| wine_support | Sets Wine's video memory size | todo | Launcher: detect Wine and offer the setting |
+| wine_support | Sets Wine's video memory size | covered | Wine's VideoMemorySize is for Wine's own DirectDraw; our DirectDraw answers the game's video memory question itself (512 MB) |
 
 ## Developer tools
 
 | Flame name | What it does | Status | Notes |
 |---|---|---|---|
 | console, logging | Console window and log channels | covered | Launcher console, Logger, log_level |
-| bug_hunter, ExceptionWindow | Stack walk and crash window | covered | CrashHandler; Flame's stack walker could improve our crash reports: todo |
-| replace_heap | Guard pages around allocations to catch overruns | todo | Debug option only |
-| protocol_dump | Logs the network packets | todo | Debug option (log_level trace) |
-| inspect_tools, visual_debug, show_wireframe | Debug views | todo | Low priority |
+| bug_hunter, ExceptionWindow | Stack walk and crash window | done | CrashHandler: function names from Flame's mapping (GameFunctionNames.h), frame chain, all threads, modules. game/game-fixes.md ("Crash reports"). Flame's frame-size walker needs its build tools: not ported. Its crash message window: skip (the report is in the log) |
+| replace_heap | Own heap, zeroed blocks; guard pages (off in Flame) | done | `debug_heap: off/zero/guard`, game/game-fixes.md ("Debug heap"). Tested in game (zero) |
+| protocol_dump | Logs the network packets | done | log_level trace, game/steam-multiplayer.md ("Packet log"). Its decoding of whole lobby messages: not ported |
+| show_wireframe | Key cycles wireframe | done | `wireframe_key`, game/renderer.md ("Wireframe"); solid and wireframe only (no points in DirectX 11/12). Tested in game |
+| inspect_tools | Socket logging, debug info | covered | Packet log and LanAddress's log lines |
+| visual_debug | Dumps surfaces as pictures | skip | Built on CImg (a bundled library); not asked for |
 | scheduler | Run a function later | skip | Helper; we use our own events |
 
 ## Not ported
@@ -97,7 +100,10 @@ Names are Flame's switch names, so each one can be found in Flame's code.
 ## Order
 
 1. Crash fixes: hero party spawn (done), missing picture (done), bridge without room (done), save path (done), sound thread wait (done), close window (done).
-2. Small fixes: port box (done), incompatible reason (done), start-up errors (done), Windows version check (done), blocking threat response (done).
-3. Features: autosave (done; menu buttons left), zoom range (done), skippable title (done), custom campaign, mouse from Windows messages (done, not tested), settings out of the
-   registry.
-4. Developer tools.
+2. Small fixes: port box (done), incompatible reason (done), start-up errors (done), Windows version check (done), blocking threat response (done), several network adapters (done).
+   With that, every Flame bug fix is in (checked 2026-11-24 against all of Flame's switches in micro_patches and the
+   unnamed fixes in its rebuilt functions).
+3. Features: autosave (done, with its buttons), zoom range (done), skippable title (done), custom campaign (done), mouse from Windows messages (done, not tested), settings out of the
+   registry (done), windowed mode (done), room limit (done), no melee bonus (done).
+4. Developer tools (done): debug heap, packet log, wireframe key, crash report names.
+   With that, every Flame feature is ported, covered or skipped for a reason (checked 2026-11-24).

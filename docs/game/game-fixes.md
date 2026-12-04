@@ -9,6 +9,33 @@ scratch (GameFixes.cpp, CreatureFixes.cpp). Status per fix:
 - **skip**: a feature or option rather than a bug fix, or not applicable.
 
 ## Done
+- **Several network adapters (LAN games)** [verified code, not tested]
+  [reference: Flame multi_interface_fix] The network library (WEANETR.dll)
+  finds this machine's address when it makes a socket (0x10005D90 area): its
+  own name from gethostname, then 0x10005C20, which calls gethostbyname and
+  takes the first address. The same 0x10005C20 also looks up a host name typed
+  on the TCP/IP screen. The host's socket
+  (port, SOCKET, IPv4: 10 bytes at the service + 0x571) is copied into its
+  game description at the service + 0x1D6 (description + 0x50, at 0x10001E5C
+  and 0x1000220C). The description goes out as packet kind 6 (0xB0 bytes:
+  0xBF, 6, a 12-byte header, then the 0xA4-byte description from the service
+  + 0x186) in answer to a session query (0x10002341, and the listen thread)
+  and every 5 s to a typed host (0x10005A80); every send goes through
+  0x10005E90 to sendto. Joiners connect to the address at packet + 0x62. With
+  Wi-Fi and cable, a VPN or a virtual machine adapter, the first address can be
+  on a network the joiner cannot reach, so the game is listed but cannot be
+  joined. LanAddress.cpp patches the library's gethostbyname and sendto import
+  slots (not hooks: the library is its own module): lookups of this machine's
+  own name record all its addresses, and each kind 6 packet gets the local
+  address sharing the longest prefix with the receiver (Flame counts matching
+  bits from the first byte's lowest bit; a prefix is how networks are
+  numbered). Broadcast, loopback and 0 receivers are left alone. lan_address
+  set to an address puts it first in those lookups instead (Flame's
+  flame:myip), so the library binds to it; Flame also applied that to a typed
+  host name, which we do not. The game's own lookup (0x55E0C0) only fills the
+  "IP:" text on the TCP/IP screen and gets the same answer. Off while Steam
+  multiplayer is on: its gethostbyname hands out made-up 10.x addresses and
+  those games go through Steam.
 - **Crash loading art (pixel converter reads past a row)** [verified code and
   crash log] The game's pixel converter 0x5FC460 (thiscall (destination,
   source, count) ret 0xC, called through 0x5D2860) walks a row from its last
@@ -47,6 +74,25 @@ scratch (GameFixes.cpp, CreatureFixes.cpp). Status per fix:
   (0x419B15) calls it with button id 0 for Creatures (panel 4), so Shift seen at
   that moment pinned Creatures for the level. Setup now clears the pins and
   ignores the modifiers. Shift + click still pins by choice.
+- **The Warlock's bed not lit up** [verified: assembly, mesh files; tested in game]
+  The thing the player points at (or the possessed creature aims at) is lit by drawing
+  its mesh again with a highlight look. 0x43B220 sets that up with 0x4B45B0, thiscall
+  (thing + 0x44; look, 0, see-through too), ret 0xC, and 0x59D4B0 turns it into draw flags:
+  0x200 for the highlight, 0x600 with the last argument 1. Where a mesh queues its parts
+  (0x581583 and, animated, 0x584FC9), a part whose state has 0x1 or 0x20 (see-through)
+  gets no highlight without flag 0x400. The game passes 1 only for door and trap type 8.
+  Every material of the Warlock's chair has the transparency flag, and no other bed
+  object's do (the Dark Angel's and the Maiden's have it on one part of three), so its
+  aim worked and nothing was lit. KeeperForge2 passes 1 for that bed (object 27), at
+  0x43BF1F. The highlight of a see-through part is sorted one step nearer than the part,
+  so it is drawn after it.
+- **Crash at a lit up thing that is gone** [verified: crash dump, assembly]
+  (tested in game) The level's drawing (0x43B220) lights up the
+  thing whose tag is at bridge + 0x34 and reads its picture's resource
+  (thing + 0x6C) with no check. Loading a level while another runs (the level
+  editor's Test) kept the last one's tag for a frame: with the hand over a
+  creature, its place was empty by then (0x43BE7D). At 0x43BE40 a tag not in use,
+  or a thing with no picture yet, now counts as none.
 - **Workshop build time** [verified] 0x506B50 (done?) and 0x506B70
   (percent) read the build time of item 0 of the manufacture list instead of
   the item being made: the list is a ring of 0x80 items of 0x10 bytes,
@@ -93,6 +139,13 @@ scratch (GameFixes.cpp, CreatureFixes.cpp). Status per fix:
   angle is 0 when the target faces the attacker and 0x400 from straight
   behind; the game's fold and bonus then run as before.
   [reference: Flame backstab_fix]
+- **No melee bonus (melee-bonus-damage: off)** [verified code; applied
+  in game (log), the damage not compared]
+  At 0x499122 "cmp eax, 0xF; jle +0x18" skips the bonus (EDX already holds
+  the plain damage); with the option off the jle (0x499125) becomes jmp. Set
+  at each level start from the session's value (the host's in multiplayer,
+  second flags byte, session-options.md). [reference: Flame
+  disable_bonus_damage]
 - **Network wait spin** [verified] 0x61C090 only returns [this + 0xC] & 2
   and is polled in a loop; it now yields the processor (SwitchToThread)
   first. [reference: Flame while_without_syscall_fix]
@@ -228,7 +281,31 @@ scratch (GameFixes.cpp, CreatureFixes.cpp). Status per fix:
   over 96 is given 0. The world's room array holds 96 * 7 [reference: Flame];
   going over needs every keeper near the limit. [reference: Flame raises the
   limit (override_max_room_count) and sells the whole room when under 4 are
-  left; ours keeps 96]
+  left; ours raises it to 100 by default, room_limit]
+- **Room limit option (room_limit)** [verified code and in game: well over 96 rooms
+  built at 200]
+  [reference: Flame override_max_room_count] The world's room array
+  (0x4EC000, thiscall (rooms, world) ret 4) is 96 * 7 = 0x2A0 rooms of 0xA9
+  bytes with its count in front: "push 0x1BBA4" to the allocator, "push 0x2A0"
+  and "mov [eax], 0x2A0" for the constructor loop, "cmp eax, 0x1BBA0" ending
+  the setup loop; a second loop over all rooms ends at 0x4EC3F7 ("cmp ecx,
+  0x1BBA0"), and making a room stops at 0x4EC495 ("cmp [esi + 0x12], 0x2A0").
+  No other code uses those numbers. Building (0x4C5CAC) and selling pass
+  "mov dl, 0x60; sub dl, count" (the player's count, a byte at + 0x10F9; the
+  other reads of it are a log line, a zero test and a statistics call). Every
+  thing (rooms, creatures, objects) takes a tag from one 4096-slot table
+  (0x6EE540, given out by 0x507850), and the array's rooms take theirs when it
+  is made. room_limit (96 to 252: the count is a byte and a sale may go 3
+  past) is the host's in multiplayer (row 5 of the lobby list, byte 4). The
+  room array's hook writes the six numbers for the limit before each new
+  world's array is made, and our build and sale calls (above) turn the game's
+  "96 - count" back into the count and give "limit - count" (at most 127, as
+  the game only ever passed 0 to 96). Flame raises the limit to 255 by default;
+  more rooms leave fewer of the 4096 tags for creatures and objects. Ours
+  defaults to 100 (700 rooms in the world, only 28 more tags than the game's 672);
+  higher limits are the player's choice. A game
+  saved with more rooms than the current limit allows is not handled
+  [unverified: what loading it does].
 - **Drop from hand** [verified code] (written, not tested in game) The
   interface checks the drop rules (0x40D8F0, thiscall (interface, thing, tile
   x, tile y) ret 0xC, reading only the interface's player tag + 8 and world
@@ -297,6 +374,11 @@ scratch (GameFixes.cpp, CreatureFixes.cpp). Status per fix:
   returns a shared 64x64, 32-bit placeholder (dark gray and purple squares)
   instead of 0, with a warning in the log naming the file.
   [reference: Flame null_surf_fix]
+  Our addition: a picture wider or taller than 255 pixels gets the placeholder
+  too (with a warning). The texture handle keeps width and height in one byte
+  each (+ 0x40, + 0x41), so a 256 pixel PNG became size 0 and its copy overran
+  the game's memory, crashing it later when that memory was freed [verified in
+  game, with a mod's 256 pixel textures].
 - **Room tile with no room** [verified code] (written, not tested in game)
   0x443610 (thiscall (bridge, x, y, tile, terrain data, mesh arrays) ret
   0x14, called at 0x43E3E0 for room terrain) builds a room tile's meshes. It
@@ -437,8 +519,6 @@ scratch (GameFixes.cpp, CreatureFixes.cpp). Status per fix:
   fix_usage_unitialized_structure.cpp (to read).
 - **Ember: relative mouse data** [reference] Ember mouse_dinput
   fix_relative_mouse_data.cpp (to read).
-- **Multiple network interfaces** [reference] LAN games pick the wrong
-  local address with several network adapters (Flame multi_interface_fix).
 - **Movie clip icons (All Change, Chicken and Hyde swapped)** [verified
   mechanism] The Movies menu's clips come from a table at 0x6B0DD0: 22
   entries of 9 bytes { clip number, title text id (int), unlocked (int) }.
@@ -493,13 +573,36 @@ scratch (GameFixes.cpp, CreatureFixes.cpp). Status per fix:
   change of a creature in a Combat Pit or with the fighter bit, and every
   hit where either side is one (owner, state, fighter bit, holder tag).
 
+## Developer tools
+- **Debug heap (debug_heap)** [verified code, not tested] [reference: Flame
+  replace_heap] The game's C runtime heap: __nh_malloc 0x637BD0 (cdecl (size,
+  call new handler)), through which malloc 0x637BB0 and new 0x634E80 go;
+  free 0x638350 (delete 0x6341B0 calls it); realloc 0x637A00; calloc 0x638650;
+  _msize 0x6393F0 (used by the exit list's growth at 0x6347BC). __heap_alloc
+  0x637C20 is only called from __nh_malloc, and the runtime's own HeapAlloc
+  and HeapFree calls are all inside these. All five are hooked (DebugHeap.cpp).
+  zero: a heap of its own (HEAP_GENERATE_EXCEPTIONS), blocks zeroed, as Flame
+  runs by default (its guard page code is switched off there). guard: each
+  block's pages come from one reserved range of up to 1 GB, the block ending
+  against a page left reserved, freed pages left reserved; one VirtualAlloc a
+  block (Flame's way) would take 64 KB of address space each. When the range
+  is used up new blocks come from the zero heap. The launcher normally loads
+  us with the game's own DLLs and starts us at the game's entry point
+  (RuntimeStartup), before its C runtime has made a block; in the older
+  injection path the game is already running, so any block not ours goes
+  back to the game's own free, realloc or _msize.
+- **Crash reports** [reference: Flame bug_hunter] Each address in the game's
+  code is named by its function and offset from Flame's mapping
+  (GameFunctionNames.h, made by Runtime/Tools/make_game_function_names.py).
+  Also: the chain of saved frame pointers, the loaded modules, and the other
+  threads' code addresses (each paused in turn). Flame's own stack walker uses
+  frame sizes from its build tools, which we do not have.
+
 ## Covered
 - Engine heap growth and big resolutions (Widescreen), the GUI tile table
   (Widescreen), patch.dll's display wrapper (Renderer), window focus and
   minimizing with our renderers (DirectDrawLayer).
 
 ## Skip (features or options)
-- Flame: disable_bonus_damage, increase_zoom_level, use_wasd_by_default,
-  skippable_title_screen, control_windowed_mode, show_wireframe,
-  use_wheel_to_zoom, override_max_room_count (experimental room limit),
-  welcome window, alternative resources, logging/inspect tools.
+- Flame's options are tracked in ../flame-port.md (all ported or covered
+  except its developer shortcuts and imgui window).

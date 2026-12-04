@@ -1,8 +1,13 @@
 #include "CreatureRegistry.h"
+#include "EffectRegistry.h"
 #include "LevelFiles.h"
 #include "Logger.h"
 #include "ModData.h"
 #include "Paths.h"
+#include "ModTexts.h"
+#include "ObjectRegistry.h"
+#include "TrapRegistry.h"
+#include "RoomRegistry.h"
 #include "StringUtils.h"
 #include <algorithm>
 #include <cstring>
@@ -27,6 +32,8 @@ namespace KeeperForge2 {
 				std::uint8_t id = 0;
 				// The stock type it is a copy of (through copies of copies), 0 if it is not a copy.
 				std::uint8_t copiedFrom = 0;
+				// Its id in the list the game read last (LevelType).
+				std::uint8_t levelId = 0;
 				std::string mod;
 				std::vector<std::uint8_t> record;
 				std::uint8_t GetId() const override { return id; }
@@ -98,12 +105,33 @@ namespace KeeperForge2 {
 			record.resize(list->list.recordSize, 0);
 			auto type = std::make_unique<AddedType>();
 			type->id = static_cast<std::uint8_t>(total + 1);
+			type->levelId = type->id;
 			type->mod = currentMod;
 			type->record = std::move(record);
 			type->record[LevelFiles::CreatureOffset::TypeId] = type->id;
 			Logger::Info("Creature registry: " + currentMod + " added creature type " + std::to_string(type->id) + " \"" + type->Name() + "\" (" + how + ").");
 			added.push_back(std::move(type));
 			return added.back().get();
+		}
+
+		// ---- Spells mods give creature types (CreatureSpells). A record has three: 0x18 bytes each, the spell at + 0x16.
+		constexpr std::size_t RecordSpells = 0xDC4;
+		constexpr std::size_t RecordSpellSize = 0x18;
+		constexpr std::size_t RecordSpellId = 0x16;
+		constexpr std::size_t RecordSpellCount = 3;
+		std::map<std::uint8_t, CreatureRegistry::SpellChanges> spellChanges;
+		// Whether the type and the spell exist (spell 0: none to check); warns when not.
+		bool CanChange(std::uint8_t creatureType, std::uint8_t spell) {
+			const std::string what = "Creature registry: " + currentMod + " could not change creature type " + std::to_string(creatureType) + "'s spells: ";
+			if (RecordOf(creatureType) == nullptr) {
+				Logger::Warning(what + "there is no such type.");
+				return false;
+			}
+			if (spell != 0 && EffectRegistry::Api(EffectRegistry::List::Spells).FindId(std::to_string(spell).c_str()) == 0) {
+				Logger::Warning(what + "there is no creature spell " + std::to_string(spell) + ".");
+				return false;
+			}
+			return true;
 		}
 
 		class Registry final : public ICreatureRegistry {
@@ -142,12 +170,71 @@ namespace KeeperForge2 {
 					for (const auto& type : added) if (StringUtils::ToLower(type->Name()) == wanted) return type.get();
 					return nullptr;
 				}
+				bool AddPowers(std::uint8_t creatureType, const CreaturePower* powers, std::size_t count) override {
+					if (powers == nullptr || count == 0) return false;
+					const std::string what = "Creature registry: " + currentMod + " could not give creature type " + std::to_string(creatureType) + " spells: ";
+					if (RecordOf(creatureType) == nullptr) {
+						Logger::Warning(what + "there is no such type.");
+						return false;
+					}
+					for (std::size_t i = 0; i < count; ++i) {
+						if (EffectRegistry::Api(EffectRegistry::List::Spells).FindId(std::to_string(powers[i].spellId).c_str()) == 0) {
+							Logger::Warning(what + "there is no creature spell " + std::to_string(powers[i].spellId) + ".");
+							return false;
+						}
+					}
+					const auto have = spellChanges.find(creatureType);
+					const auto before = CreatureRegistry::OwnPowerCount(creatureType) + (have != spellChanges.end() ? have->second.powers.size() : 0);
+					if (count > CreatureRegistry::MostPowers || before + count > CreatureRegistry::MostPowers) {
+						Logger::Warning(what + "it has " + std::to_string(before) + " and " + std::to_string(CreatureRegistry::MostPowers) + " is the most.");
+						return false;
+					}
+					auto& kept = spellChanges[creatureType].powers;
+					kept.insert(kept.end(), powers, powers + count);
+					Logger::Info("Creature registry: " + currentMod + " gave creature type " + std::to_string(creatureType) + " " + std::to_string(count) + " spell(s).");
+					return true;
+				}
+				bool SetPowerSelection(std::uint8_t creatureType, PowerSelection selection) override {
+					if (!CanChange(creatureType, 0)) return false;
+					spellChanges[creatureType].choice = selection;
+					return true;
+				}
+				bool SetOwnPower(std::uint8_t creatureType, std::uint8_t place, CreaturePower power) override {
+					if (place < 1 || place > RecordSpellCount || !CanChange(creatureType, power.spellId)) return false;
+					spellChanges[creatureType].own[place - 1u] = power;
+					return true;
+				}
+				bool SetSpecialAbility(std::uint8_t creatureType, std::uint8_t number, SpecialAbility ability) override {
+					if (number < 1 || number > 2 || !CanChange(creatureType, 0)) return false;
+					// The second key only knows Hypnotise, the first all the others.
+					if (ability != SpecialAbility::None && (number == 2) != (ability == SpecialAbility::Hypnotise)) {
+						Logger::Warning("Creature registry: " + currentMod + " gave creature type " + std::to_string(creatureType) + " a special ability that does not work as number "
+							+ std::to_string(number) + "; it is left out.");
+						return false;
+					}
+					spellChanges[creatureType].specials[number - 1u] = CreatureRegistry::SpellChanges::Special{ ability, {} };
+					return true;
+				}
+				bool SetSpecialPower(std::uint8_t creatureType, std::uint8_t number, CreaturePower power) override {
+					if (number < 1 || number > 2 || power.spellId == 0 || !CanChange(creatureType, power.spellId)) return false;
+					spellChanges[creatureType].specials[number - 1u] = CreatureRegistry::SpellChanges::Special{ SpecialAbility::None, power };
+					return true;
+				}
 		};
 		Registry registry;
 
 		class ModContentImpl final : public IModContent {
 			public:
 				ICreatureRegistry& Creatures() override { return registry; }
+				IRoomRegistry& Rooms() override { return RoomRegistry::Api(); }
+				std::uint16_t AddText(const char* text) override { return text != nullptr ? ModTexts::Add(text) : std::uint16_t{ 0 }; }
+				IObjectRegistry& Objects() override { return ObjectRegistry::Api(); }
+				ITrapRegistry& Traps() override { return TrapRegistry::Api(); }
+				bool ReplaceWords(const char* words, const char* with) override { return words != nullptr && *words != 0 && with != nullptr && ModTexts::ReplaceWords(words, with); }
+				IRecordList& CreatureSpells() override { return EffectRegistry::Api(EffectRegistry::List::Spells); }
+				IRecordList& Shots() override { return EffectRegistry::Api(EffectRegistry::List::Shots); }
+				IRecordList& Effects() override { return EffectRegistry::Api(EffectRegistry::List::Effects); }
+				IRecordList& EffectElements() override { return EffectRegistry::Api(EffectRegistry::List::Elements); }
 		};
 		ModContentImpl content;
 
@@ -186,6 +273,7 @@ namespace KeeperForge2 {
 		if (added.empty()) return {};
 		if (StringUtils::ToLower(underData) != StringUtils::ToLower(SharedListPath)) return {};
 		if (!mergedTried) mergedPath = MakeMerged();
+		for (const auto& type : added) type->levelId = type->id;
 		return mergedPath;
 	}
 
@@ -195,11 +283,14 @@ namespace KeeperForge2 {
 		for (const auto& type : added) {
 			const auto name = StringUtils::ToLower(type->Name());
 			// Already there: a list our editor saved with the mods' types in it (or a type of the level's own by that name).
-			const bool present = std::ranges::any_of(list.records, [&name](const std::vector<std::uint8_t>& record) {
+			const auto present = std::ranges::find_if(list.records, [&name](const std::vector<std::uint8_t>& record) {
 				const auto* text = reinterpret_cast<const char*>(record.data());
 				return StringUtils::ToLower(std::string(text, strnlen(text, (std::min)(record.size(), NameSize)))) == name;
 			});
-			if (present) continue;
+			if (present != list.records.end()) {
+				type->levelId = static_cast<std::uint8_t>(present - list.records.begin() + 1);
+				continue;
+			}
 			if (list.records.size() >= MostTypes) {
 				Logger::Warning("Creature registry: " + what + " already has " + std::to_string(list.records.size()) + " creature types; \"" + type->Name()
 					+ "\" and the mods' types after it are left out.");
@@ -210,6 +301,7 @@ namespace KeeperForge2 {
 			if (record.size() <= LevelFiles::CreatureOffset::TypeId) continue;
 			const auto id = static_cast<std::uint8_t>(list.records.size() + 1);
 			record[LevelFiles::CreatureOffset::TypeId] = id;
+			type->levelId = id;
 			// Ids follow the list's own types. A level with types of its own past the shared ones moves the mods' types on.
 			if (id != type->id) {
 				Logger::Warning("Creature registry: in " + what + " the mod type \"" + type->Name() + "\" is type " + std::to_string(id) + " (it is "
@@ -256,6 +348,38 @@ namespace KeeperForge2 {
 	std::size_t CreatureRegistry::SharedTypeCount() {
 		const auto* list = Base();
 		return list != nullptr ? list->list.records.size() + added.size() : 0;
+	}
+
+	std::uint8_t CreatureRegistry::TypeByName(const std::string& name) {
+		if (!name.empty() && name.size() <= 3 && std::ranges::all_of(name, [](char c) { return c >= '0' && c <= '9'; })) {
+			const auto number = std::stoul(name);
+			return number <= MostTypes ? static_cast<std::uint8_t>(number) : std::uint8_t{ 0 };
+		}
+		const auto* list = Base();
+		if (list == nullptr) return 0;
+		const auto wanted = StringUtils::ToLower(name);
+		for (std::size_t i = 0; i < list->list.records.size(); ++i) {
+			const auto* text = reinterpret_cast<const char*>(list->list.records[i].data());
+			if (StringUtils::ToLower(std::string(text, strnlen(text, NameSize))) == wanted) return static_cast<std::uint8_t>(i + 1);
+		}
+		for (const auto& type : added) if (StringUtils::ToLower(type->Name()) == wanted) return type->id;
+		return 0;
+	}
+
+	const std::map<std::uint8_t, CreatureRegistry::SpellChanges>& CreatureRegistry::TypesWithSpellChanges() { return spellChanges; }
+	std::size_t CreatureRegistry::OwnPowerCount(std::uint8_t type) {
+		const auto* record = RecordOf(type);
+		if (record == nullptr || record->size() < RecordSpells + RecordSpellCount * RecordSpellSize) return 0;
+		std::size_t count = 0;
+		for (std::size_t i = 0; i < RecordSpellCount; ++i) if ((*record)[RecordSpells + i * RecordSpellSize + RecordSpellId] != 0) ++count;
+		return count;
+	}
+	std::uint8_t CreatureRegistry::SpellByName(const std::string& name) {
+		return static_cast<std::uint8_t>(EffectRegistry::Api(EffectRegistry::List::Spells).FindId(name.c_str()));
+	}
+	std::uint8_t CreatureRegistry::LevelType(std::uint8_t sharedType) {
+		for (const auto& type : added) if (type->id == sharedType) return type->levelId;
+		return sharedType;
 	}
 
 	std::uint8_t CreatureRegistry::CopiedFrom(const std::string& name) {

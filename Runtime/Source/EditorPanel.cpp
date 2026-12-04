@@ -2,9 +2,11 @@
 #include "GameAddresses.h"
 #include "Logger.h"
 #include "Memory.h"
+#include "PictureFiles.h"
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <string>
 #include <utility>
@@ -70,6 +72,16 @@ namespace KeeperForge2::EditorPanel {
 			const auto found = sheets.find(name);
 			if (found != sheets.end()) return found->second;
 			auto& sheet = sheets[name];
+			if (std::filesystem::path(name).is_absolute()) {
+				unsigned width = 0;
+				unsigned height = 0;
+				if (Render::ReadPicture(name, width, height, sheet.pixels)) {
+					sheet.width = static_cast<std::int32_t>(width);
+					sheet.height = static_cast<std::int32_t>(height);
+				}
+				else Logger::Warning("Editor: could not read a mod's icon, it shows none.");
+				return sheet;
+			}
 			const auto path = L"Data\\editor\\Graphics\\" + name;
 			auto* bitmap = static_cast<HBITMAP>(LoadImageW(nullptr, path.c_str(), IMAGE_BITMAP, 0, 0, LR_LOADFROMFILE | LR_CREATEDIBSECTION));
 			BITMAP info{};

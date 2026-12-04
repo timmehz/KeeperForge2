@@ -58,7 +58,10 @@ KeeperForge2 folder. The SDK itself stays out of the repository.
   is "keeperforge2-steam", whose address is the player's own 10.a.b.c.
 - WEANETR.dll's import slots for sendto, recvfrom, select, ioctlsocket,
   gethostname and gethostbyname point at ours (the game's other code and
-  other programs are not touched):
+  other programs are not touched). The lobby password is checked before they
+  are patched, so once they are, Steam multiplayer is on; the LAN address fix
+  (game-fixes.md, "Several network adapters") patches sendto and
+  gethostbyname only when it is not:
   - sendto to a 10.x member or to 255.255.255.255 (every member, this
     machine included, as on a LAN) goes over Steam (unreliable, no delay)
     with the sender's and receiver's ports in front; other addresses use the
@@ -221,6 +224,21 @@ start. If there is none, it shows an error and closes before starting the game.
 - steam_multiplayer: off in config.yml gives the original networking. While
   on, TCP/IP games are Steam only.
 
+## Packet log (log_level trace) [written; not tested]
+[reference: Flame protocol_dump]
+- At log_level trace every message the game sends or gets is written as "Packet: send <from>-><to> ..." or
+  "Packet: recv <to><-<from> <group> ...": the message id and its name (Flame's names: 01 ActionArr, 02 GameAction,
+  0B/0C UploadTrackPing/Pong, 15 WorldChecksum, 1F LoadLevelStatus, 20 IAmAlive, 65 SyncTimingReq, 66 UpdateTimings,
+  67 AllTimings, 68 PlayerBuf, 69 SelectedMapName, 6B AllPlayersBuf, 6F CurrentLobbyStatus, C7 GameStartInfo), its
+  size and its first 32 bytes. Targets 0xFFFF All, 0xFFFE Host, 0xFFFD Cur, 0xFFFC All2.
+- [verified in the export] Sends: 0x55AC20 (data) and 0x55AC90 (guaranteed), thiscall (network, data, size, target)
+  ret 0xC. Receives: the network library's message callback 0x559ED0, stdcall (sender's slot, message, size, kind,
+  network) ret 0x14; kinds 1, 2, 3, 0xA, 0xC system, 4 data, 5 guaranteed, 6 chat [reference: Flame]. This machine's
+  slot comes from 0x55AE30. Flame's decoding of whole lobby and start messages is not ported.
+
+## LAN games with several network adapters
+- See game-fixes.md ("Several network adapters"); `lan_address`, off while Steam multiplayer is on.
+
 ## Not tested yet
 - Joining a game from start to finish. Tested so far: joining the Steam lobby
   works (log: 2 players). Open questions: whether the game's session list
@@ -228,3 +246,17 @@ start. If there is none, it shows an error and closes before starting the game.
   our renderers when the game is not started by Steam.
 - The log says when the first packet is sent and received, and when sending
   fails, to tell a Steam problem from a problem in the game's own join steps.
+
+## Starting Steam from the launcher
+- With steam_multiplayer on and steam_api.dll in the game or KeeperForge2 folder, the launcher makes sure Steam is
+  running before it starts the game (Launcher.cpp, CheckSteamRunning). Steam keeps where it is installed and whether it
+  is running in the current user's registry: HKCU\Software\Valve\Steam, SteamExe (steam.exe's full path), and
+  ActiveProcess\ActiveUser (the signed-in account, 0 until Steam has started and signed in). Older installs only have
+  the folder, HKLM\Software\Valve\Steam InstallPath (32-bit view). Nothing is guessed: with neither, the launcher stops
+  with an error as before.
+- The launcher runs as administrator (the game needs it), so it does not start steam.exe itself (it would run as
+  administrator too): it hands its path to Windows Explorer, which starts it as the signed-in user, as a double click.
+  SteamExe is written with forward slashes ("c:/program files (x86)/steam/steam.exe"), which Explorer does not take: it
+  opened the Documents folder instead [verified in game]. The path is made absolute with backslashes first.
+- Then it waits until ActiveUser is set and steam.exe runs, plus 2 seconds, at most steam_start_wait seconds (default
+  60, 5 to 300); past that it starts the game anyway with a warning. [not tested yet]

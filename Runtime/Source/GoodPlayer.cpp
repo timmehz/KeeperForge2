@@ -5,6 +5,7 @@
 #include "Logger.h"
 #include "Memory.h"
 #include "ModCheck.h"
+#include "ModTexts.h"
 #include "SessionOptions.h"
 #include <algorithm>
 #include <cstdint>
@@ -28,7 +29,6 @@ namespace KeeperForge2 {
 		using SetSpellStateFn = void(__fastcall*)(std::uint8_t* player, void* unused, std::uint32_t spell, std::uint32_t state);
 		using CastFn = std::int32_t(__fastcall*)(std::uint8_t* player, void* unused, std::uint32_t spell, void* position, std::int32_t flag);
 		using InterfaceSetupFn = void(__fastcall*)(std::uint8_t* playerInterface);
-		using GetStringFn = const std::uint8_t*(__fastcall*)(void* table, void* unused, std::uint32_t id);
 		using GameTurnFn = std::uint32_t(__fastcall*)(void* world);
 		using GetSpellDataFn =std::uint8_t*(__fastcall*)(void* world, void* unused, std::uint32_t spell);
 		using TextToWideFn = std::int32_t(__cdecl*)(const std::uint8_t* text, wchar_t* out, std::int32_t size);
@@ -39,7 +39,6 @@ namespace KeeperForge2 {
 		PlayerTickFn originalPlayerTick = nullptr;
 		CastFn originalCast = nullptr;
 		InterfaceSetupFn originalInterfaceSetup = nullptr;
-		GetStringFn originalGetString = nullptr;
 
 		// Set when the interface was made for a player with Dwarf workers; only the screen reads it, never the game
 		// simulation.
@@ -495,8 +494,8 @@ namespace KeeperForge2 {
 			std::memcpy(entry.data() + 4, converted, length);
 			return entry;
 		}
-		const std::uint8_t* __fastcall GetStringDetour(void* table, void* unused, std::uint32_t id) {
-			const std::uint8_t* text = originalGetString(table, unused, id);
+		// ModTexts' filter for the game's own texts (ModTexts owns the one hook of the text lookup).
+		const std::uint8_t* GetStringFilter(std::uint32_t id, const std::uint8_t* text) {
 			if (!interfaceUsesDwarfs || text == nullptr || id == 0 || (id != nameText && id != descriptionText)) return text;
 			std::lock_guard<std::mutex> lock(textMutex);
 			auto found = renamedTexts.find(text);
@@ -584,11 +583,11 @@ namespace KeeperForge2 {
 			Logger::Warning("Good player: could not hook the interface setup, the Workers row shows Imps.");
 			return;
 		}
-		const auto getString = Game::Resolve(Game::Address::TextGetString);
-		if (!Memory::Matches(getString, { 0x8B, 0x44, 0x24, 0x04, 0x8B, 0x51, 0x08, 0x3B, 0xC2, 0x72, 0x05 })
-			|| !Memory::Matches(Game::Resolve(Game::Address::TextToWide), { 0x51, 0x56, 0x8B, 0x74, 0x24, 0x10 })
-			|| !Hook(getString, reinterpret_cast<void*>(&GetStringDetour), reinterpret_cast<void**>(&originalGetString))) {
+		if (!Memory::Matches(Game::Resolve(Game::Address::TextToWide), { 0x51, 0x56, 0x8B, 0x74, 0x24, 0x10 }) || !ModTexts::Hook()) {
 			Logger::Warning("Good player: could not hook text lookup, the spell keeps the name Create Imp.");
+		}
+		else {
+			ModTexts::SetFilter(&GetStringFilter);
 		}
 	}
 }

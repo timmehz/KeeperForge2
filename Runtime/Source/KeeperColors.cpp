@@ -6,6 +6,7 @@
 #include "HookManager.h"
 #include "Logger.h"
 #include "Memory.h"
+#include "ModTextures.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -126,8 +127,6 @@ namespace KeeperForge2 {
 		constexpr std::uintptr_t FormatRedMask = 0x1C;
 		constexpr std::uintptr_t FormatGreenMask = 0x20;
 		constexpr std::uintptr_t FormatBlueMask = 0x24;
-		constexpr std::uintptr_t ScalerFirstSurface = 0x1;
-		constexpr std::uintptr_t ScalerSecondSurface = 0x5;
 
 		// Recursive: loading another keeper's texture to compare paints through our hook again.
 		std::recursive_mutex textureLock;
@@ -397,8 +396,6 @@ namespace KeeperForge2 {
 			locked.pixels = nullptr;
 		}
 
-		using PaintFn = void(__fastcall*)(std::uint8_t* destination, void* unused, std::uint8_t* source, std::int32_t x, std::int32_t y);
-		PaintFn originalPaint = nullptr;
 		using HandleLoadFn = void(__fastcall*)(std::uint8_t* handle);
 		// The texture handles of the other keepers' versions of this texture at this size.
 		std::vector<std::uint8_t*> OtherVersions(const KeeperTexture& texture, std::int32_t width, std::int32_t height) {
@@ -453,7 +450,7 @@ namespace KeeperForge2 {
 			for (auto* handle : others) {
 				auto* other = LoadedSurface(handle, width, height);
 				if (other == nullptr) continue;
-				originalPaint(destination, nullptr, other, x, y);
+				ModTextures::GamePaint(destination, other, x, y);
 				if (!Lock(destination, x, y, width, height, locked)) continue;
 				if (saved.size() == locked.Count()) {
 					std::size_t at = 0;
@@ -584,12 +581,10 @@ namespace KeeperForge2 {
 		bool AnyChosen() {
 			return std::any_of(chosen.begin(), chosen.end(), [](const auto& color) { return color.has_value(); });
 		}
-		void __fastcall PaintDetour(std::uint8_t* destination, void* unused, std::uint8_t* source, std::int32_t x, std::int32_t y) {
-			originalPaint(destination, unused, source, x, y);
-			if (destination == nullptr || source == nullptr || !captured || !AnyChosen()) return;
-			// Not the scaler's work surfaces: what is painted there is painted again into the cache, and turned then.
-			const auto scaler = Game::Resolve(Game::Address::SurfaceScaler);
-			if (destination == Memory::Read<std::uint8_t*>(scaler + ScalerFirstSurface) || destination == Memory::Read<std::uint8_t*>(scaler + ScalerSecondSurface)) return;
+		// After each paint of a texture into a cache page (ModTextures owns the paint hook and leaves out the scaler's work
+		// surfaces, whose pixels are painted again into the cache and turned then).
+		void AfterPaint(std::uint8_t* destination, std::uint8_t* source, std::int32_t x, std::int32_t y) {
+			if (!captured || !AnyChosen()) return;
 			std::lock_guard guard(textureLock);
 			if (keeperTextures.empty()) return;
 			const auto* found = KeeperTextureOf(source);
@@ -660,8 +655,6 @@ namespace KeeperForge2 {
 					reinterpret_cast<void*>(&TopLoadDetour), reinterpret_cast<void**>(&originalTopLoad) },
 				{ Game::Resolve(Game::Address::MaterialCreate), { 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00, 0x6A, 0xFF, 0x68, 0x0B, 0xFA, 0x64, 0x00 },
 					reinterpret_cast<void*>(&MaterialCreateDetour), reinterpret_cast<void**>(&originalMaterialCreate) },
-				{ Game::Resolve(Game::Address::EngineSurfacePaint), { 0x83, 0xEC, 0x08, 0x53, 0x8B, 0x5C, 0x24, 0x10, 0x55 },
-					reinterpret_cast<void*>(&PaintDetour), reinterpret_cast<void**>(&originalPaint) },
 				{ Game::Resolve(Game::Address::MinimapColorsLoad), { 0x83, 0xEC, 0x38, 0x53, 0x55, 0x56, 0x8B, 0xF1, 0x57 },
 					reinterpret_cast<void*>(&MinimapLoadDetour), reinterpret_cast<void**>(&originalMinimapLoad) },
 			};
@@ -919,7 +912,9 @@ namespace KeeperForge2 {
 			return;
 		}
 		FrameRate::AddAfterPresent(&AfterPresent);
-		if (!InstallTerrainHooks()) Logger::Warning("Keeper colors: unexpected code at the claimed terrain's loading, texture painting or minimap colors; claimed floors, wall tops and the minimap keep the game's colors.");
+		if (!InstallTerrainHooks()) Logger::Warning("Keeper colors: unexpected code at the claimed terrain's loading or minimap colors; claimed floors, wall tops and the minimap keep the game's colors.");
+		// The texture painting is ModTextures' hook (installed before this); without it claimed floors keep the game's colors.
+		else ModTextures::SetKeeperRecolor(&AfterPaint);
 		if (!AddButton()) Logger::Warning("Keeper colors: unexpected skirmish screen, the color boxes are left out (colors from config.yml still apply).");
 		Logger::Info("Keeper colors: " + (set.empty() ? std::string("the game's own") : set) + ".");
 	}

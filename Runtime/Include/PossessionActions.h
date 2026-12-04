@@ -12,6 +12,8 @@ namespace KeeperForge2 {
 	// Walking into its keeper's Combat Pit: followers who come in become pit fighters and every fighter dies rather than
 	// being knocked out (to the death). A follower left with no one to fight goes for the possessed creature. When the
 	// possessed creature walks out, or possession ends, the survivors stop fighting and follow it out.
+	// A possessed creature keeps getting hungry as it would unpossessed (the game froze its hunger), and its player sees
+	// it in the chat ("Hunger: ...") each time it grows a step; once let go it goes to eat as usual.
 	// Simulation code: it runs in the game's own action handling and after each world tick, on every machine alike.
 	class PossessionActions {
 		public:

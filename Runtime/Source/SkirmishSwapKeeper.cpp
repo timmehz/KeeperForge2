@@ -6,6 +6,7 @@
 #include "HookManager.h"
 #include "Logger.h"
 #include "Memory.h"
+#include "SessionOptions.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -463,6 +464,49 @@ namespace KeeperForge2 {
 		}
 	}
 
+	// Keeper 1 (player 3) may be given a computer player by world setup only for a game started from the lobby (where the
+	// player may have swapped to another keeper). A saved game being loaded runs world setup too, with whatever the last
+	// lobby left in its AI list (nothing at all when none was opened since the game started: AI type 0); with keeper 1
+	// let through there, the player's own keeper got a computer player beside them [user: an AI making changes in my
+	// dungeon after loading a save]. So for a load (world flags + 0x7239 have 0x80, the local player taken from the save)
+	// the game's own check is put back, as the game had it.
+	namespace {
+		std::uintptr_t keeperCheckAddress = 0;
+		bool keeperCheckLogged = false;
+		void ChooseKeeperCheck(void* world) {
+			if (keeperCheckAddress == 0 || world == nullptr) return;
+			const auto flags = Memory::Read<std::uint8_t>(reinterpret_cast<std::uintptr_t>(world) + Game::Offset::WorldLocalFlags);
+			const bool loading = (flags & 0x80) != 0;
+			Memory::Write<std::uint8_t>(keeperCheckAddress + 1, loading ? 0x03 : 0x02);
+			// A save from a game where the player had swapped to another keeper: that keeper's slot in the AI list is marked
+			// human too, so it is not given a computer player either. Not in multiplayer, where every machine has a different
+			// local player but the same list (from the lobby), and must set the game up alike.
+			const auto mode = Memory::Read<std::int32_t>(Game::Resolve(Game::Address::PlayMode));
+			if (loading && mode != Game::PlayModeMultiplayer) {
+				const auto base = reinterpret_cast<std::uintptr_t>(world);
+				const auto localTag = Memory::Read<std::uint16_t>(base + Game::Offset::WorldLocalPlayerTag);
+				const auto things = Game::Resolve(Game::Address::ThingTable);
+				auto tag = Memory::Read<std::uint16_t>(base + Game::Offset::WorldPlayers);
+				for (int guard = 0; tag != 0 && guard < 64; ++guard) {
+					const auto player = Memory::Read<std::uintptr_t>(things + static_cast<std::uintptr_t>(tag) * 4);
+					if (player == 0) break;
+					if (Memory::Read<std::uint16_t>(player + 4) == localTag) {
+						const auto number = Memory::Read<std::uint8_t>(player + Game::Offset::PlayerNumber);
+						if (number >= 3 && number < 3 + Game::Address::SkirmishSlotCount) {
+							Memory::Write<std::uint32_t>(Game::Resolve(Game::Address::SkirmishSlotAi) + (number - 3u) * 4u, Game::Address::SkirmishSlotHuman);
+						}
+						break;
+					}
+					tag = Memory::Read<std::uint16_t>(player + Game::Offset::PlayerNext);
+				}
+			}
+			if (loading && !keeperCheckLogged) {
+				keeperCheckLogged = true;
+				Logger::Debug("Skirmish: a saved game is loading; keeper 1 is not given a computer player.");
+			}
+		}
+	}
+
 	bool SkirmishSwapKeeper::SetupHooked() { return setupHooked; }
 
 	void SkirmishSwapKeeper::Install() {
@@ -505,8 +549,11 @@ namespace KeeperForge2 {
 			|| !Hook(createPlayer, reinterpret_cast<void*>(&CreatePlayerDetour), reinterpret_cast<void**>(&originalCreatePlayer))) {
 			Logger::Warning("Skirmish: could not hook player setup, Swap to Good Player will not take control of the heroes.");
 		}
-		// Keeper 1 can now be a computer player or empty, so let world setup handle it like the other keepers.
+		// Keeper 1 can now be a computer player or empty, so let world setup handle it like the other keepers (in games
+		// started from the lobby; not for a saved game being loaded, ChooseKeeperCheck).
 		Memory::Write<std::uint8_t>(keeperCheck + 1, 0x02);
+		keeperCheckAddress = keeperCheck;
+		SessionOptions::OnWorldSetup(&ChooseKeeperCheck);
 		Memory::Write<std::uint32_t>(windowConfig + Game::Offset::WindowConfigButtons, reinterpret_cast<std::uint32_t>(buttonList.data()));
 		Logger::Debug("Skirmish: Swap Keeper and Swap to Good Player buttons added.");
 		InstallMultiplayer();

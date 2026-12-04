@@ -1,5 +1,5 @@
 #include "Renderer.h"
-#include "Renderer/Backend.h"
+#include "Backend.h"
 #include "Renderer/DirectDrawLayer.h"
 #include "Config.h"
 #include "GameAddresses.h"
@@ -9,6 +9,7 @@
 #include <Windows.h>
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <string>
@@ -261,6 +262,56 @@ namespace KeeperForge2 {
 		}
 	}
 
+	namespace {
+		// ---- window_mode: windowed. Ported from Flame: control_windowed_mode (edge scrolling off) and
+		// remember_window_location_and_size (window_place).
+		// "x,y,width,height" of the window's outer rectangle, or nothing (auto, or a value that does not read).
+		RECT ParsePlace(const std::string& text) {
+			long numbers[4]{};
+			int count = 0;
+			std::size_t start = 0;
+			while (count < 4 && start <= text.size()) {
+				const std::size_t comma = (std::min)(text.find(',', start), text.size());
+				const std::string part = text.substr(start, comma - start);
+				char* end = nullptr;
+				numbers[count] = std::strtol(part.c_str(), &end, 10);
+				if (part.empty() || end == nullptr || *end != '\0') return {};
+				++count;
+				start = comma + 1;
+			}
+			if (count != 4 || start <= text.size() || numbers[2] < 160 || numbers[3] < 120) return {};
+			return { numbers[0], numbers[1], numbers[0] + numbers[2], numbers[1] + numbers[3] };
+		}
+		void SaveWindowPlace(const RECT& place) {
+			const std::string text = std::to_string(place.left) + "," + std::to_string(place.top) + "," + std::to_string(place.right - place.left) + ","
+				+ std::to_string(place.bottom - place.top);
+			if (Config::GetString("window_place", "auto") != text) Config::SetString("window_place", text);
+		}
+		// The game scrolls the view when its pointer is within 5 pixels of a screen edge (0x406E6A, in the interface's key
+		// tick 0x406DF0: x < 5, x > width - 5, y < 5, y > height - 5, each followed by a move action). In a window the
+		// pointer reaches the edge whenever it leaves for the frame or another program, so the four jumps that skip the
+		// move are made unconditional, as Flame does when windowed.
+		void TurnOffEdgeScrolling() {
+			bool usable = true;
+			for (const auto& [address, opcode] : Game::Address::EdgeScrollSkips) usable = usable && Memory::Matches(Game::Resolve(address), { opcode });
+			if (!usable) {
+				Logger::Warning("Renderer: unexpected game code, edge scrolling stays on in windowed mode.");
+				return;
+			}
+			for (const auto& [address, opcode] : Game::Address::EdgeScrollSkips) Memory::Patch(Game::Resolve(address), { 0xEB });
+		}
+		void InstallWindowed() {
+			const std::string place = Config::GetString("window_place", "auto");
+			RECT rect = ParsePlace(place);
+			if (IsRectEmpty(&rect) && StringUtils::ToLower(place) != "auto") {
+				Logger::Warning("Renderer: window_place \"" + place + "\" is not auto or x,y,width,height; the window opens at 5/6 of the screen.");
+			}
+			Render::Layer::SetWindowed(rect, &SaveWindowPlace);
+			TurnOffEdgeScrolling();
+			Logger::Info("Renderer: windowed mode (the window can be moved and resized and keeps its place; edge scrolling is off).");
+		}
+	}
+
 	void Renderer::Install() {
 		const auto word = Config::GetString("renderer", "vulkan");
 		if (const auto chosen = Render::ApiFromConfigName(word)) configured = *chosen;
@@ -289,12 +340,24 @@ namespace KeeperForge2 {
 				break;
 		}
 		Render::Layer::SetVsync(StringUtils::ToLower(Config::GetString("frame_rate", "60")) == "vsync");
-		const auto windowMode = StringUtils::ToLower(Config::GetString("window_mode", "borderless"));
-		if (windowMode != "borderless" && windowMode != "fullscreen") {
-			Logger::Warning("Renderer: \"" + windowMode + "\" in config.yml is not borderless or fullscreen; using borderless and writing that to config.yml.");
+		auto windowMode = StringUtils::ToLower(Config::GetString("window_mode", "borderless"));
+		if (windowMode != "borderless" && windowMode != "fullscreen" && windowMode != "windowed") {
+			Logger::Warning("Renderer: \"" + windowMode + "\" in config.yml is not borderless, fullscreen or windowed; using borderless and writing that to config.yml.");
 			Config::SetString("window_mode", "borderless");
+			windowMode = "borderless";
 		}
 		Render::Layer::SetBorderless(windowMode != "fullscreen");
+		if (windowMode == "windowed") InstallWindowed();
+		// wireframe_key: off, or f1 to f12 (a developer view, from Flame's show_wireframe).
+		const auto wireframeKey = StringUtils::ToLower(Config::GetString("wireframe_key", "off"));
+		if (wireframeKey != "off") {
+			const int number = wireframeKey.size() >= 2 && wireframeKey[0] == 'f' ? std::atoi(wireframeKey.c_str() + 1) : 0;
+			if (number >= 1 && number <= 12 && wireframeKey == "f" + std::to_string(number)) {
+				Render::Layer::SetWireframeKey(VK_F1 + number - 1);
+				Logger::Info("Renderer: " + wireframeKey + " switches wireframe on and off (wireframe_key).");
+			}
+			else Logger::Warning("Renderer: wireframe_key \"" + wireframeKey + "\" is not off or f1 to f12; no wireframe key.");
+		}
 		const auto antiAliasingWord = Config::GetString("anti_aliasing", Render::AntiAliasingConfigName(Render::DefaultAntiAliasing));
 		auto antiAliasing = Render::AntiAliasingFromConfigName(antiAliasingWord);
 		if (!antiAliasing) {
@@ -330,6 +393,45 @@ namespace KeeperForge2 {
 		const std::uint32_t smoothingSegments = smoothingWord == "low" ? 2 : smoothingWord == "medium" ? 3 : smoothingWord == "high" ? 4 : 0;
 		Render::Layer::SetModelSmoothing(smoothingSegments);
 		if (smoothingSegments != 0) Logger::Info("Renderer: model smoothing " + smoothingWord + " (curved edges cut into " + std::to_string(smoothingSegments) + ").");
+		// highlight_bulge: off, small, medium or large (1, 2 or 3 pixels at 1080 lines).
+		auto bulgeWord = StringUtils::ToLower(Config::GetString("highlight_bulge", "medium"));
+		if (bulgeWord != "off" && bulgeWord != "small" && bulgeWord != "medium" && bulgeWord != "large") {
+			Logger::Warning("Renderer: highlight_bulge \"" + bulgeWord + "\" in config.yml is not off, small, medium or large; using medium and writing that to config.yml.");
+			Config::SetString("highlight_bulge", "medium");
+			bulgeWord = "medium";
+		}
+		// renderer_process: on, auto (the default: on when KeeperForge2Renderer.exe is beside KeeperForge2.dll) or off.
+		auto processWord = StringUtils::ToLower(Config::GetString("renderer_process", "auto"));
+		if (processWord != "off" && processWord != "on" && processWord != "auto") {
+			Logger::Warning("Renderer: renderer_process \"" + processWord + "\" in config.yml is not on, auto or off; using auto and writing that to config.yml.");
+			Config::SetString("renderer_process", "auto");
+			processWord = "auto";
+		}
+		bool rendererProcess = processWord == "on";
+		if (processWord == "auto") {
+			HMODULE module = nullptr;
+			GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&Renderer::IsActive), &module);
+			wchar_t path[MAX_PATH]{};
+			GetModuleFileNameW(module, path, MAX_PATH);
+			std::wstring program = path;
+			program = program.substr(0, program.find_last_of(L"\\/") + 1) + L"KeeperForge2Renderer.exe";
+			rendererProcess = GetFileAttributesW(program.c_str()) != INVALID_FILE_ATTRIBUTES;
+			if (!rendererProcess) Logger::Info("Renderer: renderer_process is auto and KeeperForge2Renderer.exe is not beside KeeperForge2.dll; drawing in the game's process.");
+		}
+		Render::Layer::SetRendererProcess(rendererProcess);
+		if (rendererProcess) Logger::Info("Renderer: drawing through the 64-bit renderer process (renderer_process: " + processWord + ").");
+		// texture_upscale: off, x2 or x4.
+		auto upscaleWord = StringUtils::ToLower(Config::GetString("texture_upscale", "x2"));
+		if (upscaleWord != "off" && upscaleWord != "x2" && upscaleWord != "x4") {
+			Logger::Warning("Renderer: texture_upscale \"" + upscaleWord + "\" in config.yml is not off, x2 or x4; using x2 and writing that to config.yml.");
+			Config::SetString("texture_upscale", "x2");
+			upscaleWord = "x2";
+		}
+		Render::Layer::SetTextureUpscale(upscaleWord == "x4" ? 4 : upscaleWord == "x2" ? 2 : 1);
+		if (upscaleWord != "off") Logger::Info("Renderer: texture upscaling " + upscaleWord + " (the world's textures, as they are used).");
+		Render::Layer::SetFogSmoothing(StringUtils::ToLower(Config::GetString("fog_smoothing", "on")) != "off"
+			|| StringUtils::ToLower(Config::GetString("rock_smoothing", "on")) != "off");
+		Render::Layer::SetHighlightBulge(bulgeWord == "small" ? 1.0f : bulgeWord == "medium" ? 2.0f : bulgeWord == "large" ? 3.0f : 0.0f);
 		Logger::Info("Renderer: texture filtering " + filteringWord + (anisotropy != 0 ? " (mip levels made by KeeperForge2)." : " (the game's own)."));
 		const auto gpuBlitsWord = StringUtils::ToLower(Config::GetString("gpu_blits", "on"));
 		const bool gpuBlits = gpuBlitsWord != "off" && gpuBlitsWord != "clears";
@@ -391,7 +493,10 @@ namespace KeeperForge2 {
 
 	void Renderer::SetStretch(bool stretch) { Render::Layer::SetStretch(stretch); }
 
+	bool Renderer::IsWindowed() { return Render::Layer::IsWindowed(); }
+
 	void Renderer::SetVideoArea(VideoAreaFn area) { Render::Layer::SetVideoArea(area); }
+	void Renderer::SetOverlay(OverlayFn overlay) { Render::Layer::SetOverlay(overlay); }
 
 	void Renderer::WindowPointToScreen(void* window, std::int32_t screenWidth, std::int32_t screenHeight, std::int32_t& x, std::int32_t& y) {
 		Render::Layer::WindowPointToPicture(static_cast<HWND>(window), screenWidth, screenHeight, x, y);

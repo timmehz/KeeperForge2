@@ -7,7 +7,10 @@
 namespace KeeperForge2 {
     class Launcher {
         public:
-            // With steam_multiplayer on, stops the launcher with an error if Steam is not running.
+            // With steam_multiplayer on and steam_api.dll in the game or KeeperForge2 folder: when Steam is not running,
+            // starts it (steam.exe as Steam's own registry entry names it, started as the signed-in user, not as
+            // administrator), then waits until Steam has signed in, at most steam_start_wait seconds. Stops the launcher
+            // with an error only when Steam cannot be found.
             static void CheckSteamRunning();
             static bool FindGame(std::filesystem::path& gamePath);
             // Starts the game paused (its main thread is resumed by the caller).

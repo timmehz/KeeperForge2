@@ -19,24 +19,32 @@ namespace KeeperForge2 {
 			// One more value the key may hold, which is another option's (mercenary-portal-spawns has three).
 			const char* otherValue;
 			std::uint8_t flag;
+			// Which flags byte: 0 the first row's (byte + 2), 1 the second (row 6, byte + 4).
+			std::uint8_t byte = 0;
 		};
-		// In the order of SessionOption. The flags go in a free byte of the lobby's creature list, first row.
-		constexpr std::array<OptionInfo, 6> Options = { {
+		// In the order of SessionOption. The flags go in free bytes of the lobby's creature list: the first row's byte + 2
+		// (0x40 there is ModCheck's), and for newer options row 6's byte + 4 (hero rows use bytes 2 and 3, room_limit row
+		// 5's byte 4, ModCheck rows 1 to 4, co-op rows 0 to 2).
+		constexpr std::array<OptionInfo, 7> Options = { {
 			{ "mercenary-portal-spawns", "normal", "mercenary", "off", 0x01 },
 			{ "mercenary-portal-spawns", "off", "mercenary", "normal", 0x02 },
 			{ "keeper-dwarf-workers", "on", "off", nullptr, 0x04 },
 			{ "mercenary-portal-stone-knights", "off", "on", nullptr, 0x08 },
 			{ "mercenary-portal-royals", "off", "on", nullptr, 0x10 },
 			{ "create-imp-price-rises", "off", "on", nullptr, 0x20 },
+			{ "melee-bonus-damage", "off", "on", nullptr, 0x01, 1 },
 		} };
-		// Set whenever the flags were written, as a list that was never written holds zeros.
+		// Set whenever a flags byte was written, as a list that was never written holds zeros.
 		constexpr std::uint8_t WrittenFlag = 0x80;
+		constexpr std::uint32_t SecondFlagsRow = 6;
+		constexpr std::size_t SecondFlagsByte = Game::CreatureListFreeByte + 2;
 		// The front end's menu state while in the multiplayer lobby (the game tests it with the host flag, 0x545FC0).
 		constexpr std::uint8_t MultiplayerMenuState = 0x10;
 		std::array<bool, Options.size()> local{};
 		std::array<bool, Options.size()> session{};
 		bool sessionKnown = false;
 		std::vector<void (*)()> levelStartCallbacks;
+		std::vector<void (*)(void*)> worldSetupCallbacks;
 		std::vector<void (*)(std::uint8_t*)> lobbyWriteCallbacks;
 		std::vector<void (*)(const std::uint8_t*)> lobbyReadCallbacks;
 
@@ -46,6 +54,12 @@ namespace KeeperForge2 {
 		std::uint8_t* FirstListRow(const std::uint8_t* frontEnd) {
 			if (Memory::Read<std::uint32_t>(reinterpret_cast<std::uintptr_t>(frontEnd) + Game::Offset::LobbyCreatureCount) == 0) return nullptr;
 			return *reinterpret_cast<std::uint8_t* const*>(frontEnd + Game::Offset::LobbyCreatureList);
+		}
+		// The second flags byte, or null when the list is too short to hold it.
+		std::uint8_t* SecondFlags(const std::uint8_t* frontEnd) {
+			if (Memory::Read<std::uint32_t>(reinterpret_cast<std::uintptr_t>(frontEnd) + Game::Offset::LobbyCreatureCount) <= SecondFlagsRow) return nullptr;
+			auto* rows = *reinterpret_cast<std::uint8_t* const*>(frontEnd + Game::Offset::LobbyCreatureList);
+			return rows != nullptr ? rows + SecondFlagsRow * Game::CreatureListEntrySize + SecondFlagsByte : nullptr;
 		}
 		bool HasJoinedAnotherPlayersGame(const std::uint8_t* frontEnd) {
 			return frontEnd[Game::Offset::FrontEndMenuState] == MultiplayerMenuState
@@ -64,11 +78,12 @@ namespace KeeperForge2 {
 			originalWriteOptions(frontEnd);
 			auto* row = FirstListRow(frontEnd);
 			if (row == nullptr || HasJoinedAnotherPlayersGame(frontEnd)) return;
-			std::uint8_t flags = WrittenFlag;
+			std::uint8_t flags[2] = { WrittenFlag, WrittenFlag };
 			for (std::size_t i = 0; i < Options.size(); ++i) {
-				if (local[i]) flags |= Options[i].flag;
+				if (local[i]) flags[Options[i].byte] |= Options[i].flag;
 			}
-			row[Game::CreatureListFreeByte] = flags;
+			row[Game::CreatureListFreeByte] = flags[0];
+			if (auto* second = SecondFlags(frontEnd)) *second = flags[1];
 			for (const auto callback : lobbyWriteCallbacks) { callback(frontEnd); }
 		}
 		// Reading the options back into the game's settings: keep ours as the session's values.
@@ -77,7 +92,10 @@ namespace KeeperForge2 {
 			const std::uint8_t flags = row != nullptr ? row[Game::CreatureListFreeByte] : 0;
 			sessionKnown = (flags & WrittenFlag) != 0;
 			if (sessionKnown) {
-				for (std::size_t i = 0; i < Options.size(); ++i) { session[i] = (flags & Options[i].flag) != 0; }
+				// A host without the second byte (an older KeeperForge2) plays its options the game's own way (off here).
+				const auto* secondCell = SecondFlags(frontEnd);
+				const std::uint8_t second = secondCell != nullptr && (*secondCell & WrittenFlag) != 0 ? *secondCell : 0;
+				for (std::size_t i = 0; i < Options.size(); ++i) { session[i] = ((Options[i].byte == 0 ? flags : second) & Options[i].flag) != 0; }
 				for (const auto callback : lobbyReadCallbacks) { callback(frontEnd); }
 			}
 			originalReadOptions(frontEnd);
@@ -95,6 +113,7 @@ namespace KeeperForge2 {
 				text += std::string(" ") + Options[i].key + "=" + value;
 			}
 			Logger::Info(text + (multiplayer ? (sessionKnown ? " (the host's)." : " (the host's were not received; this machine's).") : "."));
+			for (const auto callback : worldSetupCallbacks) { callback(world); }
 			for (const auto callback : levelStartCallbacks) { callback(); }
 			return originalWorldSetup(world);
 		}
@@ -120,6 +139,7 @@ namespace KeeperForge2 {
 	bool SessionOptions::GetLocal(SessionOption option) { return local[Index(option)]; }
 	bool SessionOptions::UsesSessionValues() { return installed && Multiplayer() && sessionKnown; }
 	void SessionOptions::OnLevelStart(void (*callback)()) { levelStartCallbacks.push_back(callback); }
+	void SessionOptions::OnWorldSetup(void (*callback)(void* world)) { worldSetupCallbacks.push_back(callback); }
 	void SessionOptions::OnLobbyWrite(void (*callback)(std::uint8_t* frontEnd)) { lobbyWriteCallbacks.push_back(callback); }
 	void SessionOptions::OnLobbyRead(void (*callback)(const std::uint8_t* frontEnd)) { lobbyReadCallbacks.push_back(callback); }
 

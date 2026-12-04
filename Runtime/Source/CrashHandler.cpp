@@ -1,4 +1,5 @@
 #include "CrashHandler.h"
+#include "GameFunctionNames.h"
 #include "Logger.h"
 #include "MemoryWatch.h"
 #include "Paths.h"
@@ -10,6 +11,8 @@
 #include <string>
 #include <Windows.h>
 #include <DbgHelp.h>
+#include <Psapi.h>
+#include <TlHelp32.h>
 
 // A crash can mean the heap is damaged or full, or the crashed thread's stack has run out. So the report is written by
 // a thread started in advance, with its own stack, and it formats into fixed buffers without the heap. Each line goes to
@@ -17,7 +20,7 @@
 namespace KeeperForge2 {
 	namespace {
 		constexpr DWORD ReportTimeoutMs = 10000;
-		constexpr std::size_t AddressTextSize = MAX_PATH + 48;
+		constexpr std::size_t AddressTextSize = MAX_PATH + 200;
 		std::atomic_bool handling{ false };
 		HANDLE crashEvent = nullptr;
 		HANDLE doneEvent = nullptr;
@@ -30,8 +33,24 @@ namespace KeeperForge2 {
 		// wsprintf writes at most 1024 characters.
 		char reportLine[1025]{};
 
-		// "DKII-DX.exe+0x1234" for an address inside a loaded module, the plain address otherwise. Runs inside a
-		// crashed process, so it only asks Windows about the address and never reads through it.
+		// Ported from Flame: bug_hunter (naming each place in the game's code by its function, with Flame's names). The
+		// function holding a game address (the exe's own address), or null. A table lookup: no heap, no locks.
+		const GameFunctionNames::Entry* GameFunctionAt(std::uintptr_t exeAddress) {
+			const auto& entries = GameFunctionNames::Entries;
+			std::size_t low = 0;
+			std::size_t high = sizeof(entries) / sizeof(entries[0]);
+			while (low < high) {
+				const std::size_t middle = (low + high) / 2;
+				if (entries[middle].address <= exeAddress) low = middle + 1;
+				else high = middle;
+			}
+			if (low == 0) return nullptr;
+			const auto& entry = entries[low - 1];
+			return exeAddress < entry.address + (entry.size != 0 ? entry.size : 1) ? &entry : nullptr;
+		}
+		// "DKII-DX.exe+0x1234" for an address inside a loaded module, the plain address otherwise; in the game's own code
+		// also its function, "(0x401234, CWorld::tick+0x34)". Runs inside a crashed process, so it only asks Windows about
+		// the address and never reads through it.
 		void FormatAddress(std::uintptr_t address, char (&text)[AddressTextSize]) {
 			HMODULE module = nullptr;
 			if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(address), &module) || !module) {
@@ -44,7 +63,13 @@ namespace KeeperForge2 {
 			const char* name = slash ? slash + 1 : path;
 			const auto offset = static_cast<unsigned long>(address - reinterpret_cast<std::uintptr_t>(module));
 			// The Ghidra export uses the exe's own addresses (image base 0x400000), so give that too.
-			if (module == GetModuleHandleA(nullptr)) { wsprintfA(text, "%s+0x%lX (0x%lX)", name, offset, offset + 0x400000); }
+			if (module == GetModuleHandleA(nullptr)) {
+				const auto exeAddress = offset + 0x400000;
+				if (const auto* function = GameFunctionAt(exeAddress)) {
+					wsprintfA(text, "%s+0x%lX (0x%lX, %s+0x%lX)", name, offset, exeAddress, function->name, static_cast<unsigned long>(exeAddress - function->address));
+				}
+				else { wsprintfA(text, "%s+0x%lX (0x%lX)", name, offset, exeAddress); }
+			}
 			else { wsprintfA(text, "%s+0x%lX", name, offset); }
 		}
 		std::string DescribeAddress(std::uintptr_t address) {
@@ -90,6 +115,87 @@ namespace KeeperForge2 {
 				++found;
 			}
 		}
+		// Ported from Flame: bug_hunter (the call chain, every thread's stack, the loaded modules), in our own way: the
+		// chain of saved frame pointers where the code keeps them (the game's often does not; the stack's code addresses
+		// above cover the rest), and the other threads paused one at a time.
+		bool Readable(const void* at, std::size_t size) {
+			MEMORY_BASIC_INFORMATION info{};
+			if (!VirtualQuery(at, &info, sizeof(info)) || info.State != MEM_COMMIT || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) { return false; }
+			return reinterpret_cast<std::uintptr_t>(at) + size <= reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize;
+		}
+		void ReportFrameChain(const CONTEXT& context) {
+			Report("Call chain (saved frame pointers):\n");
+			std::uintptr_t frame = context.Ebp;
+			int count = 0;
+			while (count < 32 && frame >= context.Esp && (frame & 3) == 0 && Readable(reinterpret_cast<const void*>(frame), 8)) {
+				const auto* pair = reinterpret_cast<const std::uintptr_t*>(frame);
+				const std::uintptr_t next = pair[0];
+				const std::uintptr_t returnAddress = pair[1];
+				if (!IsCodeAddress(returnAddress)) { break; }
+				char where[AddressTextSize];
+				FormatAddress(returnAddress, where);
+				Report("  %s\n", where);
+				++count;
+				// Frames go up the stack; anything else is not a frame pointer any more.
+				if (next <= frame) { break; }
+				frame = next;
+			}
+			if (count == 0) { Report("  (none: EBP does not hold a frame here)\n"); }
+		}
+		void ReportOtherThreads() {
+			const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+			if (snapshot == INVALID_HANDLE_VALUE) { return; }
+			THREADENTRY32 entry{};
+			entry.dwSize = sizeof(entry);
+			int threads = 0;
+			for (BOOL more = Thread32First(snapshot, &entry); more && threads < 32; more = Thread32Next(snapshot, &entry)) {
+				if (entry.th32OwnerProcessID != GetCurrentProcessId() || entry.th32ThreadID == crashThread || entry.th32ThreadID == reporterThread) { continue; }
+				const HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, entry.th32ThreadID);
+				if (!thread) { continue; }
+				++threads;
+				// Only plain values are copied while it is paused (it may hold a lock the formatting needs).
+				static std::uintptr_t found[12];
+				int foundCount = 0;
+				CONTEXT context{};
+				context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+				bool read = false;
+				if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+					if (GetThreadContext(thread, &context)) {
+						read = true;
+						auto* slot = reinterpret_cast<const std::uintptr_t*>(context.Esp);
+						for (int i = 0; i < 1024 && foundCount < 12; ++i, ++slot) {
+							std::uintptr_t value = 0;
+							if (!ReadProcessMemory(GetCurrentProcess(), slot, &value, sizeof(value), nullptr)) { break; }
+							if (IsCodeAddress(value)) { found[foundCount++] = value; }
+						}
+					}
+					ResumeThread(thread);
+				}
+				CloseHandle(thread);
+				if (!read) { continue; }
+				char where[AddressTextSize];
+				FormatAddress(context.Eip, where);
+				Report("Thread %lu at %s\n", entry.th32ThreadID, where);
+				for (int i = 0; i < foundCount; ++i) {
+					FormatAddress(found[i], where);
+					Report("    %s\n", where);
+				}
+			}
+			CloseHandle(snapshot);
+		}
+		void ReportModules() {
+			static HMODULE modules[256];
+			DWORD needed = 0;
+			if (!EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &needed)) { return; }
+			const DWORD count = (needed / sizeof(HMODULE)) < 256 ? needed / sizeof(HMODULE) : 256;
+			Report("Loaded modules:\n");
+			for (DWORD i = 0; i < count; ++i) {
+				MODULEINFO info{};
+				char path[MAX_PATH]{};
+				if (!GetModuleInformation(GetCurrentProcess(), modules[i], &info, sizeof(info)) || !GetModuleFileNameA(modules[i], path, MAX_PATH)) { continue; }
+				Report("  0x%08lX-0x%08lX %s\n", reinterpret_cast<std::uintptr_t>(info.lpBaseOfDll), reinterpret_cast<std::uintptr_t>(info.lpBaseOfDll) + info.SizeOfImage, path);
+			}
+		}
 		void ReportMinidump(const SYSTEMTIME& time) {
 			char name[MAX_PATH + 64];
 			wsprintfA(name, "%s\\Crash-%04d-%02d-%02d_%02d-%02d-%02d.dmp", logsFolder, time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond);
@@ -127,7 +233,11 @@ namespace KeeperForge2 {
 			FormatAddress(reinterpret_cast<std::uintptr_t>(record.ExceptionAddress), where);
 			Report("Crashed in %s\n", where);
 			ReportStack(context);
+			ReportFrameChain(context);
 			ReportMinidump(time);
+			// Last: the riskiest (pausing threads that may hold locks).
+			ReportModules();
+			ReportOtherThreads();
 			SetEvent(doneEvent);
 			return 0;
 		}

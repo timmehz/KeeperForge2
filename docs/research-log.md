@@ -1717,3 +1717,307 @@
 - 2026-11-24: user: training gold works, chicken feeding works [verified in game]; ranged shots at the Training
   Target do nothing and are not highlighted. The ranged search (vtable + 0x338, 0x515520) never picks the target, so
   shots were not aimed at it; now hooked to give a Training Target in view. Not built or tested.
+- 2026-11-24: sweep of every Flame bug fix (all switches in micro_patches, plus the unnamed fixes in its rebuilt
+  functions: the bridge room check, the window surface size and the surface hash list, all already in or covered).
+  multi_interface_fix was the only one left; done as LanAddress (lan_address), at WEANETR.dll's gethostbyname and
+  sendto imports, off while Steam multiplayer is on. Found on the way: Flame's version also treats a typed host name's
+  lookup as this machine's (0x10005C20 serves both), which ours does not. PatchImport moved from SteamMultiplayer to
+  Memory; SteamMultiplayer checks its lobby password before patching, so patched means on. Not built or tested.
+- 2026-11-24: the rest of Flame's features ported (owner's choices: game settings in
+  KeeperForge2\game-registry-config.yml, a real windowed mode, room_limit as an option, all four developer tools).
+  Findings: the game never moves or sizes its own window (only on top or not), so a framed window is the player's to
+  move; edge scrolling is four jumps at 0x406E71..0x406EAD; the room array's six numbers (0x4EC000 area) are the only
+  uses of 96 * 7, and every thing shares one 4096-tag table (0x6EE540); the save window (0x696C78) matches Flame's
+  layout byte for byte. Flame's replace_heap really runs only its zeroing heap (its guard page check returns false at
+  once), and its guard pages cost 64 KB of address space a block, so ours come from one reserved range. Flame's names
+  for the game's functions (8817 in .text) match every address we had verified, so crash reports use them.
+  Dead end avoided: SessionOptions' first flags byte was full (0x40 is ModCheck's), so melee-bonus-damage went in a
+  second flags byte (row 6, byte 4) instead of 0x40.
+  Found: co-op campaign wrote byte 4 of the lobby list's rows 1 and 2, which are also ModCheck's mods byte 2 and the
+  version's minor number, so in a co-op lobby one overwrote the other. Fixed the same day: the two parts (3 values
+  each) go together in row 4's byte 4, the one ModCheck wrote as 0 and never read; ModCheck now writes 11 bytes.
+  Not built or tested.
+- 2026-11-24: editor Rooms tab put in the owner's order, and hero gates placed whole from one click. Found: the room record maker
+  0x521420 only acts on terrain 12, 14 and 37: 2x2 and Final gates are built from their tiles alone, and a 3x1's record gives it
+  its direction (+0xE 0/2/4/6 to room + 0x9B 0 to 3). The Final gate is in Level 20 only, as tiles with no record. Not built or tested.
+- 2026-11-25: custom rooms, steps 1 to 3 and the no-code content.yml written (RoomRegistry, ModContentFile). Found while
+  doing it: the room record converter 0x56DFD0 (its field places, room-types.md), the terrain and room data arrays sized
+  from the lists read, the side panel walking every room type, and each player's availability list made at state 1. The
+  user's test of the earlier work (log of 2026-11-24): no warnings; the settings file was copied (101 values) and read back;
+  hero gates placed and undone; the first start closed by itself 6 s in, right after the copy (cause not known, asked).
+  Not built or tested.
+- 2026-11-25: room events (step 4): the handler table's slots named by their callers (room-types.md); added rooms get
+  KeeperForge2's dispatchers in five slots. Editor: Dungeon Hearts placed whole (a heart is its tiles; its record gives
+  health). The user confirmed the first start of the earlier test was closed by hand. Not built or tested.
+- 2026-11-25: step 5 for added rooms: 115 room type comparisons (fixed types and searches by type) found by a script and
+  given stubs that compare an added room as the room it copies (room-types.md). Sample mod Samples/ArcaneVaultMod written.
+  Not built or tested.
+- 2026-11-25: user's test of custom rooms [verified in game, editor only]: the Arcane Vault sample loaded, was added as
+  room type 27 with terrain 42, all 115 room type comparisons were redirected, the merged lists were read by the game,
+  and the editor painted it. Its code got size changed and removed events as tiles were painted and undone (rooms split
+  and joined as expected). No warnings. Not seen yet: its tick (the editor holds the simulation), building it in a game,
+  creatures using it.
+- 2026-11-25: user's skirmish test: the Arcane Vault loaded and was merged but was not on the in-game Rooms tab at all.
+  Cause found: the tab finds the room for each place by the record's byte + 0x3C2 (stock 1 to 26, the tab's order), and
+  the copy kept the Library's place, so the Library was found there and nothing had place 27. Added rooms now get the next
+  free place. Not built or tested.
+- 2026-11-25: the Arcane Vault made a room of its own for showing: mod texts (the game's text lookup 0x62D960 answered for
+  ids from 0xF000, ModTexts.cpp), the room's name, description and price per tile (record + 0x374, the other text ids, +
+  0x378), content.yml's name, description and cost lines, and IModGame::AddMana / GetMaxMana (player + 0x82, most at +
+  0x10EA). The sample's vault gives its keeper 25 mana a tile every 200 turns. Which text id is the name is still a guess
+  (room-types.md). Not built or tested.
+- 2026-11-26: the Arcane Vault's own art. With the owner's leave to read Meshes.WAD (read-only), our own reader unpacked
+  its meshes and showed the mesh (KMF) layout; the export showed that a room of construction 5 loads <name>0 .. <name>9
+  (0x4EACC0) and that a texture missing from the game's list is read as <name><frame>.png from the EngineTextures list
+  (0x59C020). OpenKeeper's room builder gave which piece is which. Samples/ArcaneVaultMod/Art/make_art.py builds the
+  vault's ten meshes and eleven textures from scratch; they read back in the stock layout with our reader. The room's
+  object ids (record 0x39A) found; the vault swaps the Book Case for candlesticks. Not tested in game
+  (room-meshes.md).
+- 2026-11-26: crash scrolling the game settings' room list with the Arcane Vault: the vault's record named mod text
+  ids (0xF000 on) but ModTexts' hook of the text lookup 0x62D960 had failed ("unexpected game code") because GoodPlayer
+  already hooked that address (HookManager takes one hook per address), so the lookup gave 0 and the text drawing
+  read from a null. Fixed: ModTexts owns the one hook and GoodPlayer's Create Dwarf names are its filter; ModTexts
+  hooks before giving any id and gives none when it cannot, so a record never names a text that is not there; mod
+  texts are now in the game's entry form (a word with type 1 and the length, the text, a zero end word), which the
+  lookup's own code checks [verified in the assembly at 0x62D970]. Not built or tested.
+- 2026-11-26: second test of the Arcane Vault: (1) it crashed in game in the text formatter 0x62D6F0 (MyMbStringList
+  doFormat), which takes [manager + 0xC] + id * 4 with no check, for the vault's description id 0xF001. ModTexts now hooks
+  it as well and, for our ids only, points that table at our entries for the one call. (2) The game settings' room list
+  showed the description: the name is at +0x376 and +0x37E, the descriptions at +0x374 and +0x37C (the stock records'
+  ids pair up that way); fixed. (3) Every vault texture was missing: a mesh material's texture is opened as name +
+  ".png" (0x59A3C0, 0x554000's extension table), not name0.png; the generator now writes ArcaneVault_Floor.png and so
+  on. Not built or tested.
+- 2026-11-26: third test: the textures loaded, but hovering the vault on the Rooms tab crashed in the text formatter's
+  character step (0x630340, MyTextFormatWChar). Our doFormat hook moved the list's table pointer (+ 0xC) for the call, and
+  the formatter reads its character table through the same objects, so it read garbage (the crash address is our table
+  less 0xF000 words). Now the hook does what doFormat does for a plain text entry itself (the formatter's + 8 with the text
+  and length, then its + 0), never touching the list, and an entry's length leaves out the zero (the formatter reads
+  exactly that many bytes). The vault also got its own Rooms tab picture (first art resource, ArcaneVault_Icon.png).
+  Not built or tested.
+- 2026-11-26: fourth test: a crash when a game started from the lobby, in a heap free under the front end's texture
+  cache shutdown (clearCBridge, textureCache_destroy, MyDirectDraw_triangles_destroy): memory overrun earlier. The front
+  end's 3D world loads every room's meshes, so the Arcane Vault's textures loaded at start; three were 256 pixels, and a
+  texture handle's width and height are bytes (+ 0x40, + 0x41), so they became 0 and the whole picture was painted into a
+  surface made for that. The art is now 128 pixels at most, and the PNG loader hook shows the placeholder for pictures
+  over 255 pixels. Not built or tested.
+- 2026-11-26: fifth test [verified in game]: no crash and no missing pictures; the Arcane Vault was built (to 25 tiles)
+  and gave 25 mana a tile every 200 turns. 200 turns took about 50 seconds, so a skirmish at normal speed runs about 4
+  game turns a second, not 20; the sample's every_turns default is now 40 (about 10 seconds).
+- 2026-11-26: hunger while possessed: the creature tick skips the creature's think (and its hunger step 0x477C20) for a
+  possessed creature (+ 0x3E6 bit 0x80, 0x48A026), so hunger froze. PossessionActions now grows it as the step does
+  (period data + 0x5CE, rate data + 0x66D scaled by level, + 0x296 the last growth) and tells the possessing player in
+  the chat (Notices::ShowHint). The game has no hunger message of its own. Not built or tested (possession.md).
+- 2026-11-26: possession: tiredness grows while possessed too (same step as hunger), and our renderers draw hunger and
+  sleep bars (Renderer::SetOverlay). Chicken eating logs hunger before and after. Not built or tested.
+- 2026-11-27: walls smoothed again (wall_smoothing). Tile meshes are static meshes (vtable 0x66FD8C, add 0x586150),
+  made per tile in 0x43C310 through the engine interface's + 0xF0 (0x59A200) and + 0xF4 (0x59A050); the liquids' height
+  fields (0x66FDB4) are separate. Floors and walls cannot be told apart by the call, so the layer keeps every flat face
+  (within 35 degrees of the world's up) sharp in terrain batches. + 0xF0's last byte 1/2 is the blue/red tint (flag
+  0x200). Not built or tested.
+- 2026-11-27: highlights over smoothed shapes (highlight_bulge). A tile mesh with flag 0x300 is queued twice by its
+  queue step 0x586190 (second time with the highlight look, + 0x24); the hand's box is static meshes made by 0x59BB80.
+  Those draws are blended or not depth written, so smoothing skipped them. The layer now smooths such draws in model
+  and terrain batches and moves their corners out along the normal (pixels at their depth). Not built or tested.
+- 2026-11-28: fog of war is terrain 27 (0x1B, Rock meshes), chosen in 0x43E320 through the world's terrain getter
+  0x508DD0; a dark lid (flags 0x2090) on some open tiles. Fog meshes found by watching 0x43C310, 0x43E320, the getter and
+  the static mesh maker 0x585F90, their vertices by the batch count 0x76F314. fog_smoothing reshapes them in the world
+  (FogShaping.cpp). Not built or tested.
+- 2026-11-28: tagged tiles in purple, not the game's blue: tile highlights have no culling, and the bulge's "away from
+  the middle" rule is a coin toss on a flat tile, so the highlight went under it. Flat draws now bulge toward the camera.
+  Seen Rock, Gold and Gems now shaped like the fog (rock_smoothing; terrain id from the world's terrain table). Not
+  built or tested.
+- 2026-11-28: creature highlights had pink shards: the highlight pass's own normals (two-sided thin parts cancel)
+  curved its edges far out. Highlights now reuse the normals the solid draw under them worked out (remembered by screen
+  place for this scene and the last). Not built or tested.
+- 2026-11-28: fog smoothing's check failed at 50%: block sides stand on the line between tiles, so their middles fell
+  on the open tile half the time. The check now accepts within 0.05 of a fog tile, needs 80%, checks heights (1 to 2)
+  and logs the swapped and half-tile-over shares. Not built or tested.
+- 2026-11-28: Imp highlight still wrong: shown on its flat parts only, hidden on its rounded body. Highlights now
+  pulled 0.5% nearer in depth; the first one logs corners found under it, cull, blend and depth states. Not built or
+  tested.
+- 2026-11-28: texture upscaling (texture_upscale x2/x4): the world's textures upscaled on first use by our own
+  edge-steered filter on a worker thread, swapped in when ready, kept by content key. Not built or tested.
+- 2026-11-29: looked at DK2-64 (a 64-bit DK2 port): its repository has only the launcher, installer, overlay and
+  network helpers in C#, no engine source (shipped compiled) and no license, so nothing of it can be ported. A 64-bit
+  game would mean rebuilding every game function (decompiled code, LICENSE 5.2). Planned instead: a 64-bit renderer
+  process behind the Backend interface (renderer-process.md), waiting for the owner's OK.
+- 2026-11-29: renderer process step 1 written (Experiments/RendererProcessTest: WindowHost x86, DrawClient x64): draws
+  into the 32-bit window with DirectX 11/12 and Vulkan, a shared texture fall back, 16 MB chunks through shared
+  memory, and DXR / Vulkan ray tracing offered to 64-bit. Hardware ray tracing added to the plan as step 8. Not built
+  or run.
+- 2026-11-29: renderer process test run (RTX A4000): a 64-bit process draws into the 32-bit window with DirectX
+  11/12 and Vulkan (58-60 fps, D3D resizes followed), the shared texture fall back works, shared memory moves 5.6 GB/s
+  (2.9 ms per 16 MB), and 64-bit gets DXR 1.1 and Vulkan ray queries. Direct drawing into the game's window chosen.
+- 2026-11-29: renderer process step 2 written: RendererCore/ (backends, shaders, Vulkan declarations, texture
+  upscaler) moved out of the runtime as a static library, built for x86 and x64; the x64 presets build only Shared and
+  RendererCore. Not built yet.
+- 2026-11-29: renderer process step 2 built (x86 and x64). Step 3 written: RemoteProtocol.h, RemoteBackend
+  (RendererCore), KeeperForge2Renderer.exe (RendererProcess/, x64), renderer_process option (off). Not built or tested.
+- 2026-11-30: renderer process first test passed (4K Vulkan, 43 s): drew everything through the 64-bit process,
+  ray queries available there; 50/49 fps in a level's first 20 s (in-process runs: 42-57 then 60). Longer session
+  needed. The Vulkan/D3D12 ray tracing probe's log line now says which bitness it runs in.
+- 2026-11-30: renderer process step 4 written: a lost renderer process (ended, crashed, silent) is dropped and the
+  same API started in the game's process; the runtime's shutdown asks it to stop; it logs its own crash. Not built or
+  tested.
+- 2026-11-30: renderer process steps 3 and 4 tested: 26 min at 4K Vulkan, 60 fps after loading; clean stop at quit
+  ("asked to stop", "ended"). The game's own committed memory was about 1040 MB at 2 min against 1102 MB in-process (the
+  ring and transfer area moved in as the drivers moved out); the upscaler's cache (step 5) is the larger part left.
+  The fall back (ending the renderer process) not tried yet.
+- 2026-11-30: a royal wanted to leave: the royals and Jack have no bed object but a sleep length, so they got tired and
+  could never sleep. CreatureFixes now makes such types never tired (sleep length 0, like the Imp) before every world
+  tick. "No lair" anger was ruled out (0x478D00 adds it only to types with a bed object). Not built or tested.
+- 2026-11-30: renderer process step 5 written: texture upscaling (worker, kept pictures, the larger textures and
+  their mip levels) moves into the renderer process; the layer only hands each picture over (protocol 2). HalveMip
+  moved to RendererCore. Not built or tested.
+- 2026-11-30: renderer process step 5 tested (12 min, 4K): upscaling in the renderer process, the game's own memory
+  925 MB at 1 min (about 1040 MB before), 60 fps. Step 6 was already done by step 3's Trace command (traces seen).
+  Step 7 written: renderer_process auto, and the start-up API check skipped with the renderer process (it loaded the
+  32-bit driver into the game). Not built or tested.
+- 2026-11-30: renderer process step 7 and the fall back tested: auto skips the start-up check, the game's memory 754 to
+  770 MB (in-process about 1040 to 1100); ending the renderer process mid-level: back drawing in-process in 0.8 s.
+  renderer_process defaults to auto. Step 8 written: Vulkan ray queries against the card's acceleration structures in
+  the renderer process (ray_ao.comp built again with HARDWARE; VulkanApi.h's ray tracing declarations; structures built
+  per trace per frame slot). DirectX 12 left on the compute tracer (DXR inline queries need DXC). Not built or tested.
+- 2026-11-30: step 8 tested: hardware ray tracing runs (first scene 4,377 triangles). Zoomed out over a busy dungeon:
+  30 to 45 fps, the CPU's ray tracing tree for 18,700 triangles taking 16.9 ms on the game's thread though the card does
+  not use it. Now: no tree when the card builds its own (NeedsRayTree), model_detail auto (game's own detail when a tile is
+  under 80 px at 1080 lines; 0x760AB0 set per scene), fog shaping's grid coarser zoomed out. Gold Pile 1 (type 3) was
+  the only gold object marked an obstacle (Objects.kwd + 0x344 bit 0x4000; data + 0xF4, the pathfinder 0x4D12B0): cleared
+  each tick. Hatchery wall pushing not found: a debug log of creatures stuck walking added. Not built or tested.
+- 2026-11-30: model smoothing and fog shaping moved to the renderer process (renderer-process.md step 10): a new
+  library, RendererShaping (ModelSmoothing, FogShaping and DrawShaper, built for x86 and x64); the layer sends a
+  ShapeRequest with the draw's own vertices and unculled triangles (protocol 3), and the fog's tile grid when it
+  changed. The ray tracer still takes the game's own triangles. Not built or tested.
+- 2026-11-30: renderer process steps 11 and 12 (renderer-process.md): the ray tracer's scene made there from the draws
+  it gets (marks before each draw, lights and settings once a frame; RayScene moved to RendererShaping) and screenshots'
+  PNG made there or on a thread (RendererCore's PictureFiles). Protocol 4. Arcane Vault (room-types.md): the side
+  panel's right click (0x415F00) cycled Libraries and vaults alike through our mapped type comparisons; its four
+  comparisons left exact. The game settings' room list sets each keeper's state per room (0x4BAAD0 from the world's
+  set-up in play modes 2 and 3), so an added room no longer takes its original's state there. Not built or tested.
+- 2026-12-01: tested (owner: everything works): renderer process steps 10 to 12 (shaping, the ray tracer's scene,
+  screenshots' PNG there), the Arcane Vault's right click and game settings row, the gold piles. The game's memory with
+  the renderer process about 800 MB after 25 minutes, 1275 MB after it was ended and the game drew by itself.
+- 2026-12-01: model_detail auto tested: it switched as the view zoomed, but a zoom held at 75 to 81 pixels a tile
+  flipped it up to five times a second; it now zooms out below 75 and back above 85. Zoomed out over a busy dungeon at
+  4K with ray tracing (about 22,000 traced triangles): 45 to 47 fps, where it was 30 to 45 before these changes; the
+  game's present waited 3.7 ms a frame for the renderer process.
+- 2026-12-01: renderer process steps 13 and 14 (renderer-process.md): textures go once, as the game has them, and are
+  converted and given their mip levels there (protocol 5); FramesInFlight 2 to 3; the renderer process logs where its
+  time goes every 10 s. Not built or tested.
+- 2026-12-01: steps 13 and 14 tested. The renderer process's new timing line: up close it waits about 11 ms a frame
+  for the game; zoomed out over a busy dungeon its shaping (model smoothing and fog shaping) takes 11 to 19 ms a frame
+  and the game waits 2 to 6 ms at its present (44 to 54 fps). Shaping zoomed out is the next thing to lighten.
+- 2026-12-01: shaping lighter zoomed out: model smoothing 2 pieces below 100 px a tile and none below 40, fog shaping
+  1 piece (corners only) below 40. Not built or tested.
+- 2026-12-01: possession: the Warlock's bed was not highlighted though the aim at it worked. Objects.kwd's bed records
+  are alike (flags 0x4034020, same art kinds), and the game highlights what the aim search gives, so the highlight was
+  likely drawn but hidden inside the rounded bed. Highlights outside the model and terrain batches are now shaped when
+  half their vertices are a smoothed shape's (renderer.md). Not built or tested.
+- 2026-12-01: loading a save gave the player's own keeper a computer player [user]. World setup (0x50C800) runs on a
+  load too and hands out the lobby's AI list (0x75AF4B, stale or all 0) to every keeper, skipping keeper 1 only by
+  the check Swap Keeper had opened. On a load (world + 0x7239 & 0x80) the check is put back, and outside multiplayer
+  the controlled player's slot is marked human (skirmish-lobby.md). Not built or tested.
+- 2026-12-01: a Dungeon Heart placed or moved in the level editor had no middle, and a moved one went black [user]. Tiles
+  only make the room: the heart, its rings and Arches come from 0x4DB700, which level load runs from the heart's room record
+  (record maker 0x521420, terrain 14) on the chain's 13th tile. The editor now sorts the heart's chain row by row and runs it
+  after placing, and after undo or redo brings a heart's record back (level-editor.md). Whether the black was the missing
+  heart (its light) is unverified. Not built or tested.
+- 2026-12-01: undoing a heart move in the editor left the moved heart's rings and Arches over the old heart [user
+  screenshot]. Its objects are now cleared (0x4E6BC0) before its tiles go. Not built or tested.
+- 2026-12-01: tested [user]: editor hearts place, move, undo and redo with one whole heart each time.
+- 2026-12-02: mods changing textures (mod-textures.md): ModTextures took over the texture paint hook (0x590450) from
+  KeeperColors and hooks the handle load (0x590EC0) to know which texture a painted surface is; IModApi::Textures hands
+  mods the painted pixels. The official Christmas mod (mods/ChristmasMod) paints snow and lights with it. The stock
+  texture names were read from Meshes.WAD's materials; creature meshes are KMF with an ANIM chunk, not read further yet
+  (Santa hats). Not built or tested.
+- 2026-12-02: mods' textures tested in game (Christmas: snow and lights). Too much snow on reinforced walls hid the keeper's
+  color [user]; they have an amount of their own now and their trim gets none.
+- 2026-12-02: animated meshes read (mod-meshes.md). A dead end on the way: the two floats after the centre are the radius and
+  then the cube's half size, not the other way round, which had made every animation look scaled by its own factor. The
+  hats' turns and the part layout were checked against all 62 Imp and Dwarf animations outside the game. IModMeshes and
+  object types of mods' own (mod-objects.md) written for Santa hats and snowmen. Not built or tested in game.
+- 2026-12-02: the Christmas lights painted on the wall's texture were hardly noticeable [user]. They are 3D parts of the
+  wall's mesh now, always bright, with added light on the wall and floor; the material flags for that are read
+  (mod-meshes.md). Not built or tested.
+- 2026-12-02: mods' shared settings (IModSession): the host's values travel in the last free byte of the lobby's creature
+  list rows 7 and after (session-options.md). The Christmas mod's most snowmen is the first (24 by default [user]). Not built
+  or tested.
+- 2026-12-02: our mods moved out of the source to KeeperForge2_Mods beside it (from mods/ChristmasMod and
+  Samples/ArcaneVaultMod, the names older entries use). Experiments/RendererProcessTest deleted; its results are in
+  renderer-process.md, step 1.
+- 2026-12-02: every dirt tile's snow looked the same [user]: its floor is one mesh, never turned (0x43E860). Mods can now draw a
+  mesh on each tile (IModMeshes::OnTile, hook of 0x59A050); the Christmas mod lays 3D snow drifts with it. Not built or tested.
+- 2026-12-02: ice and the Firepit for the Christmas mod [user's idea]. Trap records, placing and finishing read (trap-types.md);
+  a creature's own speed and friction make it slide (creature-sliding.md). Considered and dropped: ice as a terrain of its own
+  (digging, claiming and path code test terrain ids), and ice blocks as objects (4096 handles for everything in a level, and
+  things in unseen tiles are not drawn). Not built or tested.
+- 2026-12-02: ice can no longer be reinforced and computer keepers melt theirs with Firepits [user's wishes]. Two separate tests
+  decide on reinforcing (0x453E90 for finding work, 0x453DC0 for the rest; creature-sliding.md). Not built or tested.
+- 2026-12-02: Horny as Santa Claus in the Christmas mod [user's idea]: a whole new model on an old creature's animations
+  (mod-meshes.md, "A new model"). Tried outside the game on all his animations with the same sums. Not built or tested in game.
+- 2026-12-02: Horny's pictures and name changed for Santa's [user]. A file of the same name is not enough: the game looks for its
+  ".444" pictures before PNG (mod-textures.md). The record's picture names were not changed: multiplayer adds up the records. Not
+  built or tested.
+- 2026-12-03: Santa's icon and portrait did not show in the panel [user]. The panel's pictures are textures, not picture files as
+  noted the day before: their names are now changed where the texture maker resolves them (0x59A3C0, mod-textures.md). Not built
+  or tested.
+- 2026-12-03: the panel's pictures are swapped now but showed the checkerboard [user, log]: the game's PNG reader ends at libpng's
+  warnings, and Windows' encoder writes color chunks it warns about (mod-textures.md). The files are written without them. The
+  editor's creature icons follow a swap too. Not built or tested.
+- 2026-12-03: Santa's icon shows now [user], but the editor called it Horny: its names come from the creature list, not the
+  game's texts. They go through the mods' other words now; the list itself is not changed. Not built or tested.
+- 2026-12-03: the middle click did not always go back to the default zoom [user, log]: after the editor's Test it went to the last
+  level's. It takes the game's own settings of the view now (camera-controls.md). Not built or tested.
+- 2026-12-03: tested [user]: the Christmas mod (ice, snowmen, hats, lights, Santa and his pictures and
+  name, in the editor too), and the middle click going back to the default zoom. Not tested: the Firepit
+  burning creatures, and settings shared in multiplayer.
+- 2026-12-03: content.yml tested [user, log]: its room and creature are made and the room can be built, but a copied Hatchery had no
+  pens, and its eggs and chickens were not kept in. The game takes the room's type into a register in many places, which the
+  step 5 stubs did not cover, and two lookups of the handler table had been missed, so a copy's start-up never ran
+  (room-types.md). Both covered now, and our own fixes ask for the copied type. Not built or tested.
+- 2026-12-03: with room types mapped, the text bar called copies by their original's name and counted both as owned [user]. Fixed in
+  that text only (room-types.md). Not built or tested.
+- 2026-12-03: Imps kept trying to store a spell book in the Arcane Vault [user]: the Library counts Book Cases for how many books it
+  holds, and the vault has candlesticks (room-meshes.md). The room's own object counts now. Not built or tested.
+- 2026-12-03: testing a level from the editor crashed at 0x417366 again [log], this time going into the test, when the number of
+  rooms to build differed from the editor's (level-editor.md). Not built or tested.
+- 2026-12-03: the test starts past the panel layout now; the next crash was at 0x43BE7D, the thing lit up under the hand being the last
+  level's creature [dump] (game-fixes.md). Delete no longer turns the view in the editor [user's wish]. Not built or tested.
+- 2026-12-03: tested [user]: content.yml (room and creature), rooms copied from others, testing levels from the editor, and Delete not
+  turning the view there.
+- 2026-12-03: the Warlock's bed is still not highlighted [user], so the 2026-12-01 explanation (hidden inside the rounded bed) was
+  wrong. The game never draws it: see-through parts get no highlight, and that chair is see-through parts only (game-fixes.md).
+  Lit now as the game does for door and trap type 8. Not built or tested.
+- 2026-12-03: the "10 creature powers" source a player gave us [user] is spells, not strength: room for ten a creature instead of three.
+  Ported (creature-spells.md). Found on the way: its keys 4 to 7 are the game's third spell, special abilities and Group, so ours
+  are Shift with 1 to 7; possession stopped at seven only because the action's reader shifts signed; its random choice kept a state
+  across levels, which could put players out of step. Not built or tested.
+- 2026-12-03: creatures with more than three spells tested [user]: works. The source is Scorpio's.
+- 2026-12-03: the camera moved slower after possessing a creature [user]. Scrolling goes by the zoom, and the way back cuts the zoom to
+  the game's own limits, which wide_zoom goes past (camera-controls.md). Fixed there; not built or tested.
+- 2026-12-03: the Warlock's bed lights up now [user].
+- 2026-12-04: Scorpio asked for a higher limit of projectile effects [user]. The game has none for types: its tables are as long as its
+  lists (effects.md). What made it hard is that a projectile is a chain of four lists naming each other by number. Mods can add to all
+  four now. Live effects do have a limit of 4096, not changed. Not built or tested.
+- 2026-12-04: copies of the Lightning Shot and Disruption keep their rules, the level editor lists mods' spells and effects, and content.yml
+  has sprites, lights and more fields, for VoidOrbMod: a spell with its own art and no code. Not built or tested.
+- 2026-12-04: the Void Orb mod works [user]: added spell, shots, effects, elements and their pictures. Copies of the Lightning Shot and
+  Disruption, and the editor's lists, not tried yet.
+- 2026-12-04: up to a hundred spells a creature, in pages of ten while possessing, and own spells and special abilities can be changed
+  [user's wish]. Two fields were too small: the AI's choice (four bits; the whole number is kept beside it) and the possessed attack's
+  (four bits; the page is in four its reader leaves out). Not built or tested.
+- 2026-12-04: the Creatures tab uses a wide screen's spare width for more portraits [user's wish] (screen-resolution.md). Not built or tested.
+- 2026-12-04: tested [user]: up to a hundred spells with pages, own spells and special abilities changed, and more portraits on a wide screen.
+  Key 5 turned back to the page its spell is on; the spell is apart from the pages now, with its icon in the abilities' place
+  (creature-spells.md). Not built or tested.
+- 2026-12-04: tested [user, log without warnings]: key 5 keeps the page.
+- 2026-12-04: keys 1 to 4 were not the first to fourth spell of a page [user]: the game's key 1 is melee, so 2 to 4 were the first three
+  and Shift with 1 the fourth. Making 1 to 4 the first four spells and Shift with 1 melee felt worse [user].
+- 2026-12-04: the keys go by the icons shown now, melee is on the first page only, and the gap for spells not learned yet is gone [user's
+  wish] (creature-spells.md). Not built or tested.
+- 2026-12-04: tested [user]: keys by the icons shown, melee on page 1 only. Page 1 showed nine spells: one not learned yet had its place there.
+  Pages are filled from the learned spells now (creature-spells.md). Not built or tested.
+- 2026-12-04: tested [user]: the game comes to the front at start. Windowed, Windows' pointer was hidden over the window's frame too, so it
+  could not be sized; shown there now (renderer.md). Not built or tested.
+- 2026-12-04: tested [user]: Windows' pointer over the frame and the game (windowed), and scrolling the game settings' room list with the
+  Arcane Vault.

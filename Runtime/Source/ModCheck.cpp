@@ -103,15 +103,18 @@ namespace KeeperForge2 {
 			local.build = Fold(build);
 			std::uint64_t mods = HashStart;
 			std::size_t dlls = 0;
+			std::size_t contentFiles = 0;
 			std::size_t dataFolders = 0;
 			std::error_code error;
 			const auto modsFolder = fs::absolute(Paths::Mods(), error);
 			for (const auto& folder : SortedEntries(modsFolder, true, false)) {
 				for (const auto& file : SortedEntries(folder, false, false)) {
-					if (StringUtils::ToLower(file.extension().string()) != ".dll") continue;
+					// A mod's DLLs, and its content.yml (rooms and creature types made with no code, ModContentFile).
+					const bool contentFile = StringUtils::ToLower(file.filename().string()) == "content.yml";
+					if (StringUtils::ToLower(file.extension().string()) != ".dll" && !contentFile) continue;
 					HashText(mods, Lower(fs::relative(file, modsFolder, error)));
 					HashFile(mods, file);
-					++dlls;
+					++(contentFile ? contentFiles : dlls);
 				}
 			}
 			for (const auto& data : ModData::DataFolders()) {
@@ -127,7 +130,7 @@ namespace KeeperForge2 {
 			}
 			local.mods = Fold(mods);
 			Logger::Info("Mods check: KeeperForge2 v" + VersionText(local.version) + " (build " + Hex(local.build) + "), mods " + Hex(local.mods) + " ("
-				+ std::to_string(dlls) + " mod DLLs, " + std::to_string(dataFolders) + " data folders with editor data).");
+				+ std::to_string(dlls) + " mod DLLs, " + std::to_string(contentFiles) + " content.yml, " + std::to_string(dataFolders) + " data folders with editor data).");
 		}
 		const Identity& Local() {
 			if (!made) Make();
@@ -138,7 +141,7 @@ namespace KeeperForge2 {
 		// (the first row and the heroes' rows are taken by the session options and the Mercenary Portal); bit 0x40 of the
 		// first row's options byte says it is there.
 		//   row 1: mods bytes 0-2; row 2: mods byte 3, version major, minor; row 3: version patch, build bytes 0-1;
-		//   row 4: build bytes 2-3.
+		//   row 4: build bytes 2-3. Row 4's last free byte is CoopCampaign's (its two parts), so only 11 bytes are written.
 		constexpr std::uint8_t PresentFlag = 0x40;
 		constexpr std::uint32_t RowsNeeded = 5;
 		std::uint8_t* Rows(const std::uint8_t* frontEnd, std::uint32_t& count) {
@@ -151,11 +154,11 @@ namespace KeeperForge2 {
 			auto* rows = Rows(frontEnd, count);
 			if (rows == nullptr || count < RowsNeeded) return;
 			const auto& self = Local();
-			const std::array<std::uint8_t, 12> bytes = {
+			const std::array<std::uint8_t, 11> bytes = {
 				static_cast<std::uint8_t>(self.mods), static_cast<std::uint8_t>(self.mods >> 8), static_cast<std::uint8_t>(self.mods >> 16),
 				static_cast<std::uint8_t>(self.mods >> 24), self.version[0], self.version[1],
 				self.version[2], static_cast<std::uint8_t>(self.build), static_cast<std::uint8_t>(self.build >> 8),
-				static_cast<std::uint8_t>(self.build >> 16), static_cast<std::uint8_t>(self.build >> 24), 0 };
+				static_cast<std::uint8_t>(self.build >> 16), static_cast<std::uint8_t>(self.build >> 24) };
 			for (std::size_t i = 0; i < bytes.size(); ++i) *Free(rows, 1 + i / 3, i % 3) = bytes[i];
 			rows[Game::CreatureListFreeByte] |= PresentFlag;
 		}
@@ -180,7 +183,7 @@ namespace KeeperForge2 {
 				}
 				return;
 			}
-			std::array<std::uint8_t, 12> bytes{};
+			std::array<std::uint8_t, 11> bytes{};
 			for (std::size_t i = 0; i < bytes.size(); ++i) bytes[i] = *Free(rows, 1 + i / 3, i % 3);
 			host.mods = bytes[0] | bytes[1] << 8 | bytes[2] << 16 | static_cast<std::uint32_t>(bytes[3]) << 24;
 			host.version = { bytes[4], bytes[5], bytes[6] };

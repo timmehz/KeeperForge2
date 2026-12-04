@@ -56,4 +56,22 @@ namespace KeeperForge2 {
 		FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(address), size);
 		return true;
 	}
+	bool Memory::PatchImport(HMODULE module, void* function, void* replacement, void** original) {
+		if (module == nullptr || function == nullptr) return false;
+		const auto base = reinterpret_cast<std::uint8_t*>(module);
+		const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+		const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
+		const auto& directory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+		if (directory.VirtualAddress == 0) return false;
+		bool patched = false;
+		for (const auto* entry = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + directory.VirtualAddress); entry->Name != 0; ++entry) {
+			for (auto* slot = reinterpret_cast<IMAGE_THUNK_DATA32*>(base + entry->FirstThunk); slot->u1.Function != 0; ++slot) {
+				if (slot->u1.Function != reinterpret_cast<DWORD>(function)) continue;
+				*original = function;
+				Write<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&slot->u1.Function), reinterpret_cast<std::uint32_t>(replacement));
+				patched = true;
+			}
+		}
+		return patched;
+	}
 }

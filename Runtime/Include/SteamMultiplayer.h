@@ -16,6 +16,8 @@ namespace KeeperForge2 {
 	class SteamMultiplayer {
 		public:
 			static void Install();
+			// Whether Steam multiplayer is on: the game's TCP/IP games go through Steam (WEANETR.dll's socket calls are ours).
+			static bool IsActive();
 			// For the log, in a multiplayer game: each game turn, and how long the game's rolling save took.
 			static void OnGameTurn();
 			static void OnWorldSaved(std::uint64_t milliseconds);

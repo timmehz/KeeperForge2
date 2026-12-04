@@ -242,6 +242,9 @@ Editor sessions only; a normal game keeps the hand. If any of the four hooks bel
 - Tested: Save as made testmap with all six files and its thumbnail, and the test played. Going back to editing crashed at 0x417366: an IDIV
   by the count of shown panel windows 1 to 4 in 0x417310, which the restart's panel layout (0x416FD0) reached with all of them hidden by the
   editor [verified in the assembly]. 0x417310 is now skipped in a session.
+- Starting a test crashed at the same place (2026-12-03) [log]: the panels are still hidden then, and 0x407260 lays them out again when
+  the number of rooms the keeper can build (0x409CF0) is not what it was [verified in the assembly]. With none shown, the panel of
+  the open tab (interface + 0x65 + 4 * its id), else Creatures, is shown first [tested in game].
 - Tested: the saved level marks 3 creatures as mercenaries (log), so they are saved; the user still saw normal ones. The 4 tick recheck had
   not run before the crash. Tests now apply the mark after the game's load too, as the game ignores it. Playing a saved level outside the
   editor does too since batch 2 (below).
@@ -681,3 +684,40 @@ window gets a new copy, as Swap Keeper does for its own.
 - Field layouts of the Map, Players, Things, Triggers and Variables sections.
 - The terrain ids a blank map needs, and which file sections the game insists on.
 - Picking a tile from the mouse in the 3D view.
+
+## Rooms tab order and whole Hero Gates (written 2026-11-24, not built or tested)
+- The Rooms tab lists rooms in the owner's order, by room type (rooms.md): Dungeon Heart, Lair, Hatchery, Library, Training Room,
+  Treasury, Workshop, Casino, Guard Room, Wooden Bridge, Prison, Torture Chamber, Stone Bridge, Graveyard, Combat Pit, Temple,
+  Portal, Mercenary Portal, Hero Gate 2x2, Hero Gate 3x1, Hero Gate Final; any other room after them in the old order.
+- Hero gates were refused for painting. Now, with one chosen, one brush click places the whole gate, as the stock levels have
+  them (level-files.md, "Hero gates"), owned by the Good player, as one undo step: 2x2 with the clicked tile its top left and a
+  room record there; 3x1 with the clicked tile its middle, across, or down with Shift, and a record with its direction (+0xE: 0
+  across, 2 down, Ctrl adds 4 for the other way) [unverified: which way each faces in game]; Final 3x5 around the clicked tile
+  plus one below its middle, with no record. The whole gate must fit (not the map's edge, past tile 254, or over a heart or another
+  gate), or nothing goes down. One gate per press, whatever the brush size; box and fill still refuse gates.
+- In the world the tiles make the room as any room's do; a 3x1 also gets its direction (room + 0x9B) and 0x4EF6C0, as level load
+  gives it from the record. Undo takes the tiles and the record back; room records are handled as list-only things there.
+  [unverified] Whether redo gives a 3x1 its direction again in the world (its record comes back; the level loads it right).
+- Painting over a gate or heart is still refused.
+
+## Placing Dungeon Hearts (written 2026-11-25, tested 2026-12-01)
+- A heart is built from its tiles like any room; its room record (at the middle tile, +0xF 1, +0x10 100 as in every stock
+  heart) gives the heart room its health through the record's maker (0x4DB700, thiscall on the heart room) [verified].
+- With the Dungeon Heart chosen, one brush click places the chosen owner's whole heart, 5x5 around the clicked tile, with
+  its record, as one undo step. The owner must be a keeper the level has. A keeper with a heart already has it moved: the
+  old record goes and its heart tiles become that keeper's Claimed Path. The heart must fit (not the map's edge, past tile
+  254, or over another heart or a gate; its own old tiles are fine). No ring of Reinforced Wall is added.
+- [unverified] How the open level's world copes with a heart moved in it (the keeper's link to its heart); a level saved
+  and loaded again is made from the records and tiles.
+- Tested 2026-12-01 [user]: placing and moving worked, but the heart had no middle, and a moved heart's tiles went black.
+  Tiles only make the room. The heart (object 13), its three rings (88), its Arches (86) and object 94 come from 0x4DB700,
+  thiscall (heart room, health percent) ret 4, which level load runs from the heart's room record (the record maker
+  0x521420, terrain 14) [verified]. It clears the room's objects first, and makes the heart on the 13th tile of the room's
+  chain, the middle when the chain runs row by row as level load builds it. So after placing a heart, and when undo or redo
+  brings a heart's record back (its tiles first), the editor sorts the heart's chain row by row and runs it with 100, then
+  finishes the local keeper's rings and Arches fade in (nothing ticks in the editor). Not built or tested.
+  [unverified] Whether the black tiles were the missing heart (its light) or something else in the keeper's link to it.
+- Tested again [user]: placing and moving looked right. Undoing a move brought the old heart back with a second set of
+  rings and Arches over it: the moved heart's objects stayed when undo took its tiles away. Now a heart's objects are cleared
+  with the game's own room clear (0x4E6BC0, fastcall (room)) before its tiles go, in a move and in an undo or redo that
+  takes a heart's record away. Tested [user]: placing, moving, undo and redo each leave one whole heart.

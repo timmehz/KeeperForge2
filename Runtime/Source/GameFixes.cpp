@@ -5,6 +5,7 @@
 #include "LevelEditor.h"
 #include "Logger.h"
 #include "Memory.h"
+#include "RoomRegistry.h"
 #include "SessionOptions.h"
 #include <algorithm>
 #include <charconv>
@@ -256,6 +257,17 @@ namespace KeeperForge2 {
 		// the -y side none, whichever way the target faced. The angle is now taken from the target's facing (+0xF4, turned
 		// with the same angle function by 0x4B2C10): 0 when the target faces the attacker, the bonus only from behind.
 		std::uintptr_t backstabResume = 0;
+		// Ported from Flame: disable_bonus_damage (as the session option melee-bonus-damage: off).
+		std::uintptr_t meleeBonusJump = 0;
+		bool meleeBonusUsable = false;
+		bool meleeBonusOff = false;
+		void ApplyMeleeBonus() {
+			const bool off = SessionOptions::Get(SessionOption::NoMeleeBonusDamage);
+			if (!meleeBonusUsable || off == meleeBonusOff) return;
+			Memory::Patch(meleeBonusJump, { static_cast<std::uint8_t>(off ? 0xEB : 0x7E) });
+			meleeBonusOff = off;
+			Logger::Debug(off ? "Game fixes: melee hits get no bonus damage (melee-bonus-damage off)." : "Game fixes: melee bonus damage is on again.");
+		}
 		__declspec(naked) void BackstabAngleStub() {
 			__asm {
 				add esp, 8
@@ -306,9 +318,92 @@ namespace KeeperForge2 {
 		RemoveTileFn originalRemoveTile = nullptr;
 		constexpr std::int8_t SaleRoomsLeft = 3;
 		bool roomLimitLogged = false;
+
+		// ---- room_limit (ported from Flame: override_max_room_count): rooms a player may have, 96 to 252 (the player's
+		// count is a byte, and a sale may go 3 past the limit). Everyone in a game uses the host's: it travels in byte 4 of
+		// the lobby's creature list row 5 (hero rows use bytes 2 and 3 there, ModCheck rows 1 to 4, co-op rows 0 to 2).
+		constexpr std::uint32_t GameRoomLimit = 96;
+		constexpr std::uint32_t MaxRoomLimit = 252;
+		constexpr std::uint32_t DefaultRoomLimit = 100;
+		constexpr std::uint32_t RoomsPerLimit = 7;
+		constexpr std::uint32_t RoomSize = 0xA9;
+		constexpr std::uint32_t RoomLimitRow = 5;
+		constexpr std::size_t RoomLimitByte = Game::CreatureListFreeByte + 2;
+		std::uint32_t localRoomLimit = GameRoomLimit;
+		std::uint32_t sessionRoomLimit = 0;
+		// The limit the world's room array was made for.
+		std::uint32_t roomLimit = GameRoomLimit;
+		std::uint8_t* RoomLimitCell(const std::uint8_t* frontEnd) {
+			if (Memory::Read<std::uint32_t>(reinterpret_cast<std::uintptr_t>(frontEnd) + Game::Offset::LobbyCreatureCount) <= RoomLimitRow) return nullptr;
+			auto* rows = *reinterpret_cast<std::uint8_t* const*>(frontEnd + Game::Offset::LobbyCreatureList);
+			return rows != nullptr ? rows + RoomLimitRow * Game::CreatureListEntrySize + RoomLimitByte : nullptr;
+		}
+		void WriteRoomLimit(std::uint8_t* frontEnd) {
+			if (auto* cell = RoomLimitCell(frontEnd)) *cell = static_cast<std::uint8_t>(localRoomLimit);
+		}
+		void ReadRoomLimit(const std::uint8_t* frontEnd) {
+			const auto* cell = RoomLimitCell(frontEnd);
+			// 0: a host without room_limit (an older KeeperForge2), which plays with the game's 96.
+			sessionRoomLimit = cell != nullptr && *cell >= GameRoomLimit && *cell <= MaxRoomLimit ? *cell : GameRoomLimit;
+		}
+		std::uint32_t WantedRoomLimit() { return SessionOptions::UsesSessionValues() ? (sessionRoomLimit != 0 ? sessionRoomLimit : GameRoomLimit) : localRoomLimit; }
+		using RoomsCreateFn = std::int32_t(__fastcall*)(std::uint8_t* rooms, void* unused, void* world);
+		RoomsCreateFn originalRoomsCreate = nullptr;
+		void PatchRoomArray(std::uint32_t limit) {
+			const std::uint32_t count = limit * RoomsPerLimit;
+			Memory::Write<std::uint32_t>(Game::Resolve(Game::Address::RoomsAllocSize), count * RoomSize + 4);
+			Memory::Write<std::uint32_t>(Game::Resolve(Game::Address::RoomsConstructCount), count);
+			Memory::Write<std::uint32_t>(Game::Resolve(Game::Address::RoomsStoredCount), count);
+			Memory::Write<std::uint32_t>(Game::Resolve(Game::Address::RoomsSetupEnd), count * RoomSize);
+			Memory::Write<std::uint32_t>(Game::Resolve(Game::Address::RoomsResetEnd), count * RoomSize);
+			Memory::Write<std::uint32_t>(Game::Resolve(Game::Address::RoomsMakeLimit), count);
+		}
+		// Each new world's room array is made for the limit this game uses.
+		std::int32_t __fastcall RoomsCreateDetour(std::uint8_t* rooms, void* unused, void* world) {
+			const std::uint32_t wanted = WantedRoomLimit();
+			if (wanted != roomLimit) {
+				PatchRoomArray(wanted);
+				Logger::Info("Game fixes: room limit " + std::to_string(wanted) + " rooms a player (" + std::to_string(wanted * RoomsPerLimit) + " in the world).");
+				roomLimit = wanted;
+			}
+			return originalRoomsCreate(rooms, unused, world);
+		}
+		// The game passes its own "96 - count" as a byte; the player's count comes back from it (0 to 255).
+		std::uint32_t RoomCount(std::uint32_t roomsLeft) { return (GameRoomLimit - (roomsLeft & 0xFFu)) & 0xFFu; }
+		void InstallRoomLimitOption(bool callsHooked) {
+			const std::string setting = Config::GetString("room_limit", "100");
+			std::uint32_t value = 0;
+			const auto [end, error] = std::from_chars(setting.data(), setting.data() + setting.size(), value);
+			if (error != std::errc{} || end != setting.data() + setting.size() || value < GameRoomLimit || value > MaxRoomLimit) {
+				Logger::Warning("Game fixes: room_limit \"" + setting + "\" is not a number from 96 to 252; using 100.");
+				value = DefaultRoomLimit;
+			}
+			localRoomLimit = value;
+			auto immediate = [](std::uintptr_t address, std::uint32_t expected) { return Memory::Read<std::uint32_t>(Game::Resolve(address)) == expected; };
+			const std::uint32_t count = GameRoomLimit * RoomsPerLimit;
+			const bool codeMatches = immediate(Game::Address::RoomsAllocSize, count * RoomSize + 4) && immediate(Game::Address::RoomsConstructCount, count)
+				&& immediate(Game::Address::RoomsStoredCount, count) && immediate(Game::Address::RoomsSetupEnd, count * RoomSize)
+				&& immediate(Game::Address::RoomsResetEnd, count * RoomSize) && immediate(Game::Address::RoomsMakeLimit, count);
+			const bool hooked = callsHooked && codeMatches
+				// "push -1; push 0x64CE5B; mov eax, fs:[0]"
+				&& Hook(Game::Resolve(Game::Address::RoomsCreate), { 0x6A, 0xFF, 0x68, 0x5B, 0xCE, 0x64, 0x00, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00 },
+					reinterpret_cast<void*>(&RoomsCreateDetour), reinterpret_cast<void**>(&originalRoomsCreate));
+			Report("room_limit option", hooked);
+			if (!hooked) {
+				localRoomLimit = GameRoomLimit;
+				return;
+			}
+			SessionOptions::OnLobbyWrite(&WriteRoomLimit);
+			SessionOptions::OnLobbyRead(&ReadRoomLimit);
+			if (localRoomLimit != GameRoomLimit) Logger::Info("Game fixes: room_limit " + std::to_string(localRoomLimit) + " (the host's in multiplayer).");
+		}
+
 		std::int32_t __fastcall AddTileDetour(std::uint8_t* rooms, void* unused, std::int32_t x, std::int32_t y, std::uint32_t type,
 			std::uint32_t player, std::uint32_t roomsLeft, std::int8_t* made, std::uint32_t orientation) {
-			if (static_cast<std::int8_t>(roomsLeft) < 0) roomsLeft &= ~0xFFu;
+			// Over the limit (a sale can split past it), none left instead of the game's wrap to a large number. At most
+			// 127, as the game only ever passed 0 to 96 (whether it reads the byte signed is not known).
+			const std::uint32_t count = RoomCount(roomsLeft);
+			roomsLeft = (roomsLeft & ~0xFFu) | std::min<std::uint32_t>(count < roomLimit ? roomLimit - count : 0, 0x7F);
 			if (static_cast<std::uint8_t>(type) == Game::Room::Wooden_Bridge) {
 				auto* world = *reinterpret_cast<std::uint8_t**>(rooms + 6);
 				if (world != nullptr) {
@@ -320,7 +415,10 @@ namespace KeeperForge2 {
 			return originalAddTile(rooms, unused, x, y, type, player, roomsLeft, made, orientation);
 		}
 		std::int32_t __fastcall RemoveTileDetour(std::uint8_t* rooms, void* unused, std::int32_t x, std::int32_t y, std::uint32_t roomsLeft, std::int8_t* made) {
-			if (static_cast<std::int8_t>(roomsLeft) < SaleRoomsLeft) {
+			const std::uint32_t count = RoomCount(roomsLeft);
+			const std::int32_t left = static_cast<std::int32_t>(roomLimit) - static_cast<std::int32_t>(count);
+			roomsLeft = (roomsLeft & ~0xFFu) | static_cast<std::uint8_t>(std::clamp(left, 0, 0x7F));
+			if (left < SaleRoomsLeft) {
 				if (!roomLimitLogged) {
 					roomLimitLogged = true;
 					Logger::Debug("Game fixes: a room tile was sold near the room limit; its room may split past the limit (first time).");
@@ -469,6 +567,15 @@ namespace KeeperForge2 {
 		}
 		PictureRecord* __cdecl LoadPngDetour(const char* name) {
 			PictureRecord* picture = originalLoadPng(name);
+			// A texture handle keeps its width and height in one byte each (+ 0x40, + 0x41): a picture of 256 pixels or more
+			// came out as size 0 and was then painted whole into a surface made for that size, overrunning the memory
+			// around it (a mod's 256 pixel PNG crashed the game later, when that memory was freed) [verified in game].
+			if (picture != nullptr && (picture->width > 255 || picture->height > 255)) {
+				Logger::Warning(std::string("Game fixes: the picture \"") + (name != nullptr ? name : "") + "\" is "
+					+ std::to_string(picture->width) + "x" + std::to_string(picture->height)
+					+ "; the game takes at most 255 pixels a side (128 for a square texture), so a placeholder is shown.");
+				return &placeholderPicture;
+			}
 			if (picture != nullptr) return picture;
 			Logger::Warning(std::string("Game fixes: the picture \"") + (name != nullptr ? name : "") + "\" is missing; a placeholder is shown.");
 			return &placeholderPicture;
@@ -974,7 +1081,7 @@ namespace KeeperForge2 {
 			room[Game::Offset::RoomLastTile + 1] = tiles.back().second;
 		}
 		void __fastcall PlaceObjectsDetour(std::uint8_t* rooms, void* unused, std::uint8_t* room) {
-			if (rooms != nullptr && room != nullptr && PlacesByChain(room[Game::Offset::RoomType])) PutChainInRowOrder(rooms, room);
+			if (rooms != nullptr && room != nullptr && PlacesByChain(RoomRegistry::BehavesAs(room[Game::Offset::RoomType]))) PutChainInRowOrder(rooms, room);
 			originalPlaceObjects(rooms, unused, room);
 		}
 
@@ -1010,7 +1117,7 @@ namespace KeeperForge2 {
 			if (roomTag == 0) return false;
 			if ((*reinterpret_cast<const std::uint16_t*>(tile + Game::Offset::TileOwner) & Game::TagMask) != owner) return false;
 			const auto* room = reinterpret_cast<std::uint8_t* const*>(thingTable)[roomTag];
-			return room != nullptr && room[Game::Offset::RoomType] == Game::Room::Hatchery;
+			return room != nullptr && RoomRegistry::BehavesAs(room[Game::Offset::RoomType]) == Game::Room::Hatchery;
 		}
 		void KeepEggInHatchery(std::uint8_t* egg) {
 			auto* world = Memory::Read<std::uint8_t*>(Game::Resolve(Game::Address::WorldPointer));
@@ -1135,6 +1242,75 @@ namespace KeeperForge2 {
 			return result;
 		}
 
+		// ---- Crash drawing the thing lit up under the hand when it is gone: a level loaded while another runs (the level editor's
+		// Test, a restart) kept the last one's tag for a frame, by then an empty place or a creature without a picture yet. Such a
+		// tag counts as none. Only drawing.
+		bool __cdecl LitThingDrawable(std::uint32_t tag) {
+			if (tag == 0 || *reinterpret_cast<const std::uint8_t*>(Game::Resolve(Game::Address::ThingInUse) + tag) == 0) return false;
+			const auto* thing = reinterpret_cast<const std::uint8_t* const*>(Game::Resolve(Game::Address::ThingTable))[tag];
+			return thing != nullptr && *reinterpret_cast<const std::uint32_t*>(thing + Game::Offset::ThingPicture) != 0;
+		}
+		// In place of the two instructions at DrawLitThing. The second one's [esp + 0x9C], past this call's return address.
+		__declspec(naked) void LitThingStub() {
+			__asm {
+				mov bx, word ptr [esi + 0x34]
+				pushad
+				movzx eax, bx
+				push eax
+				call LitThingDrawable
+				add esp, 4
+				test al, al
+				popad
+				jnz drawable
+				xor ebx, ebx
+			drawable:
+				mov dword ptr [esp + 0xA0], 4
+				ret
+			}
+		}
+		bool FixLitThing() {
+			const auto site = Game::Resolve(Game::Address::DrawLitThing);
+			if (!Memory::Matches(site, { 0x66, 0x8B, 0x5E, 0x34, 0xC7, 0x84, 0x24, 0x9C, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00 })) return false;
+			if (!Memory::WriteCall(site, reinterpret_cast<const void*>(&LitThingStub))) return false;
+			Memory::Patch(site + 5, std::vector<std::uint8_t>(10, 0x90));
+			return true;
+		}
+
+		// ---- The Warlock's bed never lit up (aimed at while possessing the Warlock). The game draws a lit thing's highlight as a second
+		// pass over its mesh, but leaves out parts with a see-through material unless told otherwise, which it is only for one door and
+		// one trap type. The Warlock's chair is the one bed made of such parts alone, so nothing was left to light. Only drawing.
+		const std::uint32_t* litThingLook = nullptr;
+		bool __cdecl LightsSeeThroughParts(const std::uint8_t* thing) {
+			return *reinterpret_cast<const std::int32_t*>(thing + Game::Offset::ThingKind) == Game::Offset::ObjectsList
+				&& thing[Game::Offset::ObjectType] == Game::ObjectWarlockBed;
+		}
+		// In place of the instruction at DrawLitThingLook.
+		__declspec(naked) void LitThingLookStub() {
+			__asm {
+				push ecx
+				push edx
+				push edi
+				call LightsSeeThroughParts
+				add esp, 4
+				pop edx
+				pop ecx
+				test al, al
+				jz asBefore
+				mov ecx, 1
+			asBefore:
+				mov eax, litThingLook
+				mov eax, dword ptr [eax]
+				ret
+			}
+		}
+		bool FixWarlockBedHighlight() {
+			const auto site = Game::Resolve(Game::Address::DrawLitThingLook);
+			// mov eax, [look]; add edi, 0x44; push ecx; push ebp; push eax; mov ecx, edi [verified in the assembly at 0x43BF1F].
+			if (!Memory::Matches(site, { 0xA1 }) || !Memory::Matches(site + 5, { 0x83, 0xC7, 0x44, 0x51, 0x55, 0x50, 0x8B, 0xCF })) return false;
+			litThingLook = Memory::Read<const std::uint32_t*>(site + 1);
+			return Memory::WriteCall(site, reinterpret_cast<const void*>(&LitThingLookStub));
+		}
+
 		// ---- Videos frozen after switching away: while a video plays, the game swapped it between playing and paused on
 		// every focus event, whichever way the focus went. One switch away and back sends three of each (WM_NCACTIVATE,
 		// WM_ACTIVATE, WM_ACTIVATEAPP), but not always (minimizing and restoring, clicking back in), and background running
@@ -1244,6 +1420,12 @@ namespace KeeperForge2 {
 		backstabResume = Game::Resolve(Game::Address::BackstabAngleResume);
 		Report("backstab angle (target's facing)", Memory::Matches(backstab, { 0x25, 0xFF, 0xFF, 0x00, 0x00, 0x83, 0xC4, 0x08, 0x25, 0xFF, 0x07, 0x00, 0x00 })
 			&& Memory::WriteJump(backstab, reinterpret_cast<const void*>(&BackstabAngleStub), 8));
+		// melee-bonus-damage off (Flame's disable_bonus_damage): the bonus test's jle becomes jmp, set at each level start
+		// from the session's value.
+		meleeBonusJump = Game::Resolve(Game::Address::MeleeBonusTest) + 3;
+		meleeBonusUsable = Memory::Matches(meleeBonusJump - 3, { 0x83, 0xF8, 0x0F, 0x7E, 0x18 });
+		if (meleeBonusUsable) SessionOptions::OnLevelStart(&ApplyMeleeBonus);
+		Report("melee-bonus-damage option", meleeBonusUsable);
 
 		thingTable = Game::Resolve(Game::Address::ThingTable);
 		burnReset = Game::Resolve(Game::Address::TileSetBurnLevel);
@@ -1267,9 +1449,10 @@ namespace KeeperForge2 {
 		const bool bridge = callsMatch && Memory::Matches(attachBurn, burnPattern)
 			&& Memory::WriteJump(attachBurn, reinterpret_cast<const void*>(&AttachBurnStub), 9);
 		Report("wooden bridge burning", bridge);
-		const bool roomLimit = callsMatch && Memory::WriteCall(buildCall, reinterpret_cast<const void*>(&AddTileDetour))
+		const bool roomLimitCalls = callsMatch && Memory::WriteCall(buildCall, reinterpret_cast<const void*>(&AddTileDetour))
 			&& Memory::WriteCall(sellCall, reinterpret_cast<const void*>(&RemoveTileDetour));
-		Report("room limit (selling near the limit)", roomLimit);
+		Report("room limit (selling near the limit)", roomLimitCalls);
+		InstallRoomLimitOption(roomLimitCalls);
 
 		const auto dropCall = Game::Resolve(Game::Address::DropActionDropCall);
 		const auto dropAt = Game::Resolve(Game::Address::PlayerDropAt);
@@ -1471,6 +1654,8 @@ namespace KeeperForge2 {
 		Report("chickens walking out of the Hatchery", thingTable != 0
 			&& Hook(Game::Resolve(Game::Address::ObjectTurn), { 0x83, 0xEC, 0x10, 0x53, 0x56, 0x8B, 0xF1, 0x57, 0x8B, 0x06 },
 				reinterpret_cast<void*>(&ObjectTurnDetour), reinterpret_cast<void**>(&originalObjectTurn)));
+		Report("crash at a lit up thing that is gone", FixLitThing());
+		Report("the Warlock's bed not lit up", FixWarlockBedHighlight());
 		// mov eax, [esp+4]; sub eax, 0 (then its jz, not moved) [verified in the assembly at 0x53C2E0].
 		Report("videos frozen after switching away", Hook(Game::Resolve(Game::Address::VideoFocusHandler), { 0x8B, 0x44, 0x24, 0x04, 0x83, 0xE8, 0x00 },
 			reinterpret_cast<void*>(&VideoFocusDetour), reinterpret_cast<void**>(&originalVideoFocus)));

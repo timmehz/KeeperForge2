@@ -36,6 +36,16 @@ Add Computer Player handler (0x545FC0), which fills the first empty slot.
   removes keepers whose slot is empty. Its check at 0x50CB97
   (`cmp al,3; jb; jbe`) skips player 3 (keeper 1), because the original
   lobby always puts the human there. [verified]
+- Loading a saved game runs world setup too [verified in the export]: the load (0x50E920) sets world + 0x7239's
+  0x80 and 0x40 for its run, and world setup skips the lobby's room, creature and spell lists when 0x80 is set
+  (in 0x50C800), but not the AI hand-out above: every keeper still gets the AI list's type (0x50CB80 on,
+  in play modes 2 and 3). The list is whatever the last lobby wrote, or all 0 (AI type 0) when no lobby was opened
+  since the game started. The game's own check kept keeper 1 out of it, so a player on keeper 1 kept their keeper.
+  Swap Keeper had let keeper 1 through always, so after loading a save the player's own keeper got a computer player
+  that built in their dungeon [user]. Now (2026-12-01) [written; not built or tested]: on a load (0x80 set when world
+  setup starts) the game's check is put back (keeper 1 skipped), and outside multiplayer the AI list's slot of the
+  player the save says is controlled (world + 0x7243, matched by tag in the player list) is set to 0xFF (human), for a
+  save made after swapping to another keeper. Games started from the lobby let keeper 1 through as before.
 - When a player is created with the number at 0x75AD53, the game remembers
   it as the local player (it stores its id and start position in the world;
   around 0x51F1C5). [verified]

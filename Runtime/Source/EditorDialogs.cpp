@@ -2,6 +2,7 @@
 #include "Config.h"
 #include "LevelFiles.h"
 #include "Logger.h"
+#include "ModTexts.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -499,7 +500,8 @@ namespace KeeperForge2::EditorDialogs {
 		}
 		std::wstring CreatureName(std::size_t index) {
 			const auto name = RecordText(state.data.records[index], Offset::Name, Offset::NameLength);
-			return name.empty() ? L"(" + std::to_wstring(index + 1) + L")" : Widen(name);
+			// As the game's own texts call it with mods; renaming starts from the record's own.
+			return name.empty() ? L"(" + std::to_wstring(index + 1) + L")" : Widen(ModTexts::Reworded(name));
 		}
 		// Plain printable characters only, as the game's files hold single bytes.
 		std::optional<std::string> PlainText(const std::wstring& text) {
@@ -1406,7 +1408,7 @@ namespace KeeperForge2::EditorDialogs {
 		// ---- Rename, Add Type, Delete Type.
 		void Rename() {
 			if (!ReadRecord()) return;
-			OpenPrompt(L"Rename Creature Type", L"New name for " + CreatureName(state.type - 1u) + L":", CreatureName(state.type - 1u), static_cast<int>(Offset::NameLength - 1),
+			OpenPrompt(L"Rename Creature Type", L"New name for " + CreatureName(state.type - 1u) + L":", Widen(RecordText(Record(), Offset::Name, Offset::NameLength)), static_cast<int>(Offset::NameLength - 1),
 				[](const std::wstring& text) {
 					const auto name = TypeName(text);
 					if (!name) return false;

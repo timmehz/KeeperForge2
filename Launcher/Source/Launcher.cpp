@@ -3,6 +3,7 @@
 #include "GameFiles.h"
 #include "PEUtils.h"
 #include "Logger.h"
+#include "Paths.h"
 #include "StringUtils.h"
 #include <TlHelp32.h>
 #include <cstddef>
@@ -18,22 +19,102 @@
 namespace fs = std::filesystem;
 namespace KeeperForge2 {
     HANDLE Launcher::jobHandle = nullptr;
+    namespace {
+        bool SteamProcessRunning() {
+            const HANDLE processes = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (processes == INVALID_HANDLE_VALUE) return false;
+            bool running = false;
+            PROCESSENTRY32W process{};
+            process.dwSize = sizeof(process);
+            for (BOOL more = Process32FirstW(processes, &process); more && !running; more = Process32NextW(processes, &process)) {
+                running = _wcsicmp(process.szExeFile, L"steam.exe") == 0;
+            }
+            CloseHandle(processes);
+            return running;
+        }
+        // Steam keeps where it is and whether it is running in the current user's registry (HKCU\Software\Valve\Steam):
+        // SteamExe is steam.exe's full path, and ActiveProcess\ActiveUser is the signed-in account (0 until Steam has
+        // started and signed in). Older installs give only the folder, in HKLM (32-bit view) InstallPath.
+        std::wstring RegistryString(HKEY root, const wchar_t* key, const wchar_t* value, REGSAM view = 0) {
+            wchar_t text[MAX_PATH * 2]{};
+            DWORD size = sizeof(text) - sizeof(wchar_t);
+            if (RegGetValueW(root, key, value, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | view, nullptr, text, &size) != ERROR_SUCCESS) return {};
+            return text;
+        }
+        DWORD RegistryNumber(HKEY root, const wchar_t* key, const wchar_t* value) {
+            DWORD number = 0;
+            DWORD size = sizeof(number);
+            if (RegGetValueW(root, key, value, RRF_RT_REG_DWORD, nullptr, &number, &size) != ERROR_SUCCESS) return 0;
+            return number;
+        }
+        // Steam writes SteamExe with forward slashes ("c:/program files (x86)/steam/steam.exe"); Windows Explorer does not
+        // take that form (it opened the Documents folder instead [tested]), so the path is made Windows' own, absolute,
+        // with backslashes.
+        fs::path WindowsPath(const fs::path& path) {
+            std::error_code error;
+            fs::path full = fs::absolute(path, error);
+            if (error) full = path;
+            return full.lexically_normal().make_preferred();
+        }
+        fs::path SteamExecutable() {
+            std::error_code error;
+            const std::wstring exe = RegistryString(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamExe");
+            if (!exe.empty() && fs::is_regular_file(exe, error)) return WindowsPath(exe);
+            const std::wstring folder = RegistryString(HKEY_LOCAL_MACHINE, L"Software\\Valve\\Steam", L"InstallPath", RRF_SUBKEY_WOW6432KEY);
+            if (!folder.empty() && fs::is_regular_file(fs::path(folder) / "steam.exe", error)) return WindowsPath(fs::path(folder) / "steam.exe");
+            return {};
+        }
+        bool SteamSignedIn() {
+            return RegistryNumber(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"ActiveUser") != 0 && SteamProcessRunning();
+        }
+        // The launcher runs as administrator (the game needs it), and what it starts would too. Windows Explorer starts
+        // the file as the signed-in user instead, as a double click would, so Steam runs as it normally does.
+        bool StartAsUser(const fs::path& file) {
+            wchar_t windows[MAX_PATH]{};
+            if (GetWindowsDirectoryW(windows, MAX_PATH) == 0) return false;
+            const fs::path explorer = fs::path(windows) / "explorer.exe";
+            std::wstring commandLine = L"\"" + explorer.wstring() + L"\" \"" + file.wstring() + L"\"";
+            STARTUPINFOW startup{};
+            startup.cb = sizeof(startup);
+            PROCESS_INFORMATION started{};
+            if (!CreateProcessW(explorer.c_str(), commandLine.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &started)) return false;
+            CloseHandle(started.hThread);
+            CloseHandle(started.hProcess);
+            return true;
+        }
+    }
     void Launcher::CheckSteamRunning() {
         if (StringUtils::ToLower(Config::GetString("steam_multiplayer", "on")) == "off") { return; }
-        const HANDLE processes = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        // If Windows cannot list the processes, the game's own start of Steam still reports a problem in its log.
-        if (processes == INVALID_HANDLE_VALUE) {
-            Logger::Warning("Could not check whether Steam is running.");
-            return;
+        std::error_code error;
+        const bool steamApi = fs::is_regular_file("steam_api.dll", error) || fs::is_regular_file(Paths::Root() / "steam_api.dll", error);
+        if (!steamApi) { return; }
+        if (SteamSignedIn()) { return; }
+        if (!SteamProcessRunning()) {
+            const fs::path steam = SteamExecutable();
+            if (steam.empty()) { Logger::Error("Steam MUST be open in order to use steam_multiplayer in config.yml, and Steam's own registry entry\n(where Steam is installed) was not found.\nOpen Steam and start again, or set steam_multiplayer to off in KeeperForge2\\config.yml."); }
+            Logger::Info("Steam is not running: starting " + steam.string() + ".");
+            if (!StartAsUser(steam)) { Logger::Error("Could not start Steam (" + steam.string() + ", error " + std::to_string(GetLastError()) + ").\nOpen Steam and start again, or set steam_multiplayer to off in KeeperForge2\\config.yml."); }
         }
-        bool running = false;
-        PROCESSENTRY32W process{};
-        process.dwSize = sizeof(process);
-        for (BOOL more = Process32FirstW(processes, &process); more && !running; more = Process32NextW(processes, &process)) {
-            running = _wcsicmp(process.szExeFile, L"steam.exe") == 0;
+        // Until Steam has signed in (ActiveUser set), at most steam_start_wait seconds.
+        int waitSeconds = 60;
+        try { waitSeconds = std::stoi(Config::GetString("steam_start_wait", "60")); } catch (...) { waitSeconds = 60; }
+        Logger::Info("Waiting for Steam to finish starting (at most " + std::to_string(waitSeconds) + " seconds)...");
+        const ULONGLONG until = GetTickCount64() + static_cast<ULONGLONG>(waitSeconds) * 1000;
+        ULONGLONG nextNote = GetTickCount64() + 10000;
+        while (GetTickCount64() < until) {
+            if (SteamSignedIn()) {
+                // A moment more for Steam to finish what it does after signing in, before the game asks for it.
+                Sleep(2000);
+                Logger::Info("Steam is ready.");
+                return;
+            }
+            if (GetTickCount64() >= nextNote) {
+                nextNote += 10000;
+                Logger::Info("Still waiting for Steam...");
+            }
+            Sleep(500);
         }
-        CloseHandle(processes);
-        if (!running) { Logger::Error("Steam MUST be open in order to use steam_multiplayer in config.yml.\nOpen Steam and start again, or set steam_multiplayer to off in KeeperForge2\\config.yml."); }
+        Logger::Warning("Steam did not finish starting within " + std::to_string(waitSeconds) + " seconds (steam_start_wait); starting the game anyway.\nOnline play needs Steam signed in.");
     }
     bool Launcher::FindGame(fs::path& gamePath) {
         const fs::path gameDirectory = fs::current_path();

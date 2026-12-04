@@ -20,5 +20,8 @@ namespace KeeperForge2 {
 			// before CoopCampaign's: at the start of every portal's choice, and at each level start.
 			static void BeforePortalChoice(std::uint8_t* room);
 			static void OnLevelStart();
+			// Before every world tick (every machine, the same turn): creature types with no bed (the royals, Jack) never
+			// get tired, as they could never sleep.
+			static void BeforeWorldTick(std::uint8_t* world);
 	};
 }
