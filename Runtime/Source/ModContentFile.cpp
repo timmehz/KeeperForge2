@@ -33,6 +33,7 @@ namespace fs = std::filesystem;
 //   creature.<Name>.spell.<1 to 3>: <spell> at <level>, or none   in place of one of its own three
 //   creature.<Name>.special.<1 or 2>: <ability>, <spell> at <level>, or none   its special ability on key 5 or 6
 //   creature.<Name>.set.<offset>: <hex bytes>        bytes of its record (Creatures.kwd layout, docs/game/creature-types.md)
+//   creature.<Name>.transform: <creature> at <level>  it becomes that creature at that level (docs/game/creature-transform.md)
 //   spell, shot, effect or element .<Name>.copy: <name or number>   a new creature spell, shot, effect or effect element
 //   <the same>.<Name>.<field>: <value>               one of its fields (RecordFields below)
 //   <the same>.<Name>.set.<offset>: <hex bytes>      bytes of its record (docs/game/effects.md)
@@ -372,7 +373,7 @@ namespace KeeperForge2 {
 				}
 			}
 			// The whole-word fields: copy, for rooms name, description and cost, for creatures their spells and special abilities.
-			for (const char* word : { "copy", "name", "description", "cost", "spells", "spell-choice", "spell.1", "spell.2", "spell.3", "special.1", "special.2" }) {
+			for (const char* word : { "copy", "name", "description", "cost", "spells", "spell-choice", "spell.1", "spell.2", "spell.3", "special.1", "special.2", "transform" }) {
 				const std::string ending = std::string(".") + word;
 				if (nameEnd == std::string::npos && lowerKey.ends_with(ending)) {
 					nameEnd = lowerKey.size() - ending.size();
@@ -380,7 +381,7 @@ namespace KeeperForge2 {
 				}
 			}
 			if (nameEnd == std::string::npos || nameEnd <= firstDot + 1) {
-				warn("no copy, name, description, cost, spells, spell-choice, spell.1 to 3, special.1 or 2, resource, set or terrain.set after the name");
+				warn("no copy, name, description, cost, spells, spell-choice, spell.1 to 3, special.1 or 2, transform, resource, set or terrain.set after the name");
 				continue;
 			}
 			const std::string name = key.substr(firstDot + 1, nameEnd - firstDot - 1);
@@ -401,6 +402,27 @@ namespace KeeperForge2 {
 					else if (content.Creatures().Find(name.c_str()) != nullptr) warn("a creature called " + name + " was added already");
 					else if (content.Creatures().AddCopy(from, name.c_str()) != nullptr) ++made;
 				}
+				continue;
+			}
+			// What it becomes at a level: for the game's own creatures too.
+			if (field == "transform") {
+				const auto type = kind == "creature" ? CreatureRegistry::TypeByName(name) : std::uint8_t{ 0 };
+				if (type == 0) {
+					warn(kind == "creature" ? "no creature called " + name : "transform is for creatures");
+					continue;
+				}
+				const auto at = StringUtils::ToLower(value).rfind(" at ");
+				const auto level = at == std::string::npos ? std::optional<std::size_t>{} : ParseOffset(Trim(std::string_view(value).substr(at + 4)));
+				const auto into = at == std::string::npos ? std::uint8_t{ 0 } : CreatureRegistry::TypeByName(Trim(std::string_view(value).substr(0, at)));
+				if (!level || *level < 1 || *level > 10) {
+					warn("transform is <creature> at <level>, the level 1 to 10");
+					continue;
+				}
+				if (into == 0) {
+					warn("no creature called " + Trim(std::string_view(value).substr(0, at)));
+					continue;
+				}
+				if (content.Creatures().SetTransformation(type, static_cast<std::uint8_t>(*level), into)) ++changes;
 				continue;
 			}
 			// Spells: for the game's own creatures too.

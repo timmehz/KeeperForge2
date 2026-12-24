@@ -33,6 +33,8 @@ and the patch is skipped instead of corrupting code.
 | ThingLookAdvance | 0x4B3AD0 | fastcall (thing + 0x44): the animation's next frame | [verified] |
 | TextureHandleLoad | 0x590EC0 | fastcall (handle): loads a texture handle's surface when it has none (named "<name>MM<handle + 0x3C & 7>" in the cache); hooked by ModTextures to know which texture a surface is | [verified] |
 | EngineSurfacePaint | 0x590450 | thiscall (destination; source, x, y) ret 0xC: a surface's pixels into another, the texture cache's placing (0x5941B0) included; hooked by ModTextures (KeeperColors' recolor, mods' IModTextures) | [verified] |
+| TextureDecoderFormat / TextureDecode / TextureDecoderReady | 0x5B2450 / 0x5B26F0 / 0x7982E4 | the texture decoder: output channel masks, cdecl (r, g, b, a); a texture decoded, cdecl (bytes, pixels, pitch, width, height), 8x8 blocks, the game's thread only; nonzero once set up. Used by TexturePrepass | [verified] |
+| TextureFileNameCount / TextureFilePath / TexturePageFormat | 0x79290C / 0x7920DC / 0x792D98 | the texture file's name count (names list + 0x400); a pointer to the file's path; the texture pages' pixel format (+ 8 bytes a pixel, + 0x1C masks) | [verified] |
 | TextureBufferAlloc | 0x5905D8 | inside 0x590580: the engine heap allocation of a texture buffer (width * height * bytes per texel), row size in EDI; padded by one row because the bump-map maker 0x591820 writes one row past it | [verified] |
 | EngineBumpFlags | 0x764BB8 | the engine's flags: 0x10 bump du/dv in use, 0x20 with luminance | [verified] |
 | LiquidSurfaceCreate | 0x5873A0 | thiscall: makes a liquid surface (args 4 texture, 5 bump map, 6 environment map, 7 flags, 8 opacity) | [verified] |
@@ -118,6 +120,8 @@ and the patch is skipped instead of corrupting code.
 | PortalMercenaryFlag | 0x4DCC4F | `push 1; xor al,1; mov ecx,esi` (6 bytes) before 0x48E0D0 (IsMercenary); resumes 0x4DCC55 | [verified] |
 | WorkerTopUpCount | 0x4BB479 | heart top-up reads the Imp count; resumes at 0x4BB47E | [verified] |
 | WorldSetup | 0x50C800 | level start world setup, thiscall (world) | [verified] |
+| WorldLoadLevel | 0x50E620 | loads a level by name, thiscall (world, narrow name) ret 4; reads the .kwd and its files (0x51DE10); before world setup | [verified] |
+| SoundSystem | 0x75B468 | the sound system object's pointer: + 0x1C category lookup, + 0x20 play at a position (IModApi::PlaySound) | [verified] |
 | LobbyWriteOptions / LobbyReadOptions | 0x549D10 / 0x549F60 | lobby options packed into front end +0x6026..+0x6029, thiscall (front end) | [verified] |
 | DefineKeysModifierColumn / DefineKeysKeyColumn | 0x42ACDD / 0x42AD40 | "push 200" and "push 300", the in-game Define Keys list's column pixels | [verified] |
 | LobbyPlayerMemory | 0x543820 | this machine's memory in MB for the lobby's Ram column | [verified] |
@@ -163,6 +167,24 @@ and the patch is skipped instead of corrupting code.
 | Startup...Call | 0x5A5FAC, 0x5A5FBC, 0x5A60DB, 0x5A6187, 0x5A6199, 0x5A61D0, 0x5A61F8 | the start-up's calls of command line 0x5A63B0, fonts 0x552F10, window 0x557CB0, speech 0x567F90, network 0x559BE0, Windows check 0x557FB0, components 0x552BE0 (0 = failed) | [verified] |
 | WindowsCheckMajorPush | 0x557FB4 | in the Windows check 0x557FB0: "push 6", the Windows major version the game refuses from (0x557FD0 compares with GetVersionExA) | [verified] |
 | ThreatPickLastTest / ThreatPickOwnedTest | 0x4FE504 / 0x4FE544 | in the threat response 0x4FE0B0: the pick loop's last test (next 0x4FE50D, picked 0x4FE522) and the "is it the keeper's" test (0x48E6A0; owned 0x4FE54C, not 0x4FE914) | [verified] |
+| ThreatPullLastTest / ThreatPullOwnedTest | 0x4FE1B4 / 0x4FE1F1 | the threat response's pull back half: its pick's last test (next 0x4FE1BD, picked 0x4FE1D2) and the "is it the keeper's" test (owned 0x4FE1F9, not 0x4FE2E7) | [verified] |
+| ComputerPlayerTick | 0x500C20 | fastcall (computer player): the computer's tick; only the threat response runs while a response slot is open | [verified] |
+| PlayerManaDrain | 0x4C17A0 | fastcall (player): mana spent each second | [verified] |
+| SpeedStepRange / SpeedSetRange | 0x5127BE / 0x512809 | game speed actions 0x2D and 0x2E: the "4 to 15" range test | [verified] |
+| PlayerManufactureWork | 0x4C3200 | thiscall (player, amount, creature) ret 8: Workshop work (research is 0x4C2DC0) | [verified] |
+| CreatureTypeTortured | 0x4F2300 | thiscall (creature, owner's tag) ret 4: is a creature of its type and owner in the keeper's tortured list | [verified] |
+| WorkBonusTorture / WorkBonusSlap | 0x6F2914 / 0x6F2938 | work bonus globals, two 16 bit values each | [verified] |
+| CreatureSetOwner | 0x48D050 | thiscall (creature, owner's tag) ret 4, creature vtable + 0x24 | [verified] |
+| ComputerTrainPitTest | 0x4FF709 | in the computer's training drop 0x4FF5C0: the last Combat Pit test (pit 0x4FF86B, Training Room 0x4FF70F, next creature 0x4FFA23) | [verified] |
+| TrainingLevelCap | 0x6F28FC | byte: creatures train only below this level | [verified] |
+| PlayerFirstRoomOfType | 0x4C6460 | thiscall (player, room type, room **) ret 8: one of the player's rooms of that type, picked with the game's random numbers | [verified] |
+| ComputerWorkRoomCall | 0x4F9948 | the computer's "no work" answer: the call to 0x4C6460 for a liked job's room | [verified] |
+| RepairTaskKindTest | 0x46680E | wall repair state: "cmp byte [esp+0x1C], 6" before removing its task | [verified] |
+| NextRoomHasCall / NextRoomHasCall2 | 0x4F940C / 0x4F94A6 | the computer's next room choice 0x4F93B0: "does it have one" calls | [verified] |
+| NearestRoomOfType | 0x4C61C0 | thiscall (player, room type, position, room **, flag) ret 0x10: the player's nearest room of that type | [verified] |
+| NeutralHeroPortalCall | 0x4FCC12 | the planner's neutral Hero Portal lookup (ESI the computer player) | [verified] |
+| TrapObstaclePossessTest | 0x4D1447 | steering obstacles 0x4D12B0: "test al, al; jz" taking traps only while possessing | [verified] |
+| CaptureAddTileCall / CaptureAddTileCall2 | 0x452D38 / 0x5195D7 | a captured room tile added to its new owner's room (call 0x4C5C30) | [verified] |
 | CreatureRecordConvert | 0x568E30 | thiscall (type, record) ret 4: a creature list record (0x1549 bytes) into the game's own type; called by the reader at 0x56A41A | [verified] |
 | TitleScreenWait / GameTimeMs | 0x5341D8 / 0x5B5E90 | the title screen's 10 s wait loop (to 0x5341F6, resume 0x5341F7); the game's millisecond clock, cdecl | [verified] |
 | FrontEndWindowList (offset) | + 0x30FCE | the front end's menu window list; per window: id + 0x44, shown flag + 0x48, next + 0x62 (as the lookups 0x5322D0 and 0x52C540 walk it); + 0x6016 is only where the map list was opened from | [verified] |

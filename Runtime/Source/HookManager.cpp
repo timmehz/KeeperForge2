@@ -147,7 +147,9 @@ namespace KeeperForge2 {
 		// The other threads of the game, suspended.
 		class FrozenThreads {
 			public:
-				FrozenThreads() {
+				// freeze false: nothing is suspended (no other thread can be in the bytes being replaced).
+				explicit FrozenThreads(bool freeze = true) {
+					if (!freeze) return;
 					// Their ids first, while nothing is suspended (the list allocates).
 					const DWORD process = GetCurrentProcessId();
 					const DWORD self = GetCurrentThreadId();
@@ -203,6 +205,17 @@ namespace KeeperForge2 {
 			private:
 				std::vector<HANDLE> threads;
 		};
+
+		// HookManager::SetStartingUp: the game's code runs on no other thread yet.
+		bool startingUp = false;
+		bool InGameExe(std::uintptr_t address) {
+			const auto exe = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+			const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(exe);
+			const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(exe + dos->e_lfanew);
+			return address >= exe && address < exe + nt->OptionalHeader.SizeOfImage;
+		}
+		// Whether the other threads must be suspended to change the bytes at target.
+		bool MustFreeze(std::uintptr_t target) { return !(startingUp && InGameExe(target)); }
 
 		bool WriteCode(std::uintptr_t address, const std::uint8_t* bytes, std::size_t size) {
 			DWORD oldProtect = 0;
@@ -263,7 +276,7 @@ namespace KeeperForge2 {
 		Hook* hook = initialized ? Find(target) : nullptr;
 		if (!hook) return false;
 		if (hook->enabled) return true;
-		const FrozenThreads frozen;
+		const FrozenThreads frozen(MustFreeze(target));
 		return SetEnabled(*hook, true, frozen);
 	}
 	bool HookManager::DisableHook(std::uintptr_t target) {
@@ -271,7 +284,7 @@ namespace KeeperForge2 {
 		Hook* hook = initialized ? Find(target) : nullptr;
 		if (!hook) return false;
 		if (!hook->enabled) return true;
-		const FrozenThreads frozen;
+		const FrozenThreads frozen(MustFreeze(target));
 		return SetEnabled(*hook, false, frozen);
 	}
 	bool HookManager::RemoveHook(std::uintptr_t target) {
@@ -279,11 +292,15 @@ namespace KeeperForge2 {
 		Hook* hook = initialized ? Find(target) : nullptr;
 		if (!hook) return false;
 		if (hook->enabled) {
-			const FrozenThreads frozen;
+			const FrozenThreads frozen(MustFreeze(target));
 			if (!SetEnabled(*hook, false, frozen)) return false;
 		}
 		std::erase_if(hooks, [hook](const auto& entry) { return entry.get() == hook; });
 		return true;
+	}
+	void HookManager::SetStartingUp(bool on) {
+		std::lock_guard guard(lock);
+		startingUp = on;
 	}
 	bool HookManager::IsInitialized() {
 		std::lock_guard guard(lock);

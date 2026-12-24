@@ -2,13 +2,17 @@ add_library(KeeperForge2 SHARED)
 target_sources(KeeperForge2 PRIVATE
 	Source/Autosave.cpp
 	Source/BackgroundRunning.cpp
-	Source/Bans.cpp
 	Source/CameraControls.cpp
+	Source/MenuCamera.cpp
+	Source/WorkerPanel.cpp
+	Source/ConfigReload.cpp
 	Source/ConsoleCommands.cpp
 	Source/CpuThreads.cpp
 	Source/CustomCampaign.cpp
 	Source/ColorPicker.cpp
 	Source/KeeperColors.cpp
+	Source/ComputerAllies.cpp
+	Source/ComputerKeepers.cpp
 	Source/PanelKeys.cpp
 	Source/DllMain.cpp
 	Source/EditorDialogs.cpp
@@ -30,11 +34,12 @@ target_sources(KeeperForge2 PRIVATE
 	Source/ModMeshes.cpp
 	Source/ObjectRegistry.cpp
 	Source/TrapRegistry.cpp
+	Source/TexturePrepass.cpp
 	Source/TileTexts.cpp
 	Source/ModPictures.cpp
+	Source/CreatureFlight.cpp
 	Source/CreatureSlide.cpp
 	Source/ModTextures.cpp
-	Source/ModerationCommands.cpp
 	Source/Notices.cpp
 	Source/PacketLog.cpp
 	Source/CombatPitLog.cpp
@@ -44,7 +49,9 @@ target_sources(KeeperForge2 PRIVATE
 	Source/DebugHeap.cpp
 	Source/CreatureCountInput.cpp
 	Source/CreatorName.cpp
+	Source/CreatureBalance.cpp
 	Source/CreatureFixes.cpp
+	Source/CreatureTransform.cpp
 	Source/CreatureRegistry.cpp
 	Source/CreatureSpells.cpp
 	Source/EffectRegistry.cpp
@@ -68,7 +75,6 @@ target_sources(KeeperForge2 PRIVATE
 	Source/Renderer/DirectDrawLayer.cpp
 	Source/RayTracing.cpp
 	Source/Screenshots.cpp
-	Source/SealedFile.cpp
 	Source/SessionOptions.cpp
 	Source/SkirmishSwapKeeper.cpp
 	Source/SoundLog.cpp
@@ -95,10 +101,6 @@ target_sources(KeeperForge2 PRIVATE
 	bcrypt
 	# GPU load for the console's gpu command (Windows' performance counters).
 	pdh
-	# Sealing the saved ranks (ranks.dat) with Windows' data protection.
-	crypt32
-	# The steamid64 command reads Steam's public profile pages.
-	winhttp
 	# Renderers. DirectX 12, the shader compiler and Vulkan are loaded at run time, so the game still starts
 	# where they are missing.
 	d3d11
@@ -125,4 +127,44 @@ target_compile_definitions(KeeperForge2 PRIVATE KEEPERFORGE2_VERSION="${PROJECT_
 target_include_directories(KeeperForge2 PUBLIC
 	Include
 	../Shared/Include
+)
+
+# Build speed: the headers almost every file here includes, compiled once (a precompiled header) instead of in each of
+# the 80-odd files. Windows.h is among them, so the few files that do not include it (by itself or through Memory.h)
+# keep their own includes, away from its macros (min, max and the rest). So do the two that need winsock2.h before
+# Windows.h (which would otherwise bring in the old winsock.h first).
+target_precompile_headers(KeeperForge2 PRIVATE
+	<Windows.h>
+	<algorithm>
+	<array>
+	<atomic>
+	<cstdint>
+	<cstdio>
+	<cstring>
+	<filesystem>
+	<functional>
+	<map>
+	<memory>
+	<mutex>
+	<optional>
+	<string>
+	<string_view>
+	<unordered_map>
+	<vector>
+	"${CMAKE_CURRENT_SOURCE_DIR}/Include/GameAddresses.h"
+	"${CMAKE_CURRENT_SOURCE_DIR}/Include/HookManager.h"
+	"${CMAKE_SOURCE_DIR}/Shared/Include/Logger.h"
+)
+set_source_files_properties(
+	Source/ConfigReload.cpp
+	Source/CreatureRegistry.cpp
+	Source/InstructionDecoder.cpp
+	Source/LanAddress.cpp
+	Source/LevelFiles.cpp
+	Source/MeshFile.cpp
+	Source/ModContentFile.cpp
+	Source/ObjectRegistry.cpp
+	Source/PlayerRanks.cpp
+	Source/SteamMultiplayer.cpp
+	PROPERTIES SKIP_PRECOMPILE_HEADERS ON
 )

@@ -2,7 +2,8 @@
 
 ## Our own mods
 The mods we make are not in KeeperForge2's source but in a folder of their own beside it, KeeperForge2_Mods, each a project to
-read and copy from: ArcaneVaultMod (a new room; the smallest) and ChristmasMod (textures, meshes, objects, shared settings).
+read and copy from: ArcaneVaultMod (a new room; the smallest), ChristmasMod (textures, meshes, objects, shared settings) and
+EndlessKeeperMod (a whole level written from scratch at start and again in `OnLevelLoad` from the host's shared seed).
 Its README says how to build them and start your own.
 
 ## Where mods go
@@ -166,6 +167,8 @@ creature.Warlock.spell-choice: random
 # One of its own three, and its special ability (key 5 while possessing it).
 creature.Mistress.spell.3: Disruption at 10
 creature.Mistress.special.1: Wind at 8
+# A creature becoming another at a level (the game's own or added ones).
+creature.Warlock.transform: Wizard at 2
 ```
 - `spell.`, `shot.`, `effect.` and `element.` lines add a creature spell, a shot (projectile), an effect or an effect element
   (particle), each a copy of one there is. The ones used by others come first. [tested in game]
@@ -208,6 +211,9 @@ creature.Mistress.special.1: Wind at 8
   `random`. These two, and the two below, also work on the game's own creatures, without a `copy`. [tested in game]
   While possessing a creature, keys 1 to 4 choose the first four icons shown and Shift with 1 to 7 the ones after them. With more than
   ten spells, Ctrl with 1 to 0 turns to a page of ten; spells not learned yet take no place. Melee is the first icon of the first page only.
+- `transform` (creatures): `<creature> at <level>`: a creature of this type that reaches the level (1 to 10) becomes one of that
+  type, at the same place, level, owner and share of health; also for the game's own creatures. One a type; a circle is refused.
+  In code: `Creatures().SetTransformation(type, level, into)`. docs/game/creature-transform.md. [tested in game]
 - `spell.1` to `spell.3` (creatures): `<spell> at <level>` in place of one of its own three, or `none`. The third is the last one it
   learns. [tested in game]
 - `special.1` and `special.2` (creatures): its special ability on key 5 and on key 6 while possessing it. For the first `pick up workers`,
@@ -299,7 +305,13 @@ if (target != 0) api->Hooks().Hook(target, reinterpret_cast<void*>(&MyDetour), r
   of a mod's hooks are taken back when it shuts down, before its DLL is unloaded. Hook in Initialize, before the game
   runs.
 - **Events**: `OnLevelStart` (each level start, before the simulation runs, after multiplayer settings are settled)
-  and `OnGameTurn` (before each game turn of a level being played; not while our level editor holds the level). Each
+  and `OnGameTurn` (before each game turn of a level being played; not while our level editor holds the level).
+  `OnLevelLoad` (newer) is called with the level's name just before the game reads its `.kwd` and the files it lists, so
+  a mod may write them then (the Endless Keeper mod makes the host's map there). It is the game's level loader
+  (0x50E620, from the front end's game start, before world setup) [verified in code]; restarting a level comes through it
+  too, loading a saved game does not. In multiplayer the host's shared settings have arrived by then: a joining player's
+  lobby message reader runs the read-back (0x549F60, from 0x5433F8) while still in the lobby [verified in code]. That the
+  play mode already reads multiplayer there is [unverified]; the Endless Keeper mod logs what it saw. Each
   takes a function and a context pointer. What a callback throws is logged and the game goes on. Game turns come from
   the world tick hook of CoopCampaign.cpp: if that cannot be installed (unexpected game code), there are none.
 - **Game state** (read only; on the game's thread): whether a level is played, play mode, game turn, the local player,
@@ -313,6 +325,20 @@ if (target != 0) api->Hooks().Hook(target, reinterpret_cast<void*>(&MyDetour), r
   `Random`, no clocks. [unverified] Whether the game's resync (each machine replays from its last save when out of
   step) runs world ticks again; a mod that keeps state of its own should take it from the game each turn.
 - `GetVersion()` is KeeperForge2's version.
+- `ShowHint(label, text)` (newer than Session) puts "<label>: <text>" in the chat on this machine only, as the game's own
+  hints (Notices::ShowHint). Call it only for this machine's player (IModGame::GetLocalPlayer); nothing is sent or changed.
+  The Endless Keeper mod says with it what a research book gave and when a new Circle of Hell is reached.
+- Newer still, in IModGame: `IsAvailable(what, player, type)` reads whether a keeper may use a room, spell, trap or door now
+  (the player's sorted lists the setters change: a count, then entries of the type byte and its state dword at + 1, 9 bytes
+  for rooms, traps and doors, 17 for spells; state 3 usable) [verified in 0x4BAAD0 and 0x4BAF40]; `RaiseCreatureLevel(tag,
+  levels)` raises a living creature with the game's own level-up (0x48B120, as reborn creatures; not past 10);
+  `GetTurnsPerSecond()` the level's game turns a second from its session (20 when there is none, as the autosave reads it).
+- `IModTextures::Read(name, callback, context)` (newer than ReplacePicture) hands over one of the game's textures at its largest
+  size, decoded from the game's texture file, or a mod's own PNG, when asked: from OnLevelLoad on, not in Initialize. The Endless
+  Keeper mod sets the game's gold and gems in each biome's stone with it, just before the level loads. [tested in game 2026-12-23: all 28 pictures made]
+- `IModApi::PlaySound(category, sound, x, y, z)` (newer than ShowHint) plays one of the game's sounds at a place on this machine:
+  the category as "BANK/NAME" (looked up with the sound system's + 0x1C, played with + 0x20; docs/game/sound.md), the sound's
+  number in it. Which numbers a category holds is what the sound log shows (log_level debug). [written, not tested]
 - Interfaces only grow at their end, so a mod built against an older ModApi.h keeps working.
 - Not offered yet: changing game state through the api (a mod does that from its hooks), the game's texts, sounds.
 
@@ -370,6 +396,10 @@ and y of every tile in view with that floor ("ROCK FLOOR" for dirt paths) and na
 is called every frame, so it must be quick and always answer the same for the same tile. Example: the Christmas mod's
 SnowDrifts.cpp.
 
+`Preload(mesh)` reads one of the mod's meshes at once (for a level being played), so an animation's frames drawn with `OnTile` do not
+stutter as each is first drawn; the game otherwise reads a mesh's file when it is first drawn (0x57EF30 with its "load now" set;
+written, not tested).
+
 `ReplaceTile(tileMesh, callback, context)` is the same, but the mod's mesh is drawn in place of the game's and turned as it was:
 "ROCK WALL" and "ROCK TOP" for a block of something else (the Christmas mod's Ice.cpp).
 
@@ -403,9 +433,16 @@ Christmas mod's Firepit.cpp is an example.
 `content.ReplaceWords("Horny", "Santa")`: wherever one of the game's texts (or a creature's name in the level editor) has the words, capitals and all, it shows the others. Only
 what this machine shows; the language is the player's, so a name is the best thing to look for.
 
-More for a mod's game turn: `SlideCreature` (glides instead of walking, docs/game/creature-sliding.md), `BurnCreature`, `AddGold`,
-`AddEffect`, `AreEnemies` and `IsOnGround`. `IModEvents::OnReinforce` keeps walls from being reinforced.
+More for a mod's game turn: `WalkCreatureTo` (walks a creature somewhere by the game's own path search; it stands idle there, and
+`IsCreatureWalking` says whether it is still on its way; tested in game), `HoldCreature`, `ReleaseCreature` and `IsCreatureHeld`
+(a held creature stands where it is and does nothing of its own until let go; not kept in saved games; tested in game;
+docs/game/creature-sliding.md), `StopComputerPlayer` (the computer stops playing a keeper; call it every turn; written, not tested), `AddCreature` (makes a creature of a type for a player, standing at a place, at level 1; returns its tag) and `RemoveCreature` (takes one off the map with no death, as the level editor deletes; both written, not tested), `SetAvailable` (whether a keeper may build a room, trap or door or cast a keeper spell, set after the lobby's lists, so from a game turn) `CalmCreature` (a creature forgets its anger and is happy, so it does not want to leave), `IsTileOpen`, `TeleportCreature` (puts a creature at once on an open tile) and `SetCreatureFlying` (a creature flies, whatever its type; docs/game/creature-flight.md; the VampireMod uses both), `SetAllied` (two players allies or enemies, both ways) and `SetTile` (a tile becomes another terrain of a player, as a level's Alter Terrain Type does; a room's tile is taken out of its room first, with no refund; not into a room; all three written, not tested), `SlideCreature` (glides instead of walking, docs/game/creature-sliding.md), `BurnCreature`, `AddGold`,
+`AddEffect`, `AreEnemies` and `IsOnGround`. `DigComputerPlayerTo` sends a computer keeper digging to a tile as its next job
+(docs/game/computer-keepers.md; written, not tested). `IModEvents::OnReinforce` keeps walls from being reinforced.
 `IModEvents::OnTileText` changes what the game says about the tile under the hand (docs/game/tile-texts.md).
+`IModEvents::OnPlayerResult` can keep a player from getting its result (won or lost), so a game mode never ends by itself; asked
+in the game's result setter 0x4BE630, through CustomCampaign's hook of it (being asked is tested in game 2026-12-23, the last keeper's win included; keeping a result back is not). In skirmish and multiplayer the
+last keeper's win is given inside the call for the beaten one; it is asked about just after, and false takes it back.
 
 ## Settings every player must share (IModApi::Session) [written, not tested in multiplayer]
 Players' config.yml files may differ, so a mod's setting that changes the game itself (how many objects it adds, how strong
@@ -437,3 +474,10 @@ speed: 2
   [logging-and-config.md](logging-and-config.md)), using the mod's
   GetSettings list. A mod that lists no settings gets every value in its
   file as it is, and the file is not changed beyond the header.
+- The launcher's Settings tab shows every mod's config.yml after our own settings, a section a mod folder ("Mod: <folder>"),
+  each setting with its comment, and saves changes back into that file (written, not tested). The file says nothing about
+  what a value may be, so a line of the setting's comment does, and is not shown:
+  - `Values: a, b, c` gives a list to pick from (`Values: on, off` a check box);
+  - `Range: 2 to 4` a slider; a range wider than 1000 (a seed, `Range: 0 to 4294967295`) a box that takes digits only.
+  - Without either: a check box when the value is on or off, else a text box. Mods read their config.yml at start, so the
+    page marks them "needs a restart".

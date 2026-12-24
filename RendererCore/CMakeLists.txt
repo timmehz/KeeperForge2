@@ -34,4 +34,6 @@ target_link_libraries(
 		# PictureFiles: pictures saved as PNG with Windows' imaging component.
 		ole32
 		windowscodecs
+		# TextureUpscale: its cache's pieces deflated with Windows' compression API.
+		Cabinet
 )

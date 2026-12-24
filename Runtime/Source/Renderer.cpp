@@ -5,7 +5,10 @@
 #include "GameAddresses.h"
 #include "Logger.h"
 #include "Memory.h"
+#include "Paths.h"
 #include "StringUtils.h"
+#include "TexturePrepass.h"
+#include "TextureUpscale.h"
 #include <Windows.h>
 #include <algorithm>
 #include <cstdint>
@@ -312,6 +315,44 @@ namespace KeeperForge2 {
 		}
 	}
 
+	namespace {
+		// ray_tracing as the game started with it: turning it on or off waits for the next start.
+		bool rayTracingAtStart = false;
+		std::uint32_t Percent(const char* key, std::uint32_t fallback) {
+			try { return static_cast<std::uint32_t>(std::clamp(std::stoi(Config::GetString(key, std::to_string(fallback))), 0, 100)); }
+			catch (...) { return fallback; }
+		}
+	}
+
+	void Renderer::ApplyLiveSettings() {
+		Render::Layer::SetUiAntiAliasing(Percent("ui_anti_aliasing", 80));
+		Render::AoConfig occlusion;
+		const std::string occlusionWord = StringUtils::ToLower(Config::GetString("ambient_occlusion", "off"));
+		occlusion.quality = occlusionWord == "low" ? 1u : occlusionWord == "medium" ? 2u : occlusionWord == "high" ? 3u : 0u;
+		occlusion.strength = Percent("ambient_occlusion_strength", occlusion.strength);
+		occlusion.radius = Percent("ambient_occlusion_radius", occlusion.radius);
+		Render::Layer::SetAmbientOcclusion(occlusion);
+		Render::BloomConfig bloom;
+		bloom.on = StringUtils::ToLower(Config::GetString("bloom", "off")) == "on";
+		bloom.strength = Percent("bloom_strength", bloom.strength);
+		bloom.threshold = Percent("bloom_threshold", bloom.threshold);
+		bloom.size = Percent("bloom_size", bloom.size);
+		Render::Layer::SetBloom(bloom);
+		const auto bulgeWord = StringUtils::ToLower(Config::GetString("highlight_bulge", "medium"));
+		Render::Layer::SetHighlightBulge(bulgeWord == "small" ? 1.0f : bulgeWord == "medium" ? 2.0f : bulgeWord == "large" ? 3.0f : 0.0f);
+		const auto rayQuality = StringUtils::ToLower(Config::GetString("ray_tracing_quality", "medium"));
+		std::uint32_t rayRate = 30;
+		const auto rateWord = StringUtils::ToLower(Config::GetString("ray_tracing_rate", "30"));
+		if (rateWord == "0") rayRate = 0;
+		else {
+			try { rayRate = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::stoul(rateWord)), 5, 240); }
+			catch (...) { rayRate = 30; }
+		}
+		Render::Layer::SetRayTracing(rayTracingAtStart, StringUtils::ToLower(Config::GetString("ray_tracing_occlusion", "on")) == "on",
+			StringUtils::ToLower(Config::GetString("ray_tracing_shadows", "on")) == "on", StringUtils::ToLower(Config::GetString("ray_tracing_reflections", "on")) == "on",
+			StringUtils::ToLower(Config::GetString("ray_tracing_bounce", "on")) == "on", rayQuality == "high" ? 2u : rayQuality == "low" ? 4u : 3u, rayRate);
+	}
+
 	void Renderer::Install() {
 		const auto word = Config::GetString("renderer", "vulkan");
 		if (const auto chosen = Render::ApiFromConfigName(word)) configured = *chosen;
@@ -367,6 +408,45 @@ namespace KeeperForge2 {
 			Config::SetString("anti_aliasing", Render::AntiAliasingConfigName(*antiAliasing));
 		}
 		Render::Layer::SetAntiAliasing(*antiAliasing);
+		// ui_anti_aliasing: how much of it the panels, menus and text get, 0 to 100 percent.
+		Render::Layer::SetUiAntiAliasing(Percent("ui_anti_aliasing", 80));
+		// crt_effect: on or off (off by default); its strengths, 0 to 100 each (Config.cpp checks them).
+		Render::CrtSettings crt;
+		crt.on = StringUtils::ToLower(Config::GetString("crt_effect", "off")) == "on";
+		const auto percent = [](const char* key, std::uint32_t fallback) {
+			try { return static_cast<std::uint32_t>(std::clamp(std::stoi(Config::GetString(key, std::to_string(fallback))), 0, 100)); }
+			catch (...) { return fallback; }
+		};
+		crt.scanlines = percent("crt_scanlines", crt.scanlines);
+		crt.grille = percent("crt_grille", crt.grille);
+		crt.curvature = percent("crt_curvature", crt.curvature);
+		Render::Layer::SetCrtEffect(crt);
+		if (crt.on) {
+			Logger::Info("Renderer: crt_effect is on (scanlines " + std::to_string(crt.scanlines) + ", grille " + std::to_string(crt.grille) + ", curvature "
+				+ std::to_string(crt.curvature) + ").");
+		}
+		// ambient_occlusion: off, low, medium or high (off by default); its strength and radius, 0 to 100 each.
+		Render::AoConfig occlusion;
+		const std::string occlusionWord = StringUtils::ToLower(Config::GetString("ambient_occlusion", "off"));
+		occlusion.quality = occlusionWord == "low" ? 1u : occlusionWord == "medium" ? 2u : occlusionWord == "high" ? 3u : 0u;
+		occlusion.strength = percent("ambient_occlusion_strength", occlusion.strength);
+		occlusion.radius = percent("ambient_occlusion_radius", occlusion.radius);
+		Render::Layer::SetAmbientOcclusion(occlusion);
+		if (occlusion.quality != 0) {
+			Logger::Info("Renderer: ambient_occlusion is " + occlusionWord + " (strength " + std::to_string(occlusion.strength) + ", radius "
+				+ std::to_string(occlusion.radius) + ").");
+		}
+		// bloom: on or off (off by default); its strength, threshold and size, 0 to 100 each (Config.cpp checks them).
+		Render::BloomConfig bloom;
+		bloom.on = StringUtils::ToLower(Config::GetString("bloom", "off")) == "on";
+		bloom.strength = percent("bloom_strength", bloom.strength);
+		bloom.threshold = percent("bloom_threshold", bloom.threshold);
+		bloom.size = percent("bloom_size", bloom.size);
+		Render::Layer::SetBloom(bloom);
+		if (bloom.on) {
+			Logger::Info("Renderer: bloom is on (strength " + std::to_string(bloom.strength) + ", threshold " + std::to_string(bloom.threshold) + ", size "
+				+ std::to_string(bloom.size) + ").");
+		}
 		// texture_filtering: off (the game's own: no mip levels), trilinear (mip levels), or anisotropic x2 to x16 (mip
 		// levels and anisotropic sampling).
 		auto filteringWord = StringUtils::ToLower(Config::GetString("texture_filtering", "anisotropic x16"));
@@ -420,14 +500,45 @@ namespace KeeperForge2 {
 		}
 		Render::Layer::SetRendererProcess(rendererProcess);
 		if (rendererProcess) Logger::Info("Renderer: drawing through the 64-bit renderer process (renderer_process: " + processWord + ").");
-		// texture_upscale: off, x2 or x4.
-		auto upscaleWord = StringUtils::ToLower(Config::GetString("texture_upscale", "x2"));
-		if (upscaleWord != "off" && upscaleWord != "x2" && upscaleWord != "x4") {
-			Logger::Warning("Renderer: texture_upscale \"" + upscaleWord + "\" in config.yml is not off, x2 or x4; using x2 and writing that to config.yml.");
-			Config::SetString("texture_upscale", "x2");
-			upscaleWord = "x2";
+		// texture_upscale: off, x2, x4 or x8. The pictures it makes are kept on disk, one file a factor (the renderer process
+		// sets the same folder).
+		auto upscaleWord = StringUtils::ToLower(Config::GetString("texture_upscale", "x4"));
+		if (upscaleWord != "off" && upscaleWord != "x2" && upscaleWord != "x4" && upscaleWord != "x8") {
+			Logger::Warning("Renderer: texture_upscale \"" + upscaleWord + "\" in config.yml is not off, x2, x4 or x8; using x4 and writing that to config.yml.");
+			Config::SetString("texture_upscale", "x4");
+			upscaleWord = "x4";
 		}
-		Render::Layer::SetTextureUpscale(upscaleWord == "x4" ? 4 : upscaleWord == "x2" ? 2 : 1);
+		Render::SetUpscaleCacheFolder(Paths::Root() / "cache" / "textures");
+		// [user, 2026-12-18] Mods' pieces are kept apart (modded_pieces_x<n>.kfp) and made again from nothing when the mods
+		// change, so a mod removed leaves nothing behind. Before anything opens them (the renderer process starts later and
+		// reads whether there is a signature).
+		{
+			// [user, 2026-12-21] The mods and their textures' contents, not when files were written: installing the same mod
+			// again, or a mod's own settings changing, used to throw everything away at the next start.
+			const auto signature = TexturePrepass::ModSignature();
+			const auto reset = Render::ResetModdedUpscaleCache(signature);
+			Render::SetUpscaleModdedPieces(!signature.empty());
+			if (reset.changed && reset.packsRemoved != 0) {
+				Logger::Info("Texture upscaling: the mods changed since their textures were upscaled; their " + std::to_string(reset.packsRemoved)
+					+ " cache files (" + std::to_string(reset.bytesRemoved / 1024) + " KB) are made again from nothing.");
+			}
+			else if (reset.changed && !signature.empty()) Logger::Debug("Texture upscaling: mods are in use; their textures are kept in modded_pieces_x<n>.kfp.");
+		}
+		// Before anything has the cache open (the renderer process starts later): what a game closed while writing left
+		// half written is cut out.
+		const auto repair = Render::RepairUpscaleCache();
+		if (repair.renamedOld) Logger::Info("Texture upscaling: its old cache file (pieces.kfp) is now pieces_x4.kfp; x2 and x8 have files of their own.");
+		if (repair.checked) {
+			if (repair.startedAgain) Logger::Info("Texture upscaling: its cache is of an older form and is made again.");
+			else if (repair.rewritten) {
+				Logger::Info("Texture upscaling: its cache was repaired: " + std::to_string(repair.damaged) + " damaged places and " + std::to_string(repair.replaced)
+					+ " pieces made again cut out, " + std::to_string(repair.kept) + " pieces kept (" + std::to_string(repair.bytesBefore / 1024) + " KB to "
+					+ std::to_string(repair.bytesAfter / 1024) + " KB).");
+			}
+			else if (repair.damaged != 0) Logger::Warning("Texture upscaling: its cache is damaged in " + std::to_string(repair.damaged) + " places and could not be written again.");
+			else Logger::Debug("Texture upscaling: its cache holds " + std::to_string(repair.kept) + " pieces, none damaged.");
+		}
+		Render::Layer::SetTextureUpscale(upscaleWord == "x8" ? 8 : upscaleWord == "x4" ? 4 : upscaleWord == "x2" ? 2 : 1);
 		if (upscaleWord != "off") Logger::Info("Renderer: texture upscaling " + upscaleWord + " (the world's textures, as they are used).");
 		Render::Layer::SetFogSmoothing(StringUtils::ToLower(Config::GetString("fog_smoothing", "on")) != "off"
 			|| StringUtils::ToLower(Config::GetString("rock_smoothing", "on")) != "off");
@@ -455,6 +566,7 @@ namespace KeeperForge2 {
 				rayRate = std::clamp<std::uint32_t>(rayRate, 5, 240);
 			}
 		}
+		rayTracingAtStart = rayTracing;
 		Render::Layer::SetRayTracing(rayTracing, rayOcclusion, rayShadows, rayReflections, rayBounce, rayDivisor, rayRate);
 		if (rayTracing) {
 			Logger::Info(std::string("Renderer: ray_tracing is on (our own compute-shader tracer): ambient occlusion ") + (rayOcclusion ? "on" : "off")
@@ -497,6 +609,7 @@ namespace KeeperForge2 {
 
 	void Renderer::SetVideoArea(VideoAreaFn area) { Render::Layer::SetVideoArea(area); }
 	void Renderer::SetOverlay(OverlayFn overlay) { Render::Layer::SetOverlay(overlay); }
+	void Renderer::SetOverlayRects(OverlayRectsFn rects) { Render::Layer::SetOverlayRects(rects); }
 
 	void Renderer::WindowPointToScreen(void* window, std::int32_t screenWidth, std::int32_t screenHeight, std::int32_t& x, std::int32_t& y) {
 		Render::Layer::WindowPointToPicture(static_cast<HWND>(window), screenWidth, screenHeight, x, y);

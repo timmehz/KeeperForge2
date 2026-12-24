@@ -17,8 +17,11 @@ namespace KeeperForge2 {
 		GameEntryFn originalGameEntry = nullptr;
 		void __cdecl GameEntryDetour() {
 			// Windows has started every DLL and the game's own code has not run yet: the runtime starts here, on the
-			// game's main thread, so it is in place before the game sets anything up.
+			// game's main thread, so it is in place before the game sets anything up. No other thread runs the game's
+			// code yet, so its hooks go in without suspending the other threads (HookManager::SetStartingUp).
+			HookManager::SetStartingUp(true);
 			Initialize();
+			HookManager::SetStartingUp(false);
 			originalGameEntry();
 		}
 	}

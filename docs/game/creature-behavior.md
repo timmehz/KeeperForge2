@@ -43,6 +43,10 @@
 - [verified] "No lair" anger is not the cause: the mood step 0x478D00 adds it (0x478B80, kind 2, amount from data +
   0x6C1) only to a creature with no bed whose type has a bed object (data + 0x771 not 0). The royals' anger values
   (record + 0xF28, No Lair 70 to 130) are never used.
+- [verified in the assembly] A creature's anger is in its state block (creature + 0x24E) at + 0x20: six values (no lair, food, pay,
+  work, slapped, held), the threshold, then the mood at + 0x3C (creature + 0x28A): 0 happy, 1 unhappy, 2 angry (wants to leave).
+  0x478B80 (thiscall (block, kind, amount, ...)) adds anger through 0x487030 and tells the player when the mood rises; creature data
+  + 0x68A bit 4 makes a type never angry. IModGame::CalmCreature clears the six and the mood (written, not tested).
 - A dead end: the creature record's anger fields are not at a fixed shift in the in-memory data. The converter
   (0x568E30) writes to a buffer whose layout differs (Sleep Duration and Lair Object land at different shifts), and data
   + 0x63A, where such a shift put No Lair, is a distance (a random spread around the creature's position, 0x48E54B).
@@ -153,3 +157,13 @@
 - With log_level debug, CreatureFixes logs once a creature in a walking state (3, 4, 6, 7) that has not moved a quarter
   of a tile in 80 world ticks: its type, player, state, the state it walks to, its tile and its place in it. Nothing is
   changed. The next log of it should show what it was doing.
+
+## Walking to a place [verified in the export; tested in game through IModGame::WalkCreatureTo]
+- 0x471890, thiscall (creature's state block, position (x, y), next state, flags): runs the path search (0x4D0F60) and, when
+  there is a way, sets utility state 6 (MoveTo) through 0x476D30, keeps the target at state block + 0xE3 and + 0xE7 and the
+  state to go into on arrival at + 0xDF, and clears the failed move at + 0xEB. With flags bit 0 and no way it tries a
+  flyer's or a group's move instead (0x485B80).
+- The game's debug dump of a creature (around 0x479600) names the utility states: 6 MoveTo, 7 MoveToRoom (room id + 0xE3,
+  type + 0xE5), 8 MoveWithinRangeOfThing, 9 MoveToForNTurns, 0x58 WaitFor.
+- A creature looks for rooms only through its own keeper's list (player + 0x36), so another keeper's creatures never
+  use them (the TycoonMod design in KeeperForge2_Mods steers its visitors with this move instead).

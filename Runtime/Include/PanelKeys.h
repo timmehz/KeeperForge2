@@ -7,5 +7,7 @@ namespace KeeperForge2 {
 	class PanelKeys {
 		public:
 			static void Install();
+			// The keys read again from config.yml (ConfigReload).
+			static void Reload();
 	};
 }

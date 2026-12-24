@@ -18,18 +18,17 @@
 
 namespace KeeperForge2 {
 	namespace {
-		// Who is the creator, an admin or a friend: the Steam account lists are in PlayerRanks.cpp.
+		// Who is the creator or a friend: the Steam account lists are in PlayerRanks.cpp.
 		using Rank = PlayerRanks::Rank;
 		// A game name is cut to 16 characters (a lobby slot's 0x22 bytes).
 		constexpr std::size_t GameNameCharacters = 16;
 
-		enum class Kind { None, Creator, Admin, Friend };
+		enum class Kind { None, Creator, Friend };
 
 		// The game names of the creator and their friends who are in this machine's Steam lobby (this machine included),
 		// refreshed every 2 s from Steam.
 		struct Names {
 			std::wstring creator;
-			std::vector<std::wstring> admins;
 			std::vector<std::wstring> friends;
 		};
 		Names names;
@@ -37,7 +36,6 @@ namespace KeeperForge2 {
 		constexpr ULONGLONG RefreshMilliseconds = 2000;
 		bool loggedCreator = false;
 		bool loggedFriend = false;
-		bool loggedAdmin = false;
 
 		std::wstring Wide(const std::string& utf8) {
 			if (utf8.empty()) return {};
@@ -56,7 +54,6 @@ namespace KeeperForge2 {
 				if (id == 0 || name.empty()) return;
 				switch (PlayerRanks::RankOf(id)) {
 					case Rank::Creator: found.creator = Wide(name); break;
-					case Rank::Admin: found.admins.push_back(Wide(name)); break;
 					case Rank::Friend: found.friends.push_back(Wide(name)); break;
 					default: break;
 				}
@@ -67,10 +64,6 @@ namespace KeeperForge2 {
 			if (!names.creator.empty() && !loggedCreator) {
 				loggedCreator = true;
 				Logger::Debug("Creator name: KeeperForge2's creator is in the Steam lobby; their name is drawn in rainbow colors.");
-			}
-			if (!names.admins.empty() && !loggedAdmin) {
-				loggedAdmin = true;
-				Logger::Debug("Creator name: a KeeperForge2 admin is in the Steam lobby; their name is drawn in dark red.");
 			}
 			if (!names.friends.empty() && !loggedFriend) {
 				loggedFriend = true;
@@ -87,7 +80,6 @@ namespace KeeperForge2 {
 				return whole ? std::wcscmp(text, name.c_str()) == 0 : std::wcsncmp(text, name.c_str(), name.size()) == 0;
 			};
 			if (matches(current.creator)) return Kind::Creator;
-			for (const auto& name : current.admins) if (matches(name)) return Kind::Admin;
 			for (const auto& name : current.friends) if (matches(name)) return Kind::Friend;
 			return Kind::None;
 		}
@@ -101,9 +93,7 @@ namespace KeeperForge2 {
 			{ 255, 0, 0 }, { 255, 127, 0 }, { 255, 255, 0 }, { 0, 255, 0 }, { 0, 128, 255 }, { 75, 0, 130 }, { 148, 0, 211 },
 		} };
 		constexpr std::array<std::uint8_t, ColorSize> GoldColor = { 0, 215, 255, 0xFF, 0 };
-		// Admins: dark red, #8B0000.
-		constexpr std::array<std::uint8_t, ColorSize> AdminColor = { 0x00, 0x00, 0x8B, 0xFF, 0 };
-		// The notify command's alerts: red. (Its system notices are white, NoticeColor below.)
+		// Notices' alerts: red. (Its system notices are white, NoticeColor below.)
 		constexpr std::array<std::uint8_t, ColorSize> AlertColor = { 0x00, 0x00, 0xFF, 0xFF, 0 };
 		constexpr std::array<std::uint8_t, ColorSize> WhiteColor = { 0xFF, 0xFF, 0xFF, 0xFF, 0 };
 		std::array<std::uint8_t, ColorSize> rainbowColor{};
@@ -116,7 +106,6 @@ namespace KeeperForge2 {
 		// nullptr for no change.
 		const std::uint8_t* ColorOf(Kind kind) {
 			if (kind == Kind::Creator) return RainbowColor();
-			if (kind == Kind::Admin) return AdminColor.data();
 			if (kind == Kind::Friend) return GoldColor.data();
 			return nullptr;
 		}
@@ -193,15 +182,13 @@ namespace KeeperForge2 {
 		// name swapped for "SYSTEM" for the call. Only on this machine: nothing is sent.
 		constexpr std::wstring_view SystemName = L"SYSTEM";
 		constexpr std::uintptr_t FrontEndPlayerCount = 0x5AAC;
-		const std::array<std::wstring, 6> NoticeTexts = {
+		const std::array<std::wstring, 4> NoticeTexts = {
 			L"Creator of KeeperForge2 has joined the lobby!",
 			L"Creator of KeeperForge2 has left the lobby!",
 			L"Friend of Creator of KeeperForge2 has joined the lobby!",
 			L"Friend of Creator of KeeperForge2 has left the lobby!",
-			L"Admin of KeeperForge2 has joined the lobby!",
-			L"Admin of KeeperForge2 has left the lobby!",
 		};
-		enum Notice { CreatorJoined, CreatorLeft, FriendJoined, FriendLeft, AdminJoined, AdminLeft };
+		enum Notice { CreatorJoined, CreatorLeft, FriendJoined, FriendLeft };
 		std::deque<Notice> pendingNotices;
 		using LobbyChatReceiveFn = void(__cdecl*)(std::uint32_t sender, const wchar_t* message, void* frontEnd);
 		std::uintptr_t lobbyChatReceive = 0;
@@ -230,7 +217,6 @@ namespace KeeperForge2 {
 		// the lobby is shown; after a pause (the lobby was closed) everyone is new again.
 		bool creatorHere = false;
 		std::vector<std::wstring> friendsHere;
-		std::vector<std::wstring> adminsHere;
 		ULONGLONG lastLook = 0;
 		constexpr ULONGLONG LobbyClosedMilliseconds = 3000;
 		void WatchLobby() {
@@ -238,7 +224,6 @@ namespace KeeperForge2 {
 			if (now - lastLook > LobbyClosedMilliseconds) {
 				creatorHere = false;
 				friendsHere.clear();
-				adminsHere.clear();
 				pendingNotices.clear();
 			}
 			lastLook = now;
@@ -249,7 +234,7 @@ namespace KeeperForge2 {
 			const bool creatorNow = inLobby(current.creator);
 			if (creatorNow != creatorHere) pendingNotices.push_back(creatorNow ? CreatorJoined : CreatorLeft);
 			creatorHere = creatorNow;
-			// Admins, then friends: who came and who went since the last look.
+			// Friends: who came and who went since the last look.
 			const auto compare = [&inLobby](const std::vector<std::wstring>& known, std::vector<std::wstring>& here, Notice joined, Notice left) {
 				std::vector<std::wstring> now;
 				for (const auto& name : known) if (inLobby(name) && std::ranges::find(now, name) == now.end()) now.push_back(name);
@@ -257,10 +242,9 @@ namespace KeeperForge2 {
 				for (const auto& name : here) if (std::ranges::find(now, name) == now.end()) pendingNotices.push_back(left);
 				here = std::move(now);
 			};
-			compare(current.admins, adminsHere, AdminJoined, AdminLeft);
 			compare(current.friends, friendsHere, FriendJoined, FriendLeft);
 			while (!pendingNotices.empty() && AddNotice(pendingNotices.front())) pendingNotices.pop_front();
-			// Notices from Admins and the Creator (the notify command), as "SYSTEM" or "ALERT".
+			// This machine's own notices (Notices), as "SYSTEM" or "ALERT".
 			while (const auto notice = Notices::Next()) {
 				if (!AddLobbyLine(notice->label, notice->text)) break;
 				Notices::Pop();
@@ -293,7 +277,6 @@ namespace KeeperForge2 {
 				if (!LineIs(text + prefix.size(), NoticeTexts[i])) continue;
 				const auto notice = static_cast<Notice>(i);
 				if (notice == CreatorJoined || notice == CreatorLeft) return Kind::Creator;
-				if (notice == AdminJoined || notice == AdminLeft) return Kind::Admin;
 				return Kind::Friend;
 			}
 			return Kind::None;
@@ -343,7 +326,7 @@ namespace KeeperForge2 {
 		std::uintptr_t chatResume = 0;
 		void __cdecl ChatLineColor(const std::uint8_t* line, std::uint8_t* color) {
 			if (line == nullptr || color == nullptr) return;
-			// Our notices (the notify command), added with the game's special sender: white or red.
+			// Our notices (Notices), added with the game's special sender: white or red.
 			if (*reinterpret_cast<const std::uint16_t*>(line) == InGameNoticeSender) {
 				if (const auto alert = Notices::ShownLine(reinterpret_cast<const wchar_t*>(line + 2))) {
 					std::memcpy(color, *alert ? AlertColor.data() : WhiteColor.data(), ColorSize);
@@ -376,7 +359,7 @@ namespace KeeperForge2 {
 		ChatDrawFn originalChatDraw = nullptr;
 		std::size_t lastStep = 0;
 		void __fastcall ChatDrawDetour(std::uint8_t* playerInterface) {
-			// Notices waiting (the notify command) go into the in-game chat.
+			// Notices waiting go into the in-game chat.
 			if (playerInterface != nullptr) {
 				while (const auto notice = Notices::Next()) {
 					SayInGame(playerInterface, notice->label + L": " + notice->text);
@@ -442,6 +425,6 @@ namespace KeeperForge2 {
 			&& Memory::Matches(lobbyChatDraw, { 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00, 0x6A, 0xFF, 0x68, 0x9B, 0xDF, 0x64, 0x00 })
 			&& lobbyChatOk
 			&& Hook(lobbyChatDraw, reinterpret_cast<void*>(&LobbyChatDrawDetour), reinterpret_cast<void**>(&originalLobbyChatDraw));
-		if (!noticesOk) Logger::Warning("Creator name: unexpected game code, no lobby chat notices when the creator, an admin or a friend joins or leaves.");
+		if (!noticesOk) Logger::Warning("Creator name: unexpected game code, no lobby chat notices when the creator or a friend joins or leaves.");
 	}
 }

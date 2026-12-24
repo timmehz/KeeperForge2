@@ -141,7 +141,44 @@ namespace KeeperForge2::Render {
 		return ok && KeepOnlyPixels(target);
 	}
 
-	bool ReadPicture(const std::wstring& path, unsigned& width, unsigned& height, std::vector<std::uint32_t>& pixels) {
+	bool WritePng(const std::wstring& path, unsigned width, unsigned height, const std::vector<std::uint32_t>& pixels) {
+		if (width == 0 || height == 0 || pixels.size() < static_cast<std::size_t>(width) * height) return false;
+		// 0xAARRGGBB in memory is blue, green, red, alpha: WIC's 32 bit BGRA, turned into 24 bit BGR.
+		const bool uninitialize = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+		IWICImagingFactory* factory = nullptr;
+		IWICBitmap* bitmap = nullptr;
+		IWICFormatConverter* plain = nullptr;
+		IWICStream* stream = nullptr;
+		IWICBitmapEncoder* encoder = nullptr;
+		IWICBitmapFrameEncode* frame = nullptr;
+		auto format = GUID_WICPixelFormat24bppBGR;
+		const bool ok = SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))
+			&& SUCCEEDED(factory->CreateBitmapFromMemory(width, height, GUID_WICPixelFormat32bppBGRA, width * 4, width * height * 4,
+				reinterpret_cast<BYTE*>(const_cast<std::uint32_t*>(pixels.data())), &bitmap))
+			&& SUCCEEDED(factory->CreateFormatConverter(&plain))
+			&& SUCCEEDED(plain->Initialize(bitmap, GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))
+			&& SUCCEEDED(factory->CreateStream(&stream))
+			&& SUCCEEDED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE))
+			&& SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder))
+			&& SUCCEEDED(encoder->Initialize(stream, WICBitmapEncoderNoCache))
+			&& SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr))
+			&& SUCCEEDED(frame->Initialize(nullptr))
+			&& SUCCEEDED(frame->SetSize(width, height))
+			&& SUCCEEDED(frame->SetPixelFormat(&format))
+			&& SUCCEEDED(frame->WriteSource(plain, nullptr))
+			&& SUCCEEDED(frame->Commit())
+			&& SUCCEEDED(encoder->Commit());
+		Release(frame);
+		Release(encoder);
+		Release(stream);
+		Release(plain);
+		Release(bitmap);
+		Release(factory);
+		if (uninitialize) CoUninitialize();
+		return ok && KeepOnlyPixels(path);
+	}
+
+	bool ReadPicture(const std::wstring& path, unsigned& width, unsigned& height, std::vector<std::uint32_t>& pixels, bool alpha) {
 		const bool uninitialize = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
 		IWICImagingFactory* factory = nullptr;
 		IWICBitmapDecoder* decoder = nullptr;
@@ -155,7 +192,8 @@ namespace KeeperForge2::Render {
 			&& SUCCEEDED(decoder->GetFrame(0, &source))
 			&& SUCCEEDED(source->GetSize(&wide, &high)) && wide > 0 && high > 0 && wide <= MostSide && high <= MostSide
 			&& SUCCEEDED(factory->CreateFormatConverter(&plain))
-			&& SUCCEEDED(plain->Initialize(source, GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom));
+			&& SUCCEEDED(plain->Initialize(source, alpha ? GUID_WICPixelFormat32bppBGRA : GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone, nullptr, 0.0,
+				WICBitmapPaletteTypeCustom));
 		if (ok) {
 			pixels.resize(static_cast<std::size_t>(wide) * high);
 			ok = SUCCEEDED(plain->CopyPixels(nullptr, wide * 4, wide * high * 4, reinterpret_cast<BYTE*>(pixels.data())));

@@ -112,9 +112,57 @@ namespace KeeperForge2::Render {
 		return constants;
 	}
 
+	PostConstants MakeCrtConstants(const CrtSettings& settings, std::uint32_t frameWidth, std::uint32_t frameHeight, std::uint32_t outputWidth,
+		std::uint32_t outputHeight) {
+		PostConstants constants{};
+		const float frameW = static_cast<float>(frameWidth > 0 ? frameWidth : 1);
+		const float outputH = static_cast<float>(outputHeight > 0 ? outputHeight : 1);
+		(void)outputWidth;
+		constants.metrics[0] = 1.0f / frameW;
+		constants.metrics[1] = 1.0f / outputH;
+		constants.metrics[2] = frameW;
+		constants.metrics[3] = outputH;
+		// A scanline every two rows of the frame (240 on the 480-line menus, 540 at 1080 lines), at most 540, as a
+		// television's picture has, and at least 3 pixels of the screen apart, so they show as lines.
+		std::uint32_t lines = (frameHeight > 0 ? frameHeight : 1) / 2;
+		if (lines > 540) lines = 540;
+		if (outputHeight / 3 < lines) lines = outputHeight / 3;
+		constants.params[0] = static_cast<float>(lines < 1 ? 1 : lines);
+		// The tube's bulge (0 flat), how dark the grille makes the other two colors of each column, how dark between lines.
+		const auto share = [](std::uint32_t percent) { return static_cast<float>(percent > 100 ? 100 : percent) / 100.0f; };
+		constants.params[1] = share(settings.curvature) * 0.1f;
+		constants.params[2] = share(settings.grille);
+		constants.params[3] = share(settings.scanlines);
+		return constants;
+	}
+	std::string CrtHlsl() { return std::string(Shaders::PostCommonHlsl) + Shaders::CrtHlsl; }
+
+	BloomSettings MakeBloomSettings(const BloomConfig& config, std::uint32_t frameWidth, std::uint32_t frameHeight) {
+		const auto share = [](std::uint32_t percent) { return static_cast<float>(percent > 100 ? 100 : percent) / 100.0f; };
+		BloomSettings settings;
+		settings.width = BloomSize(frameWidth);
+		settings.height = BloomSize(frameHeight);
+		settings.frameWidth = static_cast<float>(frameWidth);
+		settings.frameHeight = static_cast<float>(frameHeight);
+		settings.threshold = share(config.threshold);
+		settings.knee = 0.15f;
+		settings.strength = share(config.strength);
+		// 1 to 6.4 result pixels (4 to 26 of the frame's): 2.5 sigma stays within BloomMostReach.
+		settings.radius = 1.0f + share(config.size) * (static_cast<float>(BloomMostReach) / 2.5f - 1.0f);
+		return settings;
+	}
+
+	PostConstants MakeUiMixConstants(float amount, bool worldKept, std::uint32_t width, std::uint32_t height) {
+		PostConstants constants = MakePostConstants({}, width, height);
+		constants.params[0] = amount;
+		constants.params[1] = worldKept ? 1.0f : 0.0f;
+		constants.params[2] = constants.params[3] = 0.0f;
+		return constants;
+	}
+
 	std::string PostHlsl(const AntiAliasing& value) {
-		if (value.mode == AntiAliasingMode::Fxaa) return std::string(Shaders::PostCommonHlsl) + Shaders::FxaaHlsl;
-		if (value.mode == AntiAliasingMode::Smaa) return std::string(Shaders::PostCommonHlsl) + Shaders::SmaaHlsl;
+		if (value.mode == AntiAliasingMode::Fxaa) return std::string(Shaders::PostCommonHlsl) + Shaders::FxaaHlsl + Shaders::UiMixHlsl;
+		if (value.mode == AntiAliasingMode::Smaa) return std::string(Shaders::PostCommonHlsl) + Shaders::SmaaHlsl + Shaders::UiMixHlsl;
 		return {};
 	}
 

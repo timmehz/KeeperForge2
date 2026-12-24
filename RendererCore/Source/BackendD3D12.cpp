@@ -1,6 +1,8 @@
 #include "Backend.h"
 #include "ShaderSources.h"
 #include "RayHlsl.h"
+#include "BloomHlsl.h"
+#include "AoHlsl.h"
 #include "Config.h"
 #include "Logger.h"
 #include "StringUtils.h"
@@ -33,20 +35,26 @@ namespace KeeperForge2::Render {
 		constexpr UINT TextureDescriptors = 8192;
 		constexpr UINT PresentSamplerIndex = SamplerKinds;
 		constexpr UINT64 ConstantAlignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
-		// Render target views: the frame, the two back buffers, then the anti-aliasing's targets.
+		// Render target views: the frame, the two back buffers, then the anti-aliasing's targets and the CRT effect's.
 		constexpr UINT FrameTarget = 0;
 		constexpr UINT MsaaTarget = 3;
 		constexpr UINT OutputTarget = 4;
 		constexpr UINT EdgesTarget = 5;
 		constexpr UINT WeightsTarget = 6;
-		constexpr UINT TargetCount = 7;
+		constexpr UINT CrtTarget = 7;
+		constexpr UINT UiMixTarget = 8;
+		constexpr UINT WorldTarget = 9;
+		constexpr UINT TargetCount = 10;
 		// The texture heap's fixed views; game textures take the rest.
 		constexpr UINT FrameView0 = 0;
 		constexpr UINT ScreenView = 1;
 		constexpr UINT OutputView = 2;
 		constexpr UINT EdgesView = 3;
 		constexpr UINT WeightsView = 4;
-		constexpr UINT FixedViews = 5;
+		constexpr UINT CrtView = 5;
+		constexpr UINT UiMixView = 6;
+		constexpr UINT WorldView = 7;
+		constexpr UINT FixedViews = 8;
 
 		UINT64 AlignUp(UINT64 value, UINT64 alignment) { return (value + alignment - 1) / alignment * alignment; }
 		std::string HexResult(HRESULT result) {
@@ -187,6 +195,7 @@ namespace KeeperForge2::Render {
 					whiteTexture = CreateTexture(1, 1);
 					UpdateTexture(whiteTexture, &white, 4);
 					SetUpAntiAliasing();
+					SetUpCrt();
 					return whiteTexture != 0;
 				}
 
@@ -203,6 +212,11 @@ namespace KeeperForge2::Render {
 					aaOutput.Reset();
 					smaaEdges.Reset();
 					smaaWeights.Reset();
+					uiMixOutput.Reset();
+					worldCopy.Reset();
+					worldKept = false;
+					crtOutput.Reset();
+					crtWidth = crtHeight = 0;
 					frameUnresolved = false;
 					frameWidth = width;
 					frameHeight = height;
@@ -214,7 +228,8 @@ namespace KeeperForge2::Render {
 					// SaveShownFrame's copy, resting ready to copy from.
 					const D3D12_RESOURCE_DESC shown = TextureDescription(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
 					if (FAILED(device->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &shown, D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr, IID_PPV_ARGS(&shownColor)))) return false;
-					D3D12_RESOURCE_DESC depth = TextureDescription(width, height, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+					// Typeless, so the compute passes can read it as numbers too (screen-space ambient occlusion); the draws see D32.
+					D3D12_RESOURCE_DESC depth = TextureDescription(width, height, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
 					// MSAA: the draws go into a multisampled color and depth; frameColor holds the frame resolved.
 					depth.SampleDesc.Count = msaaSamples;
 					D3D12_CLEAR_VALUE farthest{};
@@ -222,7 +237,10 @@ namespace KeeperForge2::Render {
 					farthest.DepthStencil.Depth = 1.0f;
 					if (FAILED(device->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, &farthest, IID_PPV_ARGS(&frameDepth)))) return false;
 					device->CreateRenderTargetView(frameColor.Get(), nullptr, TargetHandle(FrameTarget));
-					device->CreateDepthStencilView(frameDepth.Get(), nullptr, depthHeap->GetCPUDescriptorHandleForHeapStart());
+					D3D12_DEPTH_STENCIL_VIEW_DESC depthView{};
+					depthView.Format = DXGI_FORMAT_D32_FLOAT;
+					depthView.ViewDimension = msaaSamples > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
+					device->CreateDepthStencilView(frameDepth.Get(), &depthView, depthHeap->GetCPUDescriptorHandleForHeapStart());
 					device->CreateShaderResourceView(frameColor.Get(), nullptr, TextureView(FrameView0));
 					if (msaaSamples > 1) {
 						D3D12_RESOURCE_DESC multisampled = color;
@@ -239,7 +257,14 @@ namespace KeeperForge2::Render {
 							smaaEdges.Reset();
 							smaaWeights.Reset();
 						}
+						else if (postPipelines[3] && (!MakePostTarget(uiMixOutput, DXGI_FORMAT_B8G8R8A8_UNORM, UiMixTarget, UiMixView)
+							|| !MakePostTarget(worldCopy, DXGI_FORMAT_B8G8R8A8_UNORM, WorldTarget, WorldView))) {
+							Logger::Warning("Renderer: DirectX 12 could not make ui_anti_aliasing's pictures; the panels and text are smoothed fully.");
+							uiMixOutput.Reset();
+							worldCopy.Reset();
+						}
 					}
+
 					framePitch = static_cast<UINT>(AlignUp(static_cast<UINT64>(width) * 4, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
 					const D3D12_HEAP_PROPERTIES back = Heap(D3D12_HEAP_TYPE_READBACK);
 					D3D12_RESOURCE_DESC buffer = BufferDescription(static_cast<UINT64>(framePitch) * height);
@@ -570,6 +595,147 @@ namespace KeeperForge2::Render {
 					return true;
 				}
 
+				// ---- Screen-space ambient occlusion (AoSettings in Backend.h, AoHlsl.h): two compute passes from the depth
+				// buffer (lent to them as a non-pixel shader resource) through a buffer into the texture, turned (once) into an
+				// RGBA picture the blur writes, as the tracer's are. Both passes' settings go into this frame's upload buffer.
+				bool CanScreenAo() const override { return !aoFailed; }
+				bool MakeScreenAo(const AoSettings& settings, std::uint32_t texture) override {
+					if (aoFailed || settings.width == 0 || settings.height == 0 || !frameDepth) return false;
+					if (!aoReady && !MakeAoObjects()) {
+						aoFailed = true;
+						return false;
+					}
+					if (settings.width != aoWidth || settings.height != aoHeight || !aoRaw) {
+						FlushAndWait();
+						WaitIdle();
+						aoRaw.Reset();
+						aoWidth = aoHeight = 0;
+						const D3D12_HEAP_PROPERTIES gpu = Heap(D3D12_HEAP_TYPE_DEFAULT);
+						D3D12_RESOURCE_DESC description = BufferDescription(static_cast<UINT64>(settings.width) * settings.height * 8);
+						description.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+						if (FAILED(device->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &description, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&aoRaw)))) {
+							return false;
+						}
+						aoWidth = settings.width;
+						aoHeight = settings.height;
+					}
+					ID3D12Resource* result = RayWritable(texture, settings.width, settings.height);
+					if (!result) return false;
+					if (Slot().viewsUsed + AoViews > DescriptorsPerFrame) {
+						FlushAndWait();
+						NoteWait("too many draws for one frame");
+					}
+					std::uint8_t* written = nullptr;
+					const UINT64 offset = RingAllocate(2 * ConstantAlignment, ConstantAlignment, written);
+					if (!written) return false;
+					for (std::uint32_t pass = 0; pass < 2; ++pass) {
+						AoSettings passSettings = settings;
+						passSettings.pass = pass;
+						std::memcpy(written + pass * ConstantAlignment, &passSettings, sizeof(passSettings));
+					}
+					ID3D12GraphicsCommandList* list = Commands();
+					FrameSlot& frame = Slot();
+					const UINT first = frame.viewsUsed;
+					frame.viewsUsed += AoViews;
+					// t0: the depth as numbers; u0: the occlusion before smoothing; u1: the texture's picture.
+					D3D12_SHADER_RESOURCE_VIEW_DESC depthRead{};
+					depthRead.Format = DXGI_FORMAT_R32_FLOAT;
+					depthRead.ViewDimension = msaaSamples > 1 ? D3D12_SRV_DIMENSION_TEXTURE2DMS : D3D12_SRV_DIMENSION_TEXTURE2D;
+					depthRead.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+					depthRead.Texture2D.MipLevels = 1;
+					device->CreateShaderResourceView(frameDepth.Get(), &depthRead, FrameView(frame, first));
+					D3D12_UNORDERED_ACCESS_VIEW_DESC rawView{};
+					rawView.Format = DXGI_FORMAT_UNKNOWN;
+					rawView.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+					rawView.Buffer.NumElements = settings.width * settings.height;
+					rawView.Buffer.StructureByteStride = 8;
+					device->CreateUnorderedAccessView(aoRaw.Get(), nullptr, &rawView, FrameView(frame, first + 1));
+					device->CreateUnorderedAccessView(result, nullptr, nullptr, FrameView(frame, first + 2));
+					const D3D12_RESOURCE_BARRIER before[2] = { Transition(frameDepth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+						Transition(result, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) };
+					list->ResourceBarrier(2, before);
+					list->SetComputeRootSignature(aoSignature.Get());
+					list->SetComputeRootDescriptorTable(1, FrameGpuView(frame, first));
+					const UINT groupsX = (settings.width + 7) / 8;
+					const UINT groupsY = (settings.height + 7) / 8;
+					D3D12_RESOURCE_BARRIER betweenPasses{};
+					betweenPasses.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+					for (std::uint32_t pass = 0; pass < 2; ++pass) {
+						list->SetComputeRootConstantBufferView(0, frame.ring->GetGPUVirtualAddress() + offset + pass * ConstantAlignment);
+						list->SetPipelineState(aoPasses[pass].Get());
+						list->Dispatch(groupsX, groupsY, 1);
+						list->ResourceBarrier(1, &betweenPasses);
+					}
+					const D3D12_RESOURCE_BARRIER after[2] = { Transition(frameDepth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE),
+						Transition(result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) };
+					list->ResourceBarrier(2, after);
+					return true;
+				}
+
+				// ---- Bloom (BloomSettings in Backend.h, BloomHlsl.h): three compute passes from the frame through two
+				// buffers into the texture, turned (once) into an RGBA picture the last pass writes, as the tracer's are. The
+				// three passes' settings go into this frame's upload buffer.
+				bool CanBloom() const override { return !bloomFailed; }
+				bool MakeBloom(const BloomSettings& settings, std::uint32_t texture) override {
+					if (bloomFailed || settings.width == 0 || settings.height == 0 || !frameColor) return false;
+					if (!bloomReady && !MakeBloomObjects()) {
+						bloomFailed = true;
+						return false;
+					}
+					if (!MakeBloomBuffers(settings.width, settings.height)) return false;
+					ID3D12Resource* result = RayWritable(texture, settings.width, settings.height);
+					if (!result) return false;
+					if (Slot().viewsUsed + BloomViews > DescriptorsPerFrame) {
+						FlushAndWait();
+						NoteWait("too many draws for one frame");
+					}
+					std::uint8_t* written = nullptr;
+					const UINT64 offset = RingAllocate(3 * ConstantAlignment, ConstantAlignment, written);
+					if (!written) return false;
+					for (std::uint32_t pass = 0; pass < 3; ++pass) {
+						BloomSettings passSettings = settings;
+						passSettings.pass = pass;
+						std::memcpy(written + pass * ConstantAlignment, &passSettings, sizeof(passSettings));
+					}
+					ID3D12GraphicsCommandList* list = Commands();
+					Resolve(list);
+					FrameSlot& frame = Slot();
+					const UINT first = frame.viewsUsed;
+					frame.viewsUsed += BloomViews;
+					// t0: the frame; u0, u1: the bright parts and the blur across; u2: the texture's picture.
+					device->CopyDescriptorsSimple(1, FrameView(frame, first), TextureView(FrameView0), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+					const UINT pixels = settings.width * settings.height;
+					ID3D12Resource* buffers[2] = { bloomBright.Get(), bloomBlurred.Get() };
+					for (UINT i = 0; i < 2; ++i) {
+						D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+						view.Format = DXGI_FORMAT_UNKNOWN;
+						view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+						view.Buffer.NumElements = pixels;
+						view.Buffer.StructureByteStride = 16;
+						device->CreateUnorderedAccessView(buffers[i], nullptr, &view, FrameView(frame, first + 1 + i));
+					}
+					device->CreateUnorderedAccessView(result, nullptr, nullptr, FrameView(frame, first + 3));
+					const D3D12_RESOURCE_BARRIER before[2] = { Transition(frameColor.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+						Transition(result, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) };
+					list->ResourceBarrier(2, before);
+					list->SetComputeRootSignature(bloomSignature.Get());
+					list->SetComputeRootDescriptorTable(1, FrameGpuView(frame, first));
+					const UINT groupsX = (settings.width + 7) / 8;
+					const UINT groupsY = (settings.height + 7) / 8;
+					D3D12_RESOURCE_BARRIER betweenPasses{};
+					betweenPasses.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+					for (std::uint32_t pass = 0; pass < 3; ++pass) {
+						list->SetComputeRootConstantBufferView(0, frame.ring->GetGPUVirtualAddress() + offset + pass * ConstantAlignment);
+						list->SetPipelineState(bloomPasses[pass].Get());
+						list->Dispatch(groupsX, groupsY, 1);
+						list->ResourceBarrier(1, &betweenPasses);
+					}
+					const D3D12_RESOURCE_BARRIER after[2] = { Transition(frameColor.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+						Transition(result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) };
+					list->ResourceBarrier(2, after);
+					return true;
+				}
+
 				void UploadScreen(const void* pixels, std::uint32_t width, std::uint32_t height, std::uint32_t pitch) override {
 					if (!screen || width != screenWidth || height != screenHeight) {
 						FlushAndWait();
@@ -584,6 +750,20 @@ namespace KeeperForge2::Render {
 					CopyPixels(screen.Get(), width, height, pixels, pitch, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 				}
 
+				void KeepWorld() override {
+					if (uiSmoothing >= 1.0f || !worldCopy || !uiMixOutput || !frameColor) return;
+					ID3D12GraphicsCommandList* list = Commands();
+					D3D12_RESOURCE_BARRIER barriers[2] = {
+						Transition(frameColor.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+						Transition(worldCopy.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+					};
+					list->ResourceBarrier(2, barriers);
+					list->CopyResource(worldCopy.Get(), frameColor.Get());
+					barriers[0] = Transition(frameColor.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+					barriers[1] = Transition(worldCopy.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+					list->ResourceBarrier(2, barriers);
+					worldKept = true;
+				}
 				void Present(PresentSource source, const PresentRect& target, bool vsync) override {
 					if (!swapChain || !ResizeToWindow()) return;
 					// The frame resolved (MSAA) and smoothed (FXAA, SMAA) first, before any room for the present is taken.
@@ -592,8 +772,17 @@ namespace KeeperForge2::Render {
 					if (source == PresentSource::Frame && frameColor) {
 						Resolve(Commands());
 						if (aaOutput && RunPost()) {
-							picture = aaOutput.Get();
-							pictureView = OutputView;
+							picture = uiMixed ? uiMixOutput.Get() : aaOutput.Get();
+							pictureView = uiMixed ? UiMixView : OutputView;
+						}
+					}
+					// The CRT effect last, over all of it; over the screen pictures too (videos, loading screens), which the
+					// game shows between frames at times (else those flash without it). The screen rests as a shader resource.
+					if (crtReady && picture) {
+						const bool frame = source == PresentSource::Frame;
+						if (RunCrt(picture, pictureView, frame ? frameWidth : screenWidth, frame ? frameHeight : screenHeight, target)) {
+							picture = crtOutput.Get();
+							pictureView = CrtView;
 						}
 					}
 					// The rectangle and the picture's descriptor are taken first: if this frame's room runs out, the work
@@ -724,6 +913,126 @@ namespace KeeperForge2::Render {
 				std::uint64_t nextWaitReport = 1;
 				std::uint32_t slowPipelines = 0;
 
+				// ---- Screen-space ambient occlusion: its signature (b0 settings; a table of t0 and u0-u1), its two compute
+				// pipelines and the buffer between them, made for one size.
+				bool aoReady = false;
+				bool aoFailed = false;
+				ComPtr<ID3D12RootSignature> aoSignature;
+				ComPtr<ID3D12PipelineState> aoPasses[2];
+				ComPtr<ID3D12Resource> aoRaw;
+				std::uint32_t aoWidth = 0;
+				std::uint32_t aoHeight = 0;
+				static constexpr UINT AoViews = 3;
+				bool MakeAoObjects() {
+					D3D12_DESCRIPTOR_RANGE ranges[2] = { { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 }, { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 1 } };
+					D3D12_ROOT_PARAMETER parameters[2]{};
+					parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+					parameters[0].Descriptor = { 0, 0 };
+					parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+					parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+					parameters[1].DescriptorTable = { 2, ranges };
+					parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+					if (!MakeSignature(parameters, 2, D3D12_ROOT_SIGNATURE_FLAG_NONE, aoSignature)) {
+						Logger::Warning("Renderer: DirectX 12 could not make the ambient occlusion's signature; it is off.");
+						return false;
+					}
+					// The depth read as it is made: with several samples a pixel (MSAA) the first is read.
+					const std::string source = std::string(msaaSamples > 1 ? "#define AO_MULTISAMPLED 1\n" : "#define AO_MULTISAMPLED 0\n") + Shaders::AoHlsl;
+					const char* entries[2] = { "AoMain", "AoBlurMain" };
+					for (int pass = 0; pass < 2; ++pass) {
+						ComPtr<ID3DBlob> code;
+						if (!CompileHlsl(source.c_str(), entries[pass], "cs_5_0", code)) {
+							Logger::Warning("Renderer: DirectX 12 could not compile the ambient occlusion's shaders; it is off.");
+							return false;
+						}
+						D3D12_COMPUTE_PIPELINE_STATE_DESC description{};
+						description.pRootSignature = aoSignature.Get();
+						description.CS = { code->GetBufferPointer(), code->GetBufferSize() };
+						const HRESULT made = device->CreateComputePipelineState(&description, IID_PPV_ARGS(aoPasses[pass].ReleaseAndGetAddressOf()));
+						if (FAILED(made)) {
+							Logger::Warning("Renderer: DirectX 12 could not make the ambient occlusion's pipelines (" + HexResult(made) + "); it is off.");
+							return false;
+						}
+					}
+					aoReady = true;
+					Logger::Info("Renderer: DirectX 12 screen-space ambient occlusion is ready.");
+					return true;
+				}
+
+				// ---- Bloom: its signature (b0 settings; a table of t0 and u0-u2; s0 linear clamped), its three compute
+				// pipelines and the two buffers between them, made for one size.
+				bool bloomReady = false;
+				bool bloomFailed = false;
+				ComPtr<ID3D12RootSignature> bloomSignature;
+				ComPtr<ID3D12PipelineState> bloomPasses[3];
+				ComPtr<ID3D12Resource> bloomBright;
+				ComPtr<ID3D12Resource> bloomBlurred;
+				std::uint32_t bloomWidth = 0;
+				std::uint32_t bloomHeight = 0;
+				static constexpr UINT BloomViews = 4;
+				bool MakeBloomObjects() {
+					D3D12_DESCRIPTOR_RANGE ranges[2] = { { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 }, { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 1 } };
+					D3D12_ROOT_PARAMETER parameters[2]{};
+					parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+					parameters[0].Descriptor = { 0, 0 };
+					parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+					parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+					parameters[1].DescriptorTable = { 2, ranges };
+					parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+					D3D12_STATIC_SAMPLER_DESC sampler{};
+					sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+					sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+					sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+					sampler.MaxLOD = D3D12_FLOAT32_MAX;
+					sampler.ShaderRegister = 0;
+					sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+					if (!MakeSignature(parameters, 2, D3D12_ROOT_SIGNATURE_FLAG_NONE, bloomSignature, &sampler, 1)) {
+						Logger::Warning("Renderer: DirectX 12 could not make bloom's signature; bloom is off.");
+						return false;
+					}
+					const char* entries[3] = { "BrightMain", "BlurAcrossMain", "BlurDownMain" };
+					for (int pass = 0; pass < 3; ++pass) {
+						ComPtr<ID3DBlob> code;
+						if (!CompileHlsl(Shaders::BloomHlsl, entries[pass], "cs_5_0", code)) {
+							Logger::Warning("Renderer: DirectX 12 could not compile bloom's shaders; bloom is off.");
+							return false;
+						}
+						D3D12_COMPUTE_PIPELINE_STATE_DESC description{};
+						description.pRootSignature = bloomSignature.Get();
+						description.CS = { code->GetBufferPointer(), code->GetBufferSize() };
+						const HRESULT made = device->CreateComputePipelineState(&description, IID_PPV_ARGS(bloomPasses[pass].ReleaseAndGetAddressOf()));
+						if (FAILED(made)) {
+							Logger::Warning("Renderer: DirectX 12 could not make bloom's pipelines (" + HexResult(made) + "); bloom is off.");
+							return false;
+						}
+					}
+					bloomReady = true;
+					Logger::Info("Renderer: DirectX 12 bloom is ready.");
+					return true;
+				}
+				bool MakeBloomBuffers(std::uint32_t width, std::uint32_t height) {
+					if (width == bloomWidth && height == bloomHeight && bloomBright && bloomBlurred) return true;
+					// The old ones may still be in use by work in flight.
+					FlushAndWait();
+					WaitIdle();
+					bloomBright.Reset();
+					bloomBlurred.Reset();
+					bloomWidth = bloomHeight = 0;
+					const D3D12_HEAP_PROPERTIES gpu = Heap(D3D12_HEAP_TYPE_DEFAULT);
+					D3D12_RESOURCE_DESC description = BufferDescription(static_cast<UINT64>(width) * height * 16);
+					description.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+					if (FAILED(device->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &description, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&bloomBright)))
+						|| FAILED(device->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &description, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&bloomBlurred)))) {
+						Logger::Warning("Renderer: DirectX 12 could not make bloom's buffers for " + std::to_string(width) + "x" + std::to_string(height) + ".");
+						bloomBright.Reset();
+						bloomBlurred.Reset();
+						return false;
+					}
+					bloomWidth = width;
+					bloomHeight = height;
+					return true;
+				}
+
 				// ---- The ray tracer: its signature (b0 settings; a table of t0-t3 and u0-u4; s0 linear clamped), the two
 				// compute pipelines, the per-pixel buffers and a scratch picture for results not wanted, made for one size,
 				// and the textures already turned into writable pictures.
@@ -842,7 +1151,13 @@ namespace KeeperForge2::Render {
 				// resource state.
 				bool postReady = false;
 				ComPtr<ID3D12RootSignature> postSignature;
-				ComPtr<ID3D12PipelineState> postPipelines[3];
+				ComPtr<ID3D12PipelineState> postPipelines[4];
+				// ui_anti_aliasing: pass 3 mixes the frame and aaOutput into uiMixOutput (uiMixed: it did this frame);
+				// worldCopy is KeepWorld's.
+				ComPtr<ID3D12Resource> uiMixOutput;
+				ComPtr<ID3D12Resource> worldCopy;
+				bool worldKept = false;
+				bool uiMixed = false;
 				ComPtr<ID3D12Resource> aaOutput;
 				ComPtr<ID3D12Resource> smaaEdges;
 				ComPtr<ID3D12Resource> smaaWeights;
@@ -898,8 +1213,9 @@ namespace KeeperForge2::Render {
 					const HRESULT result = device->CreateGraphicsPipelineState(&description, IID_PPV_ARGS(&copyPipeline));
 					return SUCCEEDED(result) || Fail("could not make its MSAA copy pipeline", result);
 				}
-				bool MakePostPipelines() {
-					// b0 constants, t0-t2 inputs, and the samplers fixed in the signature: s0 linear, s1 point, clamped.
+				// The post passes' signature (FXAA, SMAA, the CRT effect): b0 constants, t0-t2 inputs, and the samplers fixed in
+				// the signature: s0 linear, s1 point, clamped.
+				bool MakePostSignature(ComPtr<ID3D12RootSignature>& signature) {
 					D3D12_DESCRIPTOR_RANGE inputs{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0 };
 					D3D12_ROOT_PARAMETER parameters[2]{};
 					parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -917,12 +1233,15 @@ namespace KeeperForge2::Render {
 						fixedSamplers[i].ShaderRegister = i;
 						fixedSamplers[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 					}
-					if (!MakeSignature(parameters, 2, D3D12_ROOT_SIGNATURE_FLAG_NONE, postSignature, fixedSamplers, 2)) return false;
+					return MakeSignature(parameters, 2, D3D12_ROOT_SIGNATURE_FLAG_NONE, signature, fixedSamplers, 2);
+				}
+				bool MakePostPipelines() {
+					if (!MakePostSignature(postSignature)) return false;
 					const std::string source = PostHlsl(antiAliasing);
 					const bool smaa = antiAliasing.mode == AntiAliasingMode::Smaa;
-					const char* vertexEntries[3] = { "PostVertex", nullptr, nullptr };
-					const char* pixelEntries[3] = { "FxaaPixel", nullptr, nullptr };
-					DXGI_FORMAT formats[3] = { DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN };
+					const char* vertexEntries[4] = { "PostVertex", nullptr, nullptr, "PostVertex" };
+					const char* pixelEntries[4] = { "FxaaPixel", nullptr, nullptr, "UiMixPixel" };
+					DXGI_FORMAT formats[4] = { DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_B8G8R8A8_UNORM };
 					if (smaa) {
 						vertexEntries[1] = vertexEntries[2] = "PostVertex";
 						pixelEntries[0] = "SmaaEdgePixel";
@@ -932,10 +1251,16 @@ namespace KeeperForge2::Render {
 						formats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
 						formats[2] = DXGI_FORMAT_B8G8R8A8_UNORM;
 					}
-					for (int pass = 0; pass < (smaa ? 3 : 1); ++pass) {
+					for (int pass = 0; pass < 4; ++pass) {
+						// The last, ui_anti_aliasing's, may fail alone.
+						if (!pixelEntries[pass]) continue;
 						ComPtr<ID3DBlob> vertex;
 						ComPtr<ID3DBlob> pixel;
-						if (!CompileHlsl(source.c_str(), vertexEntries[pass], "vs_5_0", vertex) || !CompileHlsl(source.c_str(), pixelEntries[pass], "ps_5_0", pixel)) return false;
+						if (!CompileHlsl(source.c_str(), vertexEntries[pass], "vs_5_0", vertex) || !CompileHlsl(source.c_str(), pixelEntries[pass], "ps_5_0", pixel)) {
+							if (pass != 3) return false;
+							Logger::Warning("Renderer: DirectX 12 could not make ui_anti_aliasing's shader; the panels and text are smoothed fully.");
+							continue;
+						}
 						D3D12_GRAPHICS_PIPELINE_STATE_DESC description{};
 						description.pRootSignature = postSignature.Get();
 						description.VS = { vertex->GetBufferPointer(), vertex->GetBufferSize() };
@@ -948,7 +1273,11 @@ namespace KeeperForge2::Render {
 						description.RTVFormats[0] = formats[pass];
 						description.SampleDesc.Count = 1;
 						const HRESULT result = device->CreateGraphicsPipelineState(&description, IID_PPV_ARGS(&postPipelines[pass]));
-						if (FAILED(result)) return Fail("could not make an anti-aliasing pipeline", result);
+						if (FAILED(result)) {
+							Fail("could not make an anti-aliasing pipeline", result);
+							if (pass != 3) return false;
+							postPipelines[3].Reset();
+						}
 					}
 					return true;
 				}
@@ -1009,12 +1338,16 @@ namespace KeeperForge2::Render {
 				}
 				// FXAA or SMAA from frameColor into aaOutput. False if there was no room for it this frame.
 				bool RunPost() {
-					if (Slot().viewsUsed + 9 > DescriptorsPerFrame) FlushAndWait();
+					uiMixed = false;
+					if (Slot().viewsUsed + 12 > DescriptorsPerFrame) FlushAndWait();
+					// Room for the smoothing's constants, then ui_anti_aliasing's.
 					std::uint8_t* written = nullptr;
-					const UINT64 offset = RingAllocate(ConstantAlignment, ConstantAlignment, written);
+					const UINT64 offset = RingAllocate(ConstantAlignment * 2, ConstantAlignment, written);
 					if (!written) return false;
 					const PostConstants constants = MakePostConstants(antiAliasing, frameWidth, frameHeight);
 					std::memcpy(written, &constants, sizeof(constants));
+					const PostConstants mix = MakeUiMixConstants(uiSmoothing, worldKept, frameWidth, frameHeight);
+					std::memcpy(written + ConstantAlignment, &mix, sizeof(mix));
 					ID3D12GraphicsCommandList* list = Commands();
 					D3D12_RESOURCE_BARRIER barrier = Transition(frameColor.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 					list->ResourceBarrier(1, &barrier);
@@ -1031,8 +1364,108 @@ namespace KeeperForge2::Render {
 						PostPass(list, 2, aaOutput.Get(), OutputTarget, { FrameView0, WeightsView, WeightsView }, false);
 					}
 					else PostPass(list, 0, aaOutput.Get(), OutputTarget, { FrameView0, FrameView0, FrameView0 }, false);
+					if (uiSmoothing < 1.0f && uiMixOutput && worldCopy) {
+						list->SetGraphicsRootConstantBufferView(0, Slot().ring->GetGPUVirtualAddress() + offset + ConstantAlignment);
+						PostPass(list, 3, uiMixOutput.Get(), UiMixTarget, { FrameView0, OutputView, WorldView }, false);
+						uiMixed = true;
+					}
 					barrier = Transition(frameColor.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
 					list->ResourceBarrier(1, &barrier);
+					return true;
+				}
+				// ---- The CRT effect (crt_effect, MakeCrtConstants in Backend.h): one pass from the picture to be shown (the
+				// frame, or what the anti-aliasing made of it) into crtOutput, which rests in the pixel shader resource state.
+				bool crtReady = false;
+				ComPtr<ID3D12RootSignature> crtSignature;
+				ComPtr<ID3D12PipelineState> crtPipeline;
+				ComPtr<ID3D12Resource> crtOutput;
+				// crtOutput is the size of the place the picture is shown in (the window's pixels), made again when that
+				// changes, so the lines and the grille are as fine as the screen.
+				UINT crtWidth = 0;
+				UINT crtHeight = 0;
+				void SetUpCrt() {
+					if (!crt.on) return;
+					const std::string source = CrtHlsl();
+					ComPtr<ID3DBlob> vertex;
+					ComPtr<ID3DBlob> pixel;
+					if (MakePostSignature(crtSignature) && CompileHlsl(source.c_str(), "PostVertex", "vs_5_0", vertex) && CompileHlsl(source.c_str(), "CrtPixel", "ps_5_0", pixel)) {
+						D3D12_GRAPHICS_PIPELINE_STATE_DESC description{};
+						description.pRootSignature = crtSignature.Get();
+						description.VS = { vertex->GetBufferPointer(), vertex->GetBufferSize() };
+						description.PS = { pixel->GetBufferPointer(), pixel->GetBufferSize() };
+						description.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+						description.SampleMask = UINT_MAX;
+						description.RasterizerState = Rasterizer();
+						description.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+						description.NumRenderTargets = 1;
+						description.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
+						description.SampleDesc.Count = 1;
+						crtReady = SUCCEEDED(device->CreateGraphicsPipelineState(&description, IID_PPV_ARGS(&crtPipeline)));
+					}
+					if (crtReady) Logger::Info("Renderer: DirectX 12 CRT effect: on.");
+					else Logger::Warning("Renderer: DirectX 12 could not set up the CRT effect; the frame is shown without it.");
+				}
+				// False if there was no room for it this frame (the picture is shown as it is then).
+				bool RunCrt(ID3D12Resource* input, UINT inputView, std::uint32_t inputWidth, std::uint32_t inputHeight, const PresentRect& target) {
+					const UINT width = static_cast<UINT>(std::max<LONG>(target.right - target.left, 1));
+					const UINT height = static_cast<UINT>(std::max<LONG>(target.bottom - target.top, 1));
+					if (!crtOutput || width != crtWidth || height != crtHeight) {
+						// The old one may still be read by work already sent.
+						FlushAndWait();
+						WaitIdle();
+						crtOutput.Reset();
+						crtWidth = crtHeight = 0;
+						const D3D12_HEAP_PROPERTIES gpu = Heap(D3D12_HEAP_TYPE_DEFAULT);
+						D3D12_RESOURCE_DESC description = TextureDescription(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+						D3D12_CLEAR_VALUE zero{};
+						zero.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+						if (FAILED(device->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &description, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &zero, IID_PPV_ARGS(&crtOutput)))) {
+							crtOutput.Reset();
+							return false;
+						}
+						device->CreateRenderTargetView(crtOutput.Get(), nullptr, TargetHandle(CrtTarget));
+						device->CreateShaderResourceView(crtOutput.Get(), nullptr, TextureView(CrtView));
+						crtWidth = width;
+						crtHeight = height;
+					}
+					if (Slot().viewsUsed + 3 > DescriptorsPerFrame) FlushAndWait();
+					std::uint8_t* written = nullptr;
+					const UINT64 offset = RingAllocate(ConstantAlignment, ConstantAlignment, written);
+					if (!written) return false;
+					const PostConstants constants = MakeCrtConstants(crt, inputWidth, inputHeight, width, height);
+					std::memcpy(written, &constants, sizeof(constants));
+					ID3D12GraphicsCommandList* list = Commands();
+					// The frame rests as a render target; the anti-aliasing's picture already as a shader resource.
+					const bool fromFrame = input == frameColor.Get();
+					D3D12_RESOURCE_BARRIER barrier{};
+					if (fromFrame) {
+						barrier = Transition(input, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+						list->ResourceBarrier(1, &barrier);
+					}
+					barrier = Transition(crtOutput.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+					list->ResourceBarrier(1, &barrier);
+					const D3D12_CPU_DESCRIPTOR_HANDLE handle = TargetHandle(CrtTarget);
+					list->OMSetRenderTargets(1, &handle, FALSE, nullptr);
+					list->SetGraphicsRootSignature(crtSignature.Get());
+					list->SetGraphicsRootConstantBufferView(0, Slot().ring->GetGPUVirtualAddress() + offset);
+					const D3D12_VIEWPORT viewport{ 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
+					const D3D12_RECT scissor{ 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
+					list->RSSetViewports(1, &viewport);
+					list->RSSetScissorRects(1, &scissor);
+					list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+					FrameSlot& frame = Slot();
+					const UINT first = frame.viewsUsed;
+					frame.viewsUsed += 3;
+					for (UINT i = 0; i < 3; ++i) device->CopyDescriptorsSimple(1, FrameView(frame, first + i), TextureView(inputView), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+					list->SetPipelineState(crtPipeline.Get());
+					list->SetGraphicsRootDescriptorTable(1, FrameGpuView(frame, first));
+					list->DrawInstanced(3, 1, 0, 0);
+					barrier = Transition(crtOutput.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+					list->ResourceBarrier(1, &barrier);
+					if (fromFrame) {
+						barrier = Transition(input, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+						list->ResourceBarrier(1, &barrier);
+					}
 					return true;
 				}
 				void PostPass(ID3D12GraphicsCommandList* list, int pass, ID3D12Resource* target, UINT targetIndex, const UINT (&inputs)[3], bool clear) {

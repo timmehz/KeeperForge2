@@ -13,10 +13,12 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <unordered_map>
 #include <utility>
@@ -130,16 +132,32 @@ namespace KeeperForge2 {
 			bool failed = false;
 		};
 		std::vector<TileCallback> tileCallbacks;
-		// Whether a mesh a mod named has a file; the game would not cope with one that has none.
-		std::unordered_map<std::string, bool> tileMeshFound;
-		bool HasFile(const TileCallback& callback, const char* name) {
-			const auto known = tileMeshFound.find(name);
-			if (known != tileMeshFound.end()) return known->second;
+		// What is known of a mesh a mod named, by its name. This is asked for every such piece in every frame, so a name is
+		// found without making a string of it.
+		struct TileMesh {
+			// The game would not cope with a mesh that has no file.
+			bool found = false;
+			std::int32_t number = -1;
+		};
+		struct NameHash {
+			using is_transparent = void;
+			std::size_t operator()(std::string_view name) const { return std::hash<std::string_view>{}(name); }
+		};
+		std::unordered_map<std::string, TileMesh, NameHash, std::equal_to<>> tileMeshes;
+		TileMesh& KnownMesh(const TileCallback& callback, const char* name) {
+			const auto known = tileMeshes.find(std::string_view(name));
+			if (known != tileMeshes.end()) return known->second;
 			const auto fileName = std::string(name) + ".kmf";
 			const bool found = !ModData::Find("Meshes\\" + fileName).empty();
-			tileMeshFound.emplace(name, found);
 			if (!found) Logger::Warning("Mod meshes: " + callback.modName + "'s " + fileName + " is not in a mod's data\\Meshes folder, so it is not drawn.");
-			return found;
+			return tileMeshes.emplace(name, TileMesh{ found, -1 }).first->second;
+		}
+		constexpr std::size_t MeshNameBytes = 0xC;
+		// The game's name for a mesh number, or null when it has no such number (now).
+		const char* MeshNameOf(std::uint32_t mesh) {
+			const auto names = Memory::Read<std::uintptr_t>(Game::Resolve(Game::Address::MeshNames));
+			if (names == 0 || mesh >= Memory::Read<std::uint32_t>(Game::Resolve(Game::Address::MeshNameCount))) return nullptr;
+			return Memory::Read<const char*>(names + mesh * MeshNameBytes);
 		}
 		using TilePieceFn = std::int32_t(__fastcall*)(void* engine, void* unused, std::uint32_t x, std::uint32_t y, std::uint32_t mesh, std::uint32_t turn,
 			const std::uint8_t* color, std::uint32_t flags, std::uint32_t seventh, const std::int32_t* scale, std::uint32_t tint);
@@ -156,11 +174,6 @@ namespace KeeperForge2 {
 		}
 		std::int32_t __fastcall TilePieceDetour(void* engine, void* unused, std::uint32_t x, std::uint32_t y, std::uint32_t mesh, std::uint32_t turn,
 			const std::uint8_t* color, std::uint32_t flags, std::uint32_t seventh, const std::int32_t* scale, std::uint32_t tint) {
-			constexpr std::size_t MeshNameBytes = 0xC;
-			const auto nameOf = [mesh]() -> const char* {
-				const auto names = Memory::Read<std::uintptr_t>(Game::Resolve(Game::Address::MeshNames));
-				return names != 0 ? Memory::Read<const char*>(names + mesh * MeshNameBytes) : nullptr;
-			};
 			// The mesh a mod names for this tile, or below 0. The list of names may grow, and move, while it is asked.
 			const auto wanted = [x, y](TileCallback& callback) -> std::int32_t {
 				const char* own = nullptr;
@@ -171,13 +184,19 @@ namespace KeeperForge2 {
 					callback.failed = true;
 					Logger::ErrorAndContinue("Mod meshes: " + callback.modName + "'s tile callback for " + callback.tileMesh + " failed; it is not called again.");
 				}
-				if (own == nullptr || *own == 0 || !HasFile(callback, own)) return -1;
-				// Asked each time: the game may empty its list of meshes between levels.
-				return reinterpret_cast<MeshNumberFn>(Game::Resolve(Game::Address::MeshNumberByName))(own, 0, 1, 2);
+				if (own == nullptr || *own == 0) return -1;
+				auto& known = KnownMesh(callback, own);
+				if (!known.found) return -1;
+				// The number from last time, if it is still this mesh's: the game may empty its list of meshes between levels.
+				const auto* now = known.number >= 0 ? MeshNameOf(static_cast<std::uint32_t>(known.number)) : nullptr;
+				if (now == nullptr || std::strcmp(now, own) != 0) {
+					known.number = reinterpret_cast<MeshNumberFn>(Game::Resolve(Game::Address::MeshNumberByName))(own, 0, 1, 2);
+				}
+				return known.number;
 			};
-			const auto applies = [&nameOf](const TileCallback& callback) {
-				const auto* name = callback.failed ? nullptr : nameOf();
-				return name != nullptr && _stricmp(callback.tileMesh.c_str(), name) == 0;
+			const auto* name = MeshNameOf(mesh);
+			const auto applies = [&name](const TileCallback& callback) {
+				return name != nullptr && !callback.failed && _stricmp(callback.tileMesh.c_str(), name) == 0;
 			};
 			auto drawn = mesh;
 			for (auto& callback : tileCallbacks) {
@@ -189,6 +208,7 @@ namespace KeeperForge2 {
 				}
 			}
 			const auto result = originalTilePiece(engine, unused, x, y, drawn, turn, color, flags, seventh, scale, tint);
+			name = MeshNameOf(mesh);
 			for (auto& callback : tileCallbacks) {
 				if (callback.replace || !applies(callback)) continue;
 				if (const auto number = wanted(callback); number >= 0) originalTilePiece(engine, unused, x, y, static_cast<std::uint32_t>(number), 0, color, flags, seventh, scale, tint);
@@ -253,6 +273,22 @@ namespace KeeperForge2 {
 		return true;
 	}
 
+	bool ModMeshes::Preload(const char* modName, const char* mesh) {
+		if (mesh == nullptr || *mesh == 0 || ModData::Find(std::string("Meshes\\") + mesh + ".kmf").empty()) return false;
+		const auto number = Game::Resolve(Game::Address::MeshNumberByName);
+		// mov eax, fs:[0]; push -1; push 0x64FB4B (its exception frame) [verified in the assembly at 0x57EF30]
+		static const bool usable = Memory::Matches(number, { 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00, 0x6A, 0xFF, 0x68, 0x4B, 0xFB, 0x64, 0x00 });
+		if (!usable) {
+			static bool told = false;
+			if (!told) Logger::Warning(std::string("Mod meshes: unexpected game code at the mesh list; ") + (modName != nullptr ? modName : "a mod") + "'s meshes are read as they are first drawn.");
+			told = true;
+			return false;
+		}
+		// The name's number, with "load now": a name the game does not know yet is added and its file read at once (0x57D270);
+		// one it knows is left as it is.
+		using MeshNumberFn = std::int32_t(__cdecl*)(const char* name, std::uint32_t loadNow, std::uint32_t third, std::uint32_t kind);
+		return reinterpret_cast<MeshNumberFn>(number)(mesh, 1, 1, 2) >= 0;
+	}
 	const IModMesh* ModMeshes::Find(const char* name) {
 		if (!building || name == nullptr) return nullptr;
 		const auto key = StringUtils::ToLower(name);

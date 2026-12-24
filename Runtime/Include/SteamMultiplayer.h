@@ -40,46 +40,14 @@ namespace KeeperForge2 {
 			// KeeperForge2's own messages between the machines in the Steam lobby (Steam lobby chat, which the game never
 			// shows). Sent to every member, this machine too; false when there is no lobby to send to. Any thread.
 			static bool SendLobbyMessage(const std::string& text);
-			// Called on the Steam thread for each message from a member of our lobby (same lobby password), and for each
-			// message posted to everyone (PostToEveryone) by another machine. The sender is the Steam account Steam says
+			// Called on the Steam thread for each message from a member of our lobby (same lobby password). The sender is the Steam account Steam says
 			// sent it, so it cannot be made up by the message. Every handler gets every message.
 			static void AddLobbyMessageHandler(void (*handler)(std::uint64_t sender, const std::string& text));
-			// A message for every KeeperForge2 player on Steam, in any lobby (public, friends only, invited) or none. This
-			// machine keeps an invisible Steam lobby that only says it has messages (and their ids); every machine looks
-			// for such lobbies every 30 s and asks the poster for each new message directly (Steam networking), so the
-			// answer's sender is proven by Steam. It reaches everyone within about 30 s while it stays up (5 minutes).
-			// Not delivered to this machine's own handlers. Any thread; false without Steam multiplayer.
-			static bool PostToEveryone(const std::string& text);
 			// Steam's server time (seconds since 1970, UTC): the same trusted clock for every player, whatever their PC's
 			// clock says. nullopt without Steam multiplayer or while Steam's servers cannot be reached. Any thread.
 			static std::optional<std::int64_t> ServerTime();
-			// Asked on the Steam thread for each other member of our lobby: false leaves them out of it here (no packets
-			// either way, their messages ignored), as for ShutOut (bans). Set before Install.
-			static void SetMemberFilter(bool (*allowed)(std::uint64_t steamId));
-			// Blocked (this account is banned): no Steam lobby, no joining or hosting, no game packets either way, until
-			// unblocked (then a lobby of our own is made again). The notice board still works, so the unban can arrive.
-			// Any thread; acted on by the Steam thread within a second.
-			static void SetSelfBlocked(bool blocked);
-			// Called on the Steam thread when the game or Steam tries to join or host while blocked.
-			static void SetBlockedAttemptHandler(void (*handler)());
 			// Called on the Steam thread about once a second (and once before the first lobby is made). Set before Install.
 			static void AddTickHandler(void (*handler)());
-			// This machine's standing message to everyone (see PostToEveryone), kept up for as long as it is set (""
-			// takes it down). Changing it gives it a new id, so every machine asks for it again. Any thread.
-			static void SetStandingPost(const std::string& text);
-			// How many KeeperForge2 players are online over Steam (this one included): every machine with Steam
-			// multiplayer on (and not banned) keeps an invisible "online" lobby saying where it is; one lobby search
-			// counts them.
-			struct OnlineCount {
-				int total = 0;
-				int inGame = 0;
-				int inLobby = 0;
-				// The search's limit was reached: there may be more.
-				bool atLeast = false;
-			};
-			// Starts a count; `done` is called on the Steam thread with the answer. False without Steam multiplayer, or
-			// while this account is banned.
-			static bool RequestOnlineCount(void (*done)(const OnlineCount& count));
 			// Round trip times (ms) to Steam's servers: Steam's relay network measures each of Steam's data centers again,
 			// then the nearest are reported (ping through the relays, and straight there when Steam could measure it),
 			// with each other member of our Steam lobby (Steam's own figure for our connection to them).
@@ -107,13 +75,14 @@ namespace KeeperForge2 {
 			static std::string NameOf(std::uint64_t steamId);
 			// Whether the player is a member of our Steam lobby (and not shut out).
 			static bool IsInLobby(std::uint64_t steamId);
-			// Kicks: this machine treats the member as gone from our lobby (no packets either way, their messages
-			// ignored) until Steam says they left it. Any thread.
-			static void ShutOut(std::uint64_t steamId);
-			// Kicked: leaves our Steam lobby and makes a new one of our own (after sending what is waiting). Any thread.
-			static void LeaveLobbyKicked();
 			// Called on the Steam thread a few seconds after another player joined our Steam lobby (time for them to be
 			// fully in it), or this machine did (with its own id), so what one side missed can be sent again.
 			static void AddMemberJoinedHandler(void (*handler)(std::uint64_t member));
+			// Data of this player's own, put on it in every Steam lobby it is in (lobby member data: only this player can set
+			// it, and every member can read it), kept from now on; "" takes it away. Any thread.
+			static void SetMyData(const std::string& key, const std::string& value);
+			// A member's data in our Steam lobby ("" when it has none or is not a member); this machine's own as SetMyData
+			// set it. Any thread.
+			static std::string MemberData(std::uint64_t steamId, const std::string& key);
 	};
 }

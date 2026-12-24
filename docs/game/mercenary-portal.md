@@ -67,12 +67,12 @@ mechanism, cause inferred]
 ## What KeeperForge2 changes (Mercenary Portal only)
 - `mercenary-portal-spawns: off`: the portal's tick runs untouched (the game's
   own rules), and the lobby does not list the heroes.
-- `mercenary-portal-stone-knights: off` and `mercenary-portal-royals: off` stop
-  those from coming. Stone Knights also leave the lobby's list.
-- `mercenary-portal-<hero>-room-ids` and `mercenary-portal-royal-room-ids` set the
-  rooms (one or two ids from rooms.md, joined with +). The first room is what the
-  weight below uses, so it sets how often the hero comes; Lair first gives the
-  large fixed weight.
+- [user, 2026-12-17] Removed: `mercenary-portal-stone-knights`, `mercenary-portal-royals`
+  and the `mercenary-portal-<hero>-room-ids` settings. Stone Knights and the royals may
+  always come, and the rooms are the defaults below, until the level editor sets
+  them per level (not done yet). The rooms still travel in the lobby (below), for
+  that. The first room is what the weight below uses, so it sets how often the hero
+  comes; Lair first gives the large fixed weight.
 - Around each Mercenary Portal's choice, our creatures' attraction lists are
   replaced with their rooms (any size, kind 1, amount 1), then put back. The
   defaults:
@@ -140,6 +140,35 @@ mechanism, cause inferred]
   Land, the three Princes, Stone Knight and Dwarf have none and were drawn
   white (model and animations fine) [verified in game]. KeeperForge2 hooks
   0x48E0D0 and puts the bank back to 0 for those types; IsMercenary stays.
+- How bank 1 is named [verified in the assembly]: the engine loads every mesh
+  with two banks (0x59A788 and 0x59A833 push 2 to 0x57EF30), and the material
+  loader (0x57C420) makes each texture once a bank. For bank 1 the texture
+  maker 0x5924A0 has 0x59A3C0 build "unique_<name>" (the string at 0x6BE848),
+  found case ignored in the texture file. So the heroes' mercenary look is the
+  file's Unique_<name> textures. The file also has Mercenary_<name> textures
+  for the Dwarf, Archer, Giant, Guard (front only), Knight (front only), Monk,
+  Royal Guard, Thief, Wizard and Fairy, which no code asks for [verified: the
+  file's names list; no "Mercenary_" string in the exe].
+- [user, 2026-12-23] `mercenary-portal-look: alternate` (default normal; the
+  launcher shows it only with `mercenary-portal-spawns: mercenary`) uses them
+  (found unused by thesoles): ModPictures::UseForBank gives 0x59A3C0
+  Mercenary_<name> for the ten heroes' textures in bank 1 (their names from
+  their PoseFrame meshes); a name the file lacks (the Guard's and Knight's
+  backs) falls back to the game's. The Dwarf's Unique_DWARF textures came out
+  white, so it keeps bank 1 as a mercenary only with alternate; with normal it
+  is drawn as a normal Dwarf, as before. The editor's right click places
+  mercenary Dwarfs. Only this computer's view, so not a session option; read at
+  start. [unverified in game]
+- [user, 2026-12-23] The alternate look needs `mercenary-portal-spawns: mercenary` too: in config.yml at start for the
+  textures, and in the level's session options (the host's) for the keepers' Dwarfs; with normal or off everything
+  keeps the game's own look.
+- [user, 2026-12-23] With alternate, every keeper's Dwarf (its workers with
+  keeper-dwarf-workers: the starting ones, Create Dwarf, Receive Dwarfs) gets
+  bank 1 too: set after the creature maker 0x4B78D0 (its last argument takes the
+  creature made; GoodPlayer's hook calls MercenaryPortal::OnCreatureMade), again
+  for those already there at each level start and saved game load, after
+  0x48E0D0, and in the Hand of Evil's stub. A keeper's is any owner but the Good
+  and neutral players; the heroes' own Dwarfs keep their look. [unverified in game]
 - The Hand of Evil keeps its own render info for the creature it holds
   (hand + 0xFB8, bank at + 0x1064). On pick-up, 0x40D7D5..0x40D7F5 sets that
   bank to 1 when the type's data flags (+ 0x686) have 0x8000000 or the
@@ -177,17 +206,20 @@ mechanism, cause inferred]
 - KeeperForge2:
   - adds the ten heroes to the lobby's list (after the record callback,
     when the game did not add them);
-  - sets their count to 16 when the list is made;
+  - leaves their count at the game's 0 when the list is made ([user,
+    2026-12-17]: how many come is the player's, in the lobby, or the level's;
+    they used to start at 16);
   - [verified] Choosing a map sets the list's numbers from the level files:
     0x53F150 (thiscall (front end; map name, flag) ret 8). With flag 0 it sets
     every row to 0 (0x5488A0) and reads GlobalVariables.kwd. Otherwise it reads
     the map's own file. Their creature pool entries set the rows of their types
-    (0x53F600, 0x548E70). The 16 from when the list was made does not survive
+    (0x53F600, 0x548E70); whatever the list was made with does not survive
     this.
   - [tested] The level files give the Stone Knight none (it is no keeper
     creature), so it never came: the portal's log said "none left in the
-    creature list" all game. After 0x53F150, a Stone Knight row left at 0 gets
-    16 while Stone Knights are on (hooked in MercenaryPortal).
+    creature list" all game. A Stone Knight row left at 0 after 0x53F150 used to
+    get 16 (hooked in MercenaryPortal); [user, 2026-12-17] removed: it is the
+    player's (the lobby) or the level editor's to set.
   - for heroes, uses the pool's number as "how many alive at a time".
     The first time a keeper's portal runs in a level, its numbers are
     kept as limits. For each portal choice, the pool is set to the limit

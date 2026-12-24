@@ -274,7 +274,7 @@ namespace KeeperForge2 {
 		}
 	}
 
-	void Autosave::Install() {
+	void Autosave::Reload() {
 		const auto setting = StringUtils::ToLower(Config::GetString("autosave", "5"));
 		keepCount = (std::max<std::size_t>)(1, ParseNumber(Config::GetString("autosave_keep", "3"), 3));
 		if (setting == "off") intervalMinutes = 0;
@@ -282,6 +282,10 @@ namespace KeeperForge2 {
 			intervalMinutes = ParseNumber(setting, 5);
 			if (intervalMinutes == 0) intervalMinutes = 5;
 		}
+	}
+
+	void Autosave::Install() {
+		Reload();
 		if (!FrameRate::IsPresentHooked()) {
 			Logger::Warning("Autosave: the frame hook is not in place, so the game is not autosaved.");
 			return;

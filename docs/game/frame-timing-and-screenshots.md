@@ -94,8 +94,15 @@ Target: DKII-DX.exe v1.70 with the GOG patch.dll.
   - compares only the 5 color bytes the game reads (0x62C3C0): the ally
     window's callers keep them on the stack, so later bytes are left over from
     other calls and made runs look different [verified in the export];
-  - draws a view in full for 0.5 s after its text changes, as a run that
-    changes partway only draws from the change on.
+  - draws a view in full for 2 s after its text changes (also a change found
+    in a run drawn in full), as a run that changes partway only draws from
+    the change on. [tested] At 0.5 s the ally window flashed: a row's name
+    is in its keeper's color, and the creator's rainbow changes it every
+    0.75 s, so each change came while lines were left out, and the held-back
+    clear, done late, wiped them for a frame.
+  - leaves the ally window's view (interface + 0x1984) alone, drawn every frame
+    as the game does: [tested] at 2 s of full drawing it still flashed; left
+    alone it does not (tested 2026-12-15).
 - [verified] The ally window (window 42) draws its text into the view at
   interface + 0x1984 (0x4250F0), through the same functions.
   Tested: the objective panel stays at the frame limit.

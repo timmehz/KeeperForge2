@@ -1,10 +1,8 @@
 #include "ConsoleCommands.h"
-#include "Bans.h"
+#include "ConfigReload.h"
+#include "ConsolePipe.h"
 #include "Logger.h"
-#include "ModerationCommands.h"
-#include "Notices.h"
 #include "PerformanceStats.h"
-#include "PlayerRanks.h"
 #include "SteamMultiplayer.h"
 #include "StringUtils.h"
 #include <exception>
@@ -18,38 +16,11 @@
 
 namespace KeeperForge2 {
 	namespace {
-		using Part = PerformanceStats::Part;
 		constexpr const char* HelpText =
-			"Console commands (type one here, then press Enter):\n"
-			"  cpu     the game's processor use\n"
-			"  ram     the game's memory use\n"
-			"  gpu     the game's graphics card use: load and video memory (VRAM)\n"
-			"  fps     frames per second and frame time in ms (also: ms, frametime)\n"
-			"  stats   all four\n"
-			"  reset   start the figures again: reset alone for all, or reset cpu, reset ram, reset gpu, reset fps\n"
-			"  online  how many KeeperForge2 players are online over Steam\n"
+			"Console commands (type one in the box below, then press Enter or Send; Up and Down bring back earlier ones).\n"
+			"The game's figures (FPS, frame time, CPU, GPU, VRAM, RAM) are in the Stats tab; its Reset button starts them again.\n"
 			"  ping    your latency in ms to Steam's servers (and to the players in your Steam lobby)\n"
-			"  ranks   the ranks of everyone in the Steam lobby\n"
 			"  help    this list\n";
-		// Shown by help only to Admins and the Creator (by this machine's own ranks).
-		constexpr const char* ModerationHelpText =
-			"Moderation (Admins and the Creator, through the Steam lobby):\n"
-			"  rank <SteamID64> <none|friend|admin|creator>   set a player's rank for everyone in the Steam lobby\n"
-			"  notify <system|alert> <message>   a message to every KeeperForge2 player on Steam (alert: in red)\n"
-			"  kick <SteamID64>   kick a player from the Steam lobby (yourself too)\n"
-			"  ban <SteamID64>    ban a player from KeeperForge2 lobbies for good\n"
-			"  tempban <time> <SteamID64>   ban for a time, such as tempban 3D 3h 20m <id> (s m h D M Y)\n"
-			"  unban <SteamID64>  lift a ban\n"
-			"  bans    who is banned\n"
-			"  steamid64 <userid>   the SteamID64 of a Steam profile link name (steamcommunity.com/id/<userid>)\n";
-
-		// The online command's answer, from the Steam thread.
-		void PrintOnline(const SteamMultiplayer::OnlineCount& count) {
-			const int elsewhere = count.total - count.inGame - count.inLobby;
-			Logger::Print("Online: " + std::string(count.atLeast ? "at least " : "") + std::to_string(count.total) + " KeeperForge2 player"
-				+ (count.total == 1 ? "" : "s") + " over Steam (you included): " + std::to_string(count.inGame) + " in a multiplayer game, "
-				+ std::to_string(count.inLobby) + " in a multiplayer lobby, " + std::to_string(elsewhere) + " elsewhere in the game.\n");
-		}
 
 		// The ping command's answer, from the Steam thread.
 		void PrintPing(const SteamMultiplayer::PingReport& report) {
@@ -77,15 +48,6 @@ namespace KeeperForge2 {
 			Logger::Print(text);
 		}
 
-		std::optional<Part> PartNamed(std::string_view word) {
-			if (word == "cpu") return Part::Cpu;
-			if (word == "ram" || word == "memory") return Part::Ram;
-			if (word == "gpu" || word == "vram") return Part::Gpu;
-			if (word == "fps" || word == "ms" || word == "frametime") return Part::Fps;
-			return std::nullopt;
-		}
-		constexpr Part AllParts[] = { Part::Cpu, Part::Ram, Part::Gpu, Part::Fps };
-
 		std::vector<std::string> Words(std::string_view line) {
 			std::vector<std::string> words;
 			std::string word;
@@ -100,95 +62,29 @@ namespace KeeperForge2 {
 			return words;
 		}
 
-		// The line as typed after its first `count` words (case and inner spaces kept).
-		std::string_view AfterWords(std::string_view line, std::size_t count) {
-			for (std::size_t i = 0; i < count; ++i) {
-				const auto start = line.find_first_not_of(" \t");
-				if (start == std::string_view::npos) return {};
-				const auto end = line.find_first_of(" \t", start);
-				if (end == std::string_view::npos) return {};
-				line.remove_prefix(end);
-			}
-			const auto start = line.find_first_not_of(" \t");
-			return start == std::string_view::npos ? std::string_view() : line.substr(start);
-		}
-
 		void Run(std::string_view line) {
+			// The panel's Reset button.
+			if (line == ConsolePipe::ResetStatsCommand) {
+				PerformanceStats::Reset();
+				Logger::Print("The figures start again from now.\n");
+				return;
+			}
+			// The launcher's settings page: "Save and apply".
+			if (line == ConsolePipe::ReloadConfigCommand) {
+				ConfigReload::Request();
+				return;
+			}
 			const auto words = Words(StringUtils::ToLower(line));
 			if (words.empty()) return;
 			const std::string& first = words[0];
-			const std::string second = words.size() > 1 ? words[1] : std::string();
 			if (words.size() <= 2 && (first == "help" || first == "?")) {
-				const bool moderator = PlayerRanks::IsModerator(PlayerRanks::AuthorityOf(SteamMultiplayer::MySteamId()));
-				Logger::Print(moderator ? std::string(HelpText) + ModerationHelpText : std::string(HelpText));
-				return;
-			}
-			if (first == "ban" || first == "unban") {
-				if (words.size() != 2) { Logger::Print("Use: " + first + " <SteamID64>\n"); return; }
-				Logger::Print(first == "ban" ? Bans::BanCommand(words[1]) : Bans::UnbanCommand(words[1]));
-				return;
-			}
-			if (first == "tempban") {
-				// The time keeps its case: m is minutes, M months.
-				Logger::Print(Bans::TempBanCommand(AfterWords(line, 1)));
-				return;
-			}
-			if (first == "bans" && words.size() == 1) { Logger::Print(Bans::BansCommand()); return; }
-			if (first == "steamid64") {
-				// As typed: Steam names keep their case and spaces.
-				Logger::Print(ModerationCommands::SteamIdCommand(AfterWords(line, 1)));
-				return;
-			}
-			if (first == "kick") {
-				if (words.size() != 2) { Logger::Print("Use: kick <SteamID64>\n"); return; }
-				if (const auto text = ModerationCommands::KickCommand(words[1]); !text.empty()) Logger::Print(text);
-				return;
-			}
-			if (first == "notify") {
-				if (words.size() < 3) { Logger::Print("Use: notify <system|alert> <message>\n"); return; }
-				Logger::Print(Notices::NotifyCommand(words[1], AfterWords(line, 2)));
-				return;
-			}
-			if (first == "rank" || first == "ranks") {
-				if (words.size() == 1) { Logger::Print(PlayerRanks::RanksCommand()); return; }
-				if (first == "rank" && words.size() == 3) { Logger::Print(PlayerRanks::RankCommand(words[1], words[2])); return; }
-				Logger::Print("Use: rank <SteamID64> <none|friend|admin|creator>, or ranks for the list.\n");
-				return;
-			}
-			if (words.size() == 1 && first == "online") {
-				if (SteamMultiplayer::RequestOnlineCount(&PrintOnline)) Logger::Print("Counting the players online...\n");
-				else Logger::Print("online: Steam multiplayer is not running (or this account is banned), so players cannot be counted.\n");
+				Logger::Print(HelpText);
 				return;
 			}
 			if (words.size() == 1 && first == "ping") {
 				if (SteamMultiplayer::RequestPing(&PrintPing)) Logger::Print("Measuring the ping to Steam's servers...\n");
 				else Logger::Print("ping: Steam multiplayer is not running, so Steam's servers cannot be measured.\n");
 				return;
-			}
-			if (words.size() == 1 && (first == "stats" || first == "all")) {
-				std::string text;
-				for (const Part part : AllParts) text += PerformanceStats::Report(part);
-				Logger::Print(text);
-				return;
-			}
-			// "reset", "reset fps" and "fps reset".
-			const bool resetFirst = first == "reset" && words.size() <= 2;
-			const bool resetSecond = words.size() == 2 && second == "reset" && PartNamed(first);
-			if (resetFirst || resetSecond) {
-				const std::string named = resetFirst ? second : first;
-				if (named.empty() || named == "all" || named == "stats") {
-					for (const Part part : AllParts) PerformanceStats::Reset(part);
-					Logger::Print("All figures start again from now.\n");
-					return;
-				}
-				if (const auto part = PartNamed(named)) {
-					PerformanceStats::Reset(*part);
-					Logger::Print("The " + named + " figures start again from now.\n");
-					return;
-				}
-			}
-			else if (words.size() == 1) {
-				if (const auto part = PartNamed(first)) { Logger::Print(PerformanceStats::Report(*part)); return; }
 			}
 			Logger::Print("Unknown command '" + std::string(line) + "'. Type help for the list.\n");
 		}
@@ -206,6 +102,11 @@ namespace KeeperForge2 {
 			return text.substr(first, last - first + 1);
 		}
 
+		void RunLine(const std::string& line) {
+			if (line.empty()) return;
+			try { Run(line); }
+			catch (const std::exception& error) { Logger::Warning(std::string("Console commands: '") + line + "' failed: " + error.what()); }
+		}
 		// Blocks in ReadConsoleW until a line is entered; ends when the console goes (the launcher closed). The game
 		// closing ends the thread with it.
 		void ReadLoop(HANDLE input) {
@@ -224,18 +125,50 @@ namespace KeeperForge2 {
 				while ((end = pending.find(L'\n')) != std::wstring::npos) {
 					const std::string line = Trimmed(ToUtf8(pending.data(), static_cast<int>(end)));
 					pending.erase(0, end + 1);
-					if (line.empty()) continue;
-					try { Run(line); }
-					catch (const std::exception& error) { Logger::Warning(std::string("Console commands: '") + line + "' failed: " + error.what()); }
+					RunLine(line);
 				}
 				if (pending.size() > 4096) pending.clear();
+			}
+			CloseHandle(input);
+		}
+
+		// The launcher window's commands: one message each (UTF-8). Ends when the launcher closes, which closes the game
+		// too (its job object).
+		void PipeLoop(HANDLE input) {
+			std::string message;
+			char buffer[1024];
+			for (;;) {
+				DWORD read = 0;
+				const BOOL whole = ReadFile(input, buffer, static_cast<DWORD>(sizeof(buffer)), &read, nullptr);
+				if (!whole && GetLastError() != ERROR_MORE_DATA) {
+					Logger::Debug("Console commands: the launcher's window can no longer be read (error " + std::to_string(GetLastError()) + "), stopping.");
+					break;
+				}
+				message.append(buffer, read);
+				if (!whole) {
+					// The rest of a long message comes next.
+					if (message.size() > 4096) message.clear();
+					continue;
+				}
+				RunLine(Trimmed(std::move(message)));
+				message.clear();
 			}
 			CloseHandle(input);
 		}
 	}
 
 	void ConsoleCommands::Install() {
-		// The console the logger writes to (the launcher's, attached by Logger::Initialize).
+		// The launcher's window, when the launcher started the game.
+		if (const std::wstring base = ConsolePipe::FromEnvironment(); !base.empty()) {
+			const HANDLE pipe = ConsolePipe::Open(ConsolePipe::InName(base), true, 3000);
+			if (pipe != INVALID_HANDLE_VALUE) {
+				std::thread(PipeLoop, pipe).detach();
+				Logger::Info("Console commands: type help in the launcher's window for the list.");
+				return;
+			}
+			Logger::Debug("Console commands: the launcher's window could not be reached (error " + std::to_string(GetLastError()) + ").");
+		}
+		// Otherwise a console window, if there is one.
 		const HANDLE input = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
 		DWORD mode = 0;
 		if (input == INVALID_HANDLE_VALUE || !GetConsoleMode(input, &mode)) {
@@ -248,6 +181,6 @@ namespace KeeperForge2 {
 		// Keys pressed in the window before now are not commands.
 		FlushConsoleInputBuffer(input);
 		std::thread(ReadLoop, input).detach();
-		Logger::Info("Console commands: type help in this window for the list (cpu, ram, gpu, fps).");
+		Logger::Info("Console commands: type help in this window for the list.");
 	}
 }

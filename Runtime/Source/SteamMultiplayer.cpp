@@ -20,6 +20,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -93,8 +94,6 @@ namespace KeeperForge2 {
 		SteamId lobby = 0;
 		std::unordered_map<std::uint32_t, SteamId> members;
 		std::atomic<bool> active = false;
-		// This account banned (SetSelfBlocked): no lobby and no game traffic.
-		std::atomic<bool> selfBlocked = false;
 		SteamId wantedLobby = 0;
 		// The lobby password's tag ("none" without one; see steam_lobby_password below).
 		constexpr const char* NoPassword = "none";
@@ -175,7 +174,6 @@ namespace KeeperForge2 {
 		std::atomic<bool> firstPacketSent = false;
 		// Sends one packet to a lobby member (or to this machine's own waiting packets).
 		void SendTo(SteamId to, std::uint16_t fromPort, std::uint16_t toPort, const char* data, int size, PacketKind kind = PacketNormal) {
-			if (selfBlocked && to != mySteam) return;
 			if (to == mySteam) {
 				std::lock_guard lock(stateMutex);
 				auto& queue = waiting[toPort];
@@ -357,6 +355,21 @@ namespace KeeperForge2 {
 		// What this machine runs, put on this player in every lobby it is in (lobby member data "kf2").
 		constexpr const char* IdentityKey = "kf2";
 		std::string (*identityProvider)() = nullptr;
+		// SetMyData: this player's own member data (under stateMutex), and whether it changed since it was put on the lobby.
+		std::map<std::string, std::string> myData;
+		bool myDataChanged = false;
+		// Steam thread: puts this player's data on the lobby it is in (all of it on entering one, else when it changed).
+		void PutMyData(SteamId id, bool all) {
+			std::map<std::string, std::string> data;
+			{
+				std::lock_guard lock(stateMutex);
+				if (!all && !myDataChanged) return;
+				myDataChanged = false;
+				data = myData;
+			}
+			if (id == 0) return;
+			for (const auto& [key, value] : data) SteamMatchmaking()->SetLobbyMemberData(CSteamID(id), key.c_str(), value.c_str());
+		}
 		// KeeperForge2's own lobby messages (SendLobbyMessage): waiting to be sent from the Steam thread (under
 		// stateMutex), and who is told of messages and new members.
 		std::deque<std::string> outgoingMessages;
@@ -365,39 +378,6 @@ namespace KeeperForge2 {
 		void Deliver(SteamId from, const std::string& text) {
 			for (const auto handler : lobbyMessageHandlers) handler(from, text);
 		}
-		// ---- Messages to everyone (PostToEveryone). The poster keeps an invisible lobby (which a player may be in
-		// besides their normal one) with data "kf2notice" = "1", "kf2nfrom" = its Steam id and "kf2nid" = the ids of its
-		// messages; it holds no text, as anyone could make such a lobby. Every machine looks for these lobbies and asks
-		// the named poster for each message it has not seen, on a channel of its own; the poster answers with the text,
-		// and Steam tells the asker who answered.
-		constexpr int NoticeChannel = 1;
-		constexpr const char* NoticeKey = "kf2notice";
-		constexpr const char* NoticeFromKey = "kf2nfrom";
-		constexpr const char* NoticeIdsKey = "kf2nid";
-		constexpr ULONGLONG NoticeLifetimeMilliseconds = 5 * 60 * 1000;
-		constexpr ULONGLONG NoticeSearchMilliseconds = 30000;
-		constexpr ULONGLONG SeenNoticeMilliseconds = 15 * 60 * 1000;
-		constexpr std::size_t MaxPostedNotices = 5;
-		constexpr std::size_t MaxNoticeAsksPerSearch = 10;
-		struct PostedNotice {
-			std::string id;
-			std::string text;
-			ULONGLONG until = 0;
-		};
-		// Waiting to be posted (any thread, under stateMutex); then on the Steam thread only.
-		std::deque<PostedNotice> noticesToPost;
-		std::deque<PostedNotice> postedNotices;
-		// The standing post (SetStandingPost): its text waiting (under stateMutex), and the one up (Steam thread).
-		std::string standingText;
-		bool standingChanged = false;
-		PostedNotice standing;
-		SteamId noticeLobby = 0;
-		bool noticeLobbyCreating = false;
-		std::uint32_t noticeCounter = 0;
-		// Notice ids already asked for (id -> when), and which poster each open question went to.
-		std::unordered_map<std::string, ULONGLONG> seenNotices;
-		std::unordered_map<std::string, SteamId> askedNotices;
-		ULONGLONG lastNoticeSearch = 0;
 		std::vector<void (*)(std::uint64_t member)> memberJoinedHandlers;
 		// Players who joined, and when to tell memberJoinedHandlers (Steam thread only).
 		struct Joined {
@@ -405,20 +385,7 @@ namespace KeeperForge2 {
 			ULONGLONG at = 0;
 		};
 		std::vector<Joined> pendingJoins;
-		// Kicked members of our lobby, left out of it here until Steam says they left (Steam thread), and the requests
-		// for it and for leaving our lobby from other threads (under stateMutex).
-		std::vector<SteamId> shutOut;
-		std::deque<SteamId> shutOutRequests;
-		std::atomic<bool> leaveRequested = false;
-		bool (*memberFilter)(std::uint64_t steamId) = nullptr;
-		void (*blockedAttemptHandler)() = nullptr;
 		std::vector<void (*)()> tickHandlers;
-		void BlockedAttempt() {
-			if (blockedAttemptHandler != nullptr) blockedAttemptHandler();
-		}
-		bool IsShutOut(SteamId id) {
-			return std::ranges::find(shutOut, id) != shutOut.end() || (memberFilter != nullptr && id != mySteam && !memberFilter(id));
-		}
 		constexpr ULONGLONG JoinedDelayMilliseconds = 3000;
 		constexpr int MaxLobbyMessageBytes = 4000;
 		// ---- steam_lobby_password. Its tag (a SHA-256 of the password, never the password itself; "none" without one) is
@@ -488,6 +455,7 @@ namespace KeeperForge2 {
 			ISteamMatchmaking* matchmaking = SteamMatchmaking();
 			matchmaking->SetLobbyMemberData(CSteamID(id), PasswordKey, passwordTag.c_str());
 			if (identityProvider != nullptr) matchmaking->SetLobbyMemberData(CSteamID(id), IdentityKey, identityProvider().c_str());
+			PutMyData(id, true);
 			RefreshMembers();
 			// This machine joining counts as a member joining too: what it knows is sent to the others a little later.
 			pendingJoins.push_back({ mySteam, GetTickCount64() + JoinedDelayMilliseconds });
@@ -495,7 +463,6 @@ namespace KeeperForge2 {
 		}
 		void LeaveLobby() {
 			if (lobby != 0) SteamMatchmaking()->LeaveLobby(CSteamID(lobby));
-			shutOut.clear();
 			{
 				std::lock_guard lock(stateMutex);
 				lobby = 0;
@@ -518,23 +485,11 @@ namespace KeeperForge2 {
 				void RequestLobbyList();
 				bool Creating() const { return created.IsActive(); }
 				bool Joining() const { return entered.IsActive(); }
-				bool Searching() const { return listed.IsActive() || noticesListed.IsActive() || onlineListed.IsActive(); }
-				void CreatePresenceLobby();
-				void SearchOnline();
-				void CreateNoticeLobby();
-				void SearchNotices();
+				bool Searching() const { return listed.IsActive(); }
 			private:
 				CCallResult<SteamEvents, LobbyCreated_t> created;
 				CCallResult<SteamEvents, LobbyEnter_t> entered;
 				CCallResult<SteamEvents, LobbyMatchList_t> listed;
-				CCallResult<SteamEvents, LobbyCreated_t> noticeCreated;
-				CCallResult<SteamEvents, LobbyMatchList_t> noticesListed;
-				CCallResult<SteamEvents, LobbyCreated_t> presenceCreated;
-				CCallResult<SteamEvents, LobbyMatchList_t> onlineListed;
-				void OnPresenceLobbyCreated(LobbyCreated_t* result, bool ioFailure);
-				void OnOnlineList(LobbyMatchList_t* result, bool ioFailure);
-				void OnNoticeLobbyCreated(LobbyCreated_t* result, bool ioFailure);
-				void OnNoticeList(LobbyMatchList_t* result, bool ioFailure);
 				void OnLobbyCreated(LobbyCreated_t* result, bool ioFailure);
 				void OnLobbyEntered(LobbyEnter_t* result, bool ioFailure);
 				void OnLobbyList(LobbyMatchList_t* result, bool ioFailure);
@@ -554,7 +509,6 @@ namespace KeeperForge2 {
 
 		// The lobby made at start is friends only (for invites); a lobby is made public and listed when its owner hosts.
 		void SteamEvents::CreateLobby() {
-			if (selfBlocked) return;
 			const SteamAPICall_t call = SteamMatchmaking()->CreateLobby(k_ELobbyTypeFriendsOnly, LobbyMaxMembers);
 			if (call != k_uAPICallInvalid) created.Set(call, this, &SteamEvents::OnLobbyCreated);
 		}
@@ -574,10 +528,6 @@ namespace KeeperForge2 {
 		}
 
 		void Join(SteamId id) {
-			if (selfBlocked) {
-				BlockedAttempt();
-				return;
-			}
 			if (id == lobby) return;
 			LeaveLobby();
 			events->JoinLobby(id);
@@ -593,11 +543,6 @@ namespace KeeperForge2 {
 		}
 		// The game is about to host: list our lobby, or make a new one when the one we are in is someone else's.
 		void HostRequested() {
-			if (selfBlocked) {
-				BlockedAttempt();
-				AnswerGameRequest(false);
-				return;
-			}
 			if (lobby != 0 && !events->Joining() && !events->Creating() && SteamMatchmaking()->GetLobbyOwner(CSteamID(lobby)).ConvertToUint64() == mySteam) {
 				ListOurLobby();
 				AnswerGameRequest(true);
@@ -643,7 +588,7 @@ namespace KeeperForge2 {
 				const int count = matchmaking->GetNumLobbyMembers(CSteamID(lobby));
 				for (int i = 0; i < count; ++i) {
 					const SteamId id = matchmaking->GetLobbyMemberByIndex(CSteamID(lobby), i).ConvertToUint64();
-					if (id == 0 || IsShutOut(id)) continue;
+					if (id == 0) continue;
 					if (id != mySteam && MemberTag(lobby, id) != passwordTag) {
 						if (std::ranges::find(reportedOutsiders, id) == reportedOutsiders.end()) {
 							reportedOutsiders.push_back(id);
@@ -674,11 +619,6 @@ namespace KeeperForge2 {
 		void SteamEvents::OnLobbyCreated(LobbyCreated_t* result, bool ioFailure) {
 			const bool forHosting = hostingAfterCreate;
 			hostingAfterCreate = false;
-			if (!ioFailure && result->m_eResult == k_EResultOK && selfBlocked) {
-				SteamMatchmaking()->LeaveLobby(CSteamID(result->m_ulSteamIDLobby));
-				if (forHosting) AnswerGameRequest(false);
-				return;
-			}
 			if (ioFailure || result->m_eResult != k_EResultOK) {
 				Logger::Warning("Steam: could not make a lobby (result " + std::to_string(ioFailure ? 0 : static_cast<int>(result->m_eResult)) + "); friends cannot join.");
 				if (forHosting) AnswerGameRequest(false);
@@ -705,12 +645,6 @@ namespace KeeperForge2 {
 				return;
 			}
 			const SteamId joined = result->m_ulSteamIDLobby;
-			// Banned while the join was on its way.
-			if (selfBlocked) {
-				SteamMatchmaking()->LeaveLobby(CSteamID(joined));
-				if (forGame) AnswerGameRequest(false);
-				return;
-			}
 			// A lobby made with another password: no one there could play with us.
 			const char* lobbyTag = SteamMatchmaking()->GetLobbyData(CSteamID(joined), PasswordKey);
 			const std::string tag = lobbyTag != nullptr && lobbyTag[0] != 0 ? lobbyTag : NoPassword;
@@ -758,10 +692,6 @@ namespace KeeperForge2 {
 		}
 		void SteamEvents::OnLobbyChatUpdate(LobbyChatUpdate_t* update) {
 			if (update->m_ulSteamIDLobby != lobby) return;
-			// A kicked player who left can come back later like anyone.
-			constexpr std::uint32_t Gone = k_EChatMemberStateChangeLeft | k_EChatMemberStateChangeDisconnected
-				| k_EChatMemberStateChangeKicked | k_EChatMemberStateChangeBanned;
-			if ((update->m_rgfChatMemberStateChange & Gone) != 0) std::erase(shutOut, static_cast<SteamId>(update->m_ulSteamIDUserChanged));
 			RefreshMembers();
 			if ((update->m_rgfChatMemberStateChange & k_EChatMemberStateChangeEntered) != 0 && update->m_ulSteamIDUserChanged != mySteam) {
 				pendingJoins.push_back({ update->m_ulSteamIDUserChanged, GetTickCount64() + JoinedDelayMilliseconds });
@@ -786,152 +716,6 @@ namespace KeeperForge2 {
 			Deliver(from, text);
 		}
 
-		// ---- Messages to everyone: posting (our invisible notice lobby), looking for others' and asking for them.
-		std::string NoticeIds() {
-			std::string ids = standing.id;
-			for (const auto& notice : postedNotices) ids += (ids.empty() ? "" : ",") + notice.id;
-			return ids;
-		}
-		void SetNoticeLobbyData() {
-			ISteamMatchmaking* matchmaking = SteamMatchmaking();
-			matchmaking->SetLobbyData(CSteamID(noticeLobby), NoticeKey, "1");
-			matchmaking->SetLobbyData(CSteamID(noticeLobby), NoticeFromKey, std::to_string(mySteam).c_str());
-			matchmaking->SetLobbyData(CSteamID(noticeLobby), NoticeIdsKey, NoticeIds().c_str());
-		}
-		void SteamEvents::CreateNoticeLobby() {
-			// Invisible: found by searches, not shown to friends, and allowed besides the normal lobby. Nobody needs to
-			// join it.
-			const SteamAPICall_t call = SteamMatchmaking()->CreateLobby(k_ELobbyTypeInvisible, 2);
-			if (call == k_uAPICallInvalid) return;
-			noticeLobbyCreating = true;
-			noticeCreated.Set(call, this, &SteamEvents::OnNoticeLobbyCreated);
-		}
-		void SteamEvents::OnNoticeLobbyCreated(LobbyCreated_t* result, bool ioFailure) {
-			noticeLobbyCreating = false;
-			if (ioFailure || result->m_eResult != k_EResultOK) {
-				Logger::Warning("Steam: could not make the lobby that shares messages with everyone (result "
-					+ std::to_string(ioFailure ? 0 : static_cast<int>(result->m_eResult)) + "); only this lobby got them.");
-				return;
-			}
-			noticeLobby = result->m_ulSteamIDLobby;
-			SetNoticeLobbyData();
-		}
-		void SteamEvents::SearchNotices() {
-			lastNoticeSearch = GetTickCount64();
-			ISteamMatchmaking* matchmaking = SteamMatchmaking();
-			matchmaking->AddRequestLobbyListStringFilter(NoticeKey, "1", k_ELobbyComparisonEqual);
-			matchmaking->AddRequestLobbyListDistanceFilter(k_ELobbyDistanceFilterWorldwide);
-			matchmaking->AddRequestLobbyListResultCountFilter(50);
-			const SteamAPICall_t call = matchmaking->RequestLobbyList();
-			if (call != k_uAPICallInvalid) noticesListed.Set(call, this, &SteamEvents::OnNoticeList);
-		}
-		bool SendNoticePacket(SteamId to, const std::string& text) {
-			SteamNetworkingIdentity identity;
-			identity.SetSteamID64(to);
-			return SteamNetworkingMessages()->SendMessageToUser(identity, text.data(), static_cast<std::uint32_t>(text.size()),
-				k_nSteamNetworkingSend_Reliable | k_nSteamNetworkingSend_AutoRestartBrokenSession, NoticeChannel) == k_EResultOK;
-		}
-		void SteamEvents::OnNoticeList(LobbyMatchList_t* result, bool ioFailure) {
-			const std::uint32_t found = ioFailure ? 0 : result->m_nLobbiesMatching;
-			const ULONGLONG now = GetTickCount64();
-			std::size_t asked = 0;
-			for (std::uint32_t i = 0; i < found && asked < MaxNoticeAsksPerSearch; ++i) {
-				const CSteamID board = SteamMatchmaking()->GetLobbyByIndex(static_cast<int>(i));
-				const SteamId poster = LobbyDataId(board.ConvertToUint64(), NoticeFromKey);
-				if (poster == 0 || poster == mySteam) continue;
-				const char* ids = SteamMatchmaking()->GetLobbyData(board, NoticeIdsKey);
-				std::string_view rest = ids != nullptr ? ids : "";
-				while (!rest.empty() && asked < MaxNoticeAsksPerSearch) {
-					const auto comma = rest.find(',');
-					const std::string id(rest.substr(0, comma));
-					rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
-					// An id names its poster first, so one poster cannot answer for another's.
-					if (id.empty() || id.size() > 64 || !id.starts_with(std::to_string(poster) + "-") || seenNotices.contains(id)) continue;
-					seenNotices[id] = now;
-					askedNotices[id] = poster;
-					SendNoticePacket(poster, "kf2nq " + id);
-					++asked;
-				}
-			}
-		}
-		// Questions to us and answers from posters, on the notice channel.
-		void ReceiveNotices() {
-			std::array<SteamNetworkingMessage_t*, 16> messages{};
-			for (;;) {
-				const int count = SteamNetworkingMessages()->ReceiveMessagesOnChannel(NoticeChannel, messages.data(), static_cast<int>(messages.size()));
-				if (count <= 0) return;
-				for (int i = 0; i < count; ++i) {
-					SteamNetworkingMessage_t* message = messages[i];
-					const SteamId from = message->m_identityPeer.GetSteamID64();
-					const auto* data = static_cast<const char*>(message->m_pData);
-					const std::string text(data, static_cast<std::size_t>(std::clamp(message->m_cbSize, 0, MaxLobbyMessageBytes)));
-					message->Release();
-					if (text.starts_with("kf2nq ")) {
-						const auto id = text.substr(6);
-						for (const auto& notice : postedNotices) {
-							if (notice.id == id) SendNoticePacket(from, "kf2na " + id + " " + notice.text);
-						}
-						if (!standing.id.empty() && standing.id == id) SendNoticePacket(from, "kf2na " + id + " " + standing.text);
-					}
-					else if (text.starts_with("kf2na ")) {
-						const auto space = text.find(' ', 6);
-						if (space == std::string::npos) continue;
-						const auto id = text.substr(6, space - 6);
-						const auto asked = askedNotices.find(id);
-						// Only an answer we asked for, from the poster we asked.
-						if (asked == askedNotices.end() || asked->second != from) continue;
-						askedNotices.erase(asked);
-						Deliver(from, text.substr(space + 1));
-					}
-				}
-			}
-		}
-		void ServiceNotices() {
-			const ULONGLONG now = GetTickCount64();
-			std::deque<PostedNotice> newNotices;
-			{
-				std::lock_guard lock(stateMutex);
-				newNotices.swap(noticesToPost);
-			}
-			bool changed = false;
-			{
-				std::lock_guard lock(stateMutex);
-				if (standingChanged) {
-					standingChanged = false;
-					changed = true;
-					// A new id for new text, so every machine asks for it again.
-					standing = standingText.empty() ? PostedNotice{}
-						: PostedNotice{ std::to_string(mySteam) + "-s" + std::to_string(std::hash<std::string>{}(standingText)), standingText, 0 };
-				}
-			}
-			for (auto& notice : newNotices) {
-				notice.until = now + NoticeLifetimeMilliseconds;
-				postedNotices.push_back(std::move(notice));
-				if (postedNotices.size() > MaxPostedNotices) postedNotices.pop_front();
-				changed = true;
-			}
-			while (!postedNotices.empty() && now >= postedNotices.front().until) {
-				postedNotices.pop_front();
-				changed = true;
-			}
-			if (postedNotices.empty() && standing.id.empty()) {
-				if (noticeLobby != 0) {
-					SteamMatchmaking()->LeaveLobby(CSteamID(noticeLobby));
-					noticeLobby = 0;
-				}
-			}
-			else if (noticeLobby != 0) {
-				if (changed) SetNoticeLobbyData();
-			}
-			else if (!noticeLobbyCreating) events->CreateNoticeLobby();
-			// Others' messages: a search every 30 s, never at the same time as the session list's.
-			if (now - lastNoticeSearch >= NoticeSearchMilliseconds && !events->Searching()) events->SearchNotices();
-			if (seenNotices.size() > 64) {
-				std::erase_if(seenNotices, [now](const auto& seen) { return now - seen.second > SeenNoticeMilliseconds; });
-				std::erase_if(askedNotices, [](const auto& asked) { return !seenNotices.contains(asked.first); });
-			}
-			ReceiveNotices();
-		}
 		// Our own lobby messages out, and players who joined a few seconds ago (Steam thread).
 		void SendOutgoingMessages() {
 			std::deque<std::string> sending;
@@ -945,19 +729,6 @@ namespace KeeperForge2 {
 				if (!SteamMatchmaking()->SendLobbyChatMsg(CSteamID(current), text.c_str(), static_cast<int>(text.size() + 1))) {
 					Logger::Warning("Steam: a KeeperForge2 message to the lobby could not be sent.");
 				}
-			}
-			// Kicks, after the messages above (a kick's own message goes out first).
-			std::deque<SteamId> outs;
-			{
-				std::lock_guard lock(stateMutex);
-				outs.swap(shutOutRequests);
-			}
-			for (const auto id : outs) if (id != mySteam && !IsShutOut(id)) shutOut.push_back(id);
-			if (!outs.empty()) RefreshMembers();
-			if (leaveRequested.exchange(false) && lobby != 0) {
-				Logger::Info("Steam: left the Steam lobby (kicked); making a lobby of our own.");
-				LeaveLobby();
-				events->CreateLobby();
 			}
 			if (pendingJoins.empty()) return;
 			const ULONGLONG now = GetTickCount64();
@@ -977,10 +748,9 @@ namespace KeeperForge2 {
 		void SteamEvents::OnSessionRequest(SteamNetworkingMessagesSessionRequest_t* request) {
 			// With public lobbies, players outside our lobby look for games too, so anyone is accepted; each packet is
 			// checked when it arrives. Otherwise only players in our lobby (one who just joined may not be listed yet).
-			// While this machine has messages up for everyone (PostToEveryone), anyone may ask for them.
 			const SteamId from = request->m_identityRemote.GetSteamID64();
-			if (!publicLobbies && noticeLobby == 0 && !IsMember(from)) RefreshMembers();
-			if (publicLobbies || noticeLobby != 0 || IsMember(from)) SteamNetworkingMessages()->AcceptSessionWithUser(request->m_identityRemote);
+			if (!publicLobbies && !IsMember(from)) RefreshMembers();
+			if (publicLobbies || IsMember(from)) SteamNetworkingMessages()->AcceptSessionWithUser(request->m_identityRemote);
 		}
 		int failedSessions = 0;
 		void SteamEvents::OnSessionFailed(SteamNetworkingMessagesSessionFailed_t* failure) {
@@ -994,7 +764,6 @@ namespace KeeperForge2 {
 		// listed host.
 		ULONGLONG lastStrangerRefresh = 0;
 		bool Accepted(SteamId from, const std::uint8_t* data) {
-			if (selfBlocked || IsShutOut(from)) return false;
 			if (IsMember(from)) return true;
 			if (!publicLobbies || !SameTag(data + 5)) return false;
 			const auto address = AddressOf(from);
@@ -1071,104 +840,6 @@ namespace KeeperForge2 {
 		// The Steam thread's id: Steam's returned text is freed by SteamAPI_RunCallbacks there, and must not be freed by
 		// hand in the middle of a callback.
 		std::atomic<DWORD> steamThreadId = 0;
-		// ---- Who is online (RequestOnlineCount). Every machine with Steam multiplayer on, unless banned, keeps an
-		// invisible lobby of its own (its second one besides the notice board) with data "kf2online" = 1, "kf2pfrom" =
-		// its Steam id and "kf2pstate" = game, lobby or menu. Nobody joins them; a search counts them, one per account.
-		constexpr const char* PresenceKey = "kf2online";
-		constexpr const char* PresenceFromKey = "kf2pfrom";
-		constexpr const char* PresenceStateKey = "kf2pstate";
-		constexpr int MaxOnlineResults = 500;
-		SteamId presenceLobby = 0;
-		bool presenceCreating = false;
-		ULONGLONG lastPresenceTry = 0;
-		std::string presenceState;
-		// A game turn of a multiplayer game lately (OnGameTurn).
-		std::atomic<ULONGLONG> lastGameTurn = 0;
-		std::atomic<bool> onlineRequested = false;
-		std::atomic<void (*)(const SteamMultiplayer::OnlineCount&)> onlineDone = nullptr;
-		const char* PresenceStateNow() {
-			const ULONGLONG now = GetTickCount64();
-			if (lastGameTurn != 0 && now - lastGameTurn < 5000) return "game";
-			if (lastLobbyDrawn != 0 && now - lastLobbyDrawn < 5000) return "lobby";
-			return "menu";
-		}
-		void SteamEvents::CreatePresenceLobby() {
-			const SteamAPICall_t call = SteamMatchmaking()->CreateLobby(k_ELobbyTypeInvisible, 1);
-			if (call == k_uAPICallInvalid) return;
-			presenceCreating = true;
-			presenceCreated.Set(call, this, &SteamEvents::OnPresenceLobbyCreated);
-		}
-		void SteamEvents::OnPresenceLobbyCreated(LobbyCreated_t* result, bool ioFailure) {
-			presenceCreating = false;
-			if (ioFailure || result->m_eResult != k_EResultOK) {
-				Logger::Debug("Steam: could not make the online lobby (result " + std::to_string(ioFailure ? 0 : static_cast<int>(result->m_eResult)) + "); trying again later.");
-				return;
-			}
-			if (selfBlocked) {
-				SteamMatchmaking()->LeaveLobby(CSteamID(result->m_ulSteamIDLobby));
-				return;
-			}
-			presenceLobby = result->m_ulSteamIDLobby;
-			presenceState.clear();
-			ISteamMatchmaking* matchmaking = SteamMatchmaking();
-			matchmaking->SetLobbyData(CSteamID(presenceLobby), PresenceKey, "1");
-			matchmaking->SetLobbyData(CSteamID(presenceLobby), PresenceFromKey, std::to_string(mySteam).c_str());
-		}
-		void SteamEvents::SearchOnline() {
-			ISteamMatchmaking* matchmaking = SteamMatchmaking();
-			matchmaking->AddRequestLobbyListStringFilter(PresenceKey, "1", k_ELobbyComparisonEqual);
-			matchmaking->AddRequestLobbyListDistanceFilter(k_ELobbyDistanceFilterWorldwide);
-			matchmaking->AddRequestLobbyListResultCountFilter(MaxOnlineResults);
-			const SteamAPICall_t call = matchmaking->RequestLobbyList();
-			if (call != k_uAPICallInvalid) onlineListed.Set(call, this, &SteamEvents::OnOnlineList);
-			else if (const auto done = onlineDone.exchange(nullptr)) done({ 1, 0, 0, false });
-		}
-		void SteamEvents::OnOnlineList(LobbyMatchList_t* result, bool ioFailure) {
-			const std::uint32_t found = ioFailure ? 0 : result->m_nLobbiesMatching;
-			std::unordered_map<SteamId, std::string> players;
-			for (std::uint32_t i = 0; i < found; ++i) {
-				const CSteamID entry = SteamMatchmaking()->GetLobbyByIndex(static_cast<int>(i));
-				const SteamId player = LobbyDataId(entry.ConvertToUint64(), PresenceFromKey);
-				if (player == 0) continue;
-				const char* state = SteamMatchmaking()->GetLobbyData(entry, PresenceStateKey);
-				players[player] = state != nullptr ? state : "";
-			}
-			// This machine, whether or not the search showed its own.
-			players[mySteam] = PresenceStateNow();
-			SteamMultiplayer::OnlineCount count;
-			count.total = static_cast<int>(players.size());
-			for (const auto& [player, state] : players) {
-				if (state == "game") ++count.inGame;
-				else if (state == "lobby") ++count.inLobby;
-			}
-			count.atLeast = found >= static_cast<std::uint32_t>(MaxOnlineResults);
-			if (const auto done = onlineDone.exchange(nullptr)) done(count);
-		}
-		// Steam thread, every pass: our online lobby kept (left while banned) and its state current, and a count asked for.
-		void ServicePresence() {
-			const ULONGLONG now = GetTickCount64();
-			if (selfBlocked) {
-				if (presenceLobby != 0) {
-					SteamMatchmaking()->LeaveLobby(CSteamID(presenceLobby));
-					presenceLobby = 0;
-				}
-			}
-			else if (presenceLobby == 0) {
-				if (!presenceCreating && (lastPresenceTry == 0 || now - lastPresenceTry >= 30000)) {
-					lastPresenceTry = now;
-					events->CreatePresenceLobby();
-				}
-			}
-			else if (const std::string state = PresenceStateNow(); state != presenceState) {
-				presenceState = state;
-				SteamMatchmaking()->SetLobbyData(CSteamID(presenceLobby), PresenceStateKey, state.c_str());
-			}
-			if (onlineRequested && !events->Searching()) {
-				onlineRequested = false;
-				events->SearchOnline();
-			}
-		}
-
 		// ---- Ping (RequestPing): Steam's relay network measures its round trip time to each of Steam's data centers
 		// (points of presence); a request has it measured again now, then reports the nearest ones and our lobby members.
 		constexpr ULONGLONG PingWaitMilliseconds = 15000;
@@ -1247,11 +918,8 @@ namespace KeeperForge2 {
 			steamThreadId = GetCurrentThreadId();
 			// Callbacks are registered by this object; SteamAPI_RunCallbacks below delivers them on this thread.
 			events = new SteamEvents();
-			// A ban this machine already knows of is known before any lobby.
 			for (const auto handler : tickHandlers) handler();
-			bool blocked = selfBlocked;
-			if (blocked) Logger::Info("Steam: this account is banned from KeeperForge2 lobbies; Steam multiplayer stays off until the ban ends.");
-			else if (wantedLobby != 0) Join(wantedLobby);
+			if (wantedLobby != 0) Join(wantedLobby);
 			else events->CreateLobby();
 			ULONGLONG lastTick = GetTickCount64();
 			ULONGLONG lastRefresh = 0;
@@ -1272,17 +940,6 @@ namespace KeeperForge2 {
 				if (now - lastTick >= 1000) {
 					lastTick = now;
 					for (const auto handler : tickHandlers) handler();
-					if (const bool blockedNow = selfBlocked; blockedNow != blocked) {
-						blocked = blockedNow;
-						if (blocked) {
-							Logger::Info("Steam: this account is banned from KeeperForge2 lobbies; leaving the lobby, Steam multiplayer is off until the ban ends.");
-							LeaveLobby();
-						}
-						else {
-							Logger::Info("Steam: the ban is over; Steam multiplayer is on again.");
-							events->CreateLobby();
-						}
-					}
 				}
 				// Members are refreshed on Steam's lobby updates; this only catches anything missed.
 				if (now - lastRefresh >= 1000) {
@@ -1314,8 +971,14 @@ namespace KeeperForge2 {
 					}
 				}
 				SendOutgoingMessages();
-				ServiceNotices();
-				ServicePresence();
+				{
+					SteamId current = 0;
+					{
+						std::lock_guard lock(stateMutex);
+						current = lobby;
+					}
+					PutMyData(current, false);
+				}
 				ServicePing();
 				ReceivePackets();
 				Sleep(2);
@@ -1496,31 +1159,15 @@ namespace KeeperForge2 {
 		if (time == 0) return std::nullopt;
 		return static_cast<std::int64_t>(time);
 	}
-	void SteamMultiplayer::SetMemberFilter(bool (*allowed)(std::uint64_t)) { memberFilter = allowed; }
-	void SteamMultiplayer::SetSelfBlocked(bool blocked) { selfBlocked = blocked; }
-	void SteamMultiplayer::SetBlockedAttemptHandler(void (*handler)()) { blockedAttemptHandler = handler; }
 	void SteamMultiplayer::AddTickHandler(void (*handler)()) {
 		// Set before Steam starts (Install order), so the Steam thread never sees the list change.
 		if (handler != nullptr) tickHandlers.push_back(handler);
-	}
-	bool SteamMultiplayer::RequestOnlineCount(void (*done)(const OnlineCount&)) {
-		if (!active || selfBlocked || done == nullptr) return false;
-		onlineDone = done;
-		onlineRequested = true;
-		return true;
 	}
 	bool SteamMultiplayer::RequestPing(void (*done)(const PingReport&)) {
 		if (!active || done == nullptr) return false;
 		pingDone = done;
 		pingRequested = true;
 		return true;
-	}
-	void SteamMultiplayer::SetStandingPost(const std::string& text) {
-		if (text.size() > static_cast<std::size_t>(MaxLobbyMessageBytes - 100)) return;
-		std::lock_guard lock(stateMutex);
-		if (text == standingText) return;
-		standingText = text;
-		standingChanged = true;
 	}
 	std::string SteamMultiplayer::NameOf(std::uint64_t steamId) {
 		if (!active || steamId == 0) return {};
@@ -1530,18 +1177,30 @@ namespace KeeperForge2 {
 		return text;
 	}
 	bool SteamMultiplayer::IsInLobby(std::uint64_t steamId) { return active && steamId != 0 && IsMember(steamId); }
-	void SteamMultiplayer::ShutOut(std::uint64_t steamId) {
-		if (!active || steamId == 0) return;
+	void SteamMultiplayer::SetMyData(const std::string& key, const std::string& value) {
+		if (key.empty()) return;
 		std::lock_guard lock(stateMutex);
-		shutOutRequests.push_back(steamId);
+		auto& kept = myData[key];
+		if (kept == value) return;
+		kept = value;
+		myDataChanged = true;
 	}
-	void SteamMultiplayer::LeaveLobbyKicked() { if (active) leaveRequested = true; }
-	bool SteamMultiplayer::PostToEveryone(const std::string& text) {
-		if (!active || text.empty() || text.size() > static_cast<std::size_t>(MaxLobbyMessageBytes - 100)) return false;
-		std::lock_guard lock(stateMutex);
-		const std::string id = std::to_string(mySteam) + "-" + std::to_string(GetTickCount64()) + "-" + std::to_string(++noticeCounter);
-		noticesToPost.push_back({ id, text, 0 });
-		return true;
+	std::string SteamMultiplayer::MemberData(std::uint64_t steamId, const std::string& key) {
+		if (!active || steamId == 0 || key.empty()) return {};
+		SteamId current = 0;
+		{
+			std::lock_guard lock(stateMutex);
+			if (steamId == mySteam) {
+				const auto found = myData.find(key);
+				return found != myData.end() ? found->second : std::string();
+			}
+			current = lobby;
+		}
+		if (current == 0 || !IsMember(steamId)) return {};
+		const char* data = SteamMatchmaking()->GetLobbyMemberData(CSteamID(current), CSteamID(steamId), key.c_str());
+		std::string text = data != nullptr ? data : "";
+		if (GetCurrentThreadId() != steamThreadId.load()) SteamAPI_ReleaseCurrentThreadMemory();
+		return text;
 	}
 	void SteamMultiplayer::AddMemberJoinedHandler(void (*handler)(std::uint64_t)) {
 		// Set before Steam starts (Install order), so the Steam thread never sees the list change.
@@ -1560,7 +1219,6 @@ namespace KeeperForge2 {
 
 	void SteamMultiplayer::OnGameTurn() {
 		const ULONGLONG now = GetTickCount64();
-		lastGameTurn = now;
 		const ULONGLONG gap = lastTurnTime != 0 ? now - lastTurnTime : 0;
 		lastTurnTime = now;
 		if (gap < StallMs || gap > 600000 || stallLines >= MaxStallLines) return;
@@ -1680,19 +1338,13 @@ namespace KeeperForge2 {
 	std::uint64_t SteamMultiplayer::MySteamId() { return 0; }
 	bool SteamMultiplayer::SendLobbyMessage(const std::string&) { return false; }
 	void SteamMultiplayer::AddLobbyMessageHandler(void (*)(std::uint64_t, const std::string&)) {}
-	bool SteamMultiplayer::PostToEveryone(const std::string&) { return false; }
 	std::optional<std::int64_t> SteamMultiplayer::ServerTime() { return std::nullopt; }
-	void SteamMultiplayer::SetMemberFilter(bool (*)(std::uint64_t)) {}
-	void SteamMultiplayer::SetSelfBlocked(bool) {}
-	void SteamMultiplayer::SetBlockedAttemptHandler(void (*)()) {}
 	void SteamMultiplayer::AddTickHandler(void (*)()) {}
-	void SteamMultiplayer::SetStandingPost(const std::string&) {}
-	bool SteamMultiplayer::RequestOnlineCount(void (*)(const OnlineCount&)) { return false; }
 	bool SteamMultiplayer::RequestPing(void (*)(const PingReport&)) { return false; }
 	std::string SteamMultiplayer::NameOf(std::uint64_t) { return {}; }
 	bool SteamMultiplayer::IsInLobby(std::uint64_t) { return false; }
-	void SteamMultiplayer::ShutOut(std::uint64_t) {}
-	void SteamMultiplayer::LeaveLobbyKicked() {}
+	void SteamMultiplayer::SetMyData(const std::string&, const std::string&) {}
+	std::string SteamMultiplayer::MemberData(std::uint64_t, const std::string&) { return {}; }
 	void SteamMultiplayer::AddMemberJoinedHandler(void (*)(std::uint64_t)) {}
 	void SteamMultiplayer::OnLobbyDrawn() {}
 	std::string SteamMultiplayer::MyName() { return {}; }

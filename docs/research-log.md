@@ -2021,3 +2021,360 @@
   could not be sized; shown there now (renderer.md). Not built or tested.
 - 2026-12-04: tested [user]: Windows' pointer over the frame and the game (windowed), and scrolling the game settings' room list with the
   Arcane Vault.
+- 2026-12-04: first co-op campaign game on two machines ended by itself 7 s in [user]. The log's only sign is ModCheck: mods not the same.
+  The game ends a level after resyncs that do not help, and its "Need To Resync" line was not in our log; it is now. Not built or tested.
+- 2026-12-05: Quuz's unpublished Flame backstab fix (straight behind gave no bonus) is for Flame's newer fold; ours keeps the game's,
+  where it cannot happen. Found instead: one angle from the front (0x7FF) got the full bonus; fixed (game-fixes.md). Not built or tested.
+- 2026-12-05: theme park idea [user's wish] (TycoonMod/DESIGN.md in KeeperForge2_Mods). Found the game's walk-to: 0x471890 (state 6,
+  MoveTo); creatures only use their own keeper's rooms (creature-behavior.md).
+- 2026-12-05: IModGame::WalkCreatureTo and IsCreatureWalking added (0x471890, idle on arrival, as PossessionActions), with a walking
+  test in KeeperForge2_Mods' TycoonMod. Not built or tested.
+- 2026-12-05: tested [user]: WalkCreatureTo (the Tycoon walking test: creatures walk off every 15 s), and the editor's Workshop order.
+- 2026-12-05: IModGame::HoldCreature, ReleaseCreature, IsCreatureHeld (think hooked, 0x476FC0). Dead end: the game's own suspend
+  counter (state block + 0x44) is cleared by every state change and freezes the animation. Not built or tested.
+- 2026-12-05: tested [user, log]: HoldCreature (Tycoon's test: 47 creatures held as they arrived over 22 rounds, let go each round, no warnings).
+- 2026-12-05: Tycoon map: section headers of every level file, and the description flags of multiplayer maps (0x0C04) surveyed
+  (level-files.md). The map list's use of those bits not found yet.
+- 2026-12-05: level files surveyed further: dates are 10 bytes; the .kwd's 4 byte entries after the file list are the creature types the
+  level uses, inside the list's block; description +0x6404 is the number of keepers (level-files.md). Tycoon Park made from scratch by
+  the mod's make_map.py. IModGame::StopComputerPlayer added. Not built or tested.
+- 2026-12-08: Tycoon Park: the middle walkway became Impenetrable Rock, an entrance in each park (the map loaded in game). Read how
+  the "Receive Imps" special makes creatures (0x4A4ADA calling 0x4B78D0) for IModGame::AddCreature; RemoveCreature as the editor's
+  Delete. Tycoon's visitors and entry fee written on them. Not built or tested.
+- 2026-12-10: Tycoon, the rest of it in one go (not built or tested, at the owner's wish; bugs fixed at the end). Found: in skirmish and
+  multiplayer the world's set-up gives every keeper the lobby's room, trap, door and keeper spell lists after the level's own, so a map's
+  availability is overruled there (room-types.md); the four setters and their states. Alliances: a byte for each player number at player
+  + 0x1AE, read by the enemy test 0x4BF390 and the ally test 0x4BF3D0. Added IModGame::SetAvailable and SetAllied. The tile drawer's
+  whole-tile pieces go through the engine's + 0xF4 and quarter pieces through + 0xF0 (0x43C310), so a room's whole floor piece (the
+  tenth, on tiles whose eight neighbours are the same room) should reach IModMeshes::OnTile [unverified in game]; Tycoon draws its
+  rides' moving parts with it on "LAIR9".
+- 2026-12-10: Tycoon Park made 64 x 64 (the owner: 128 took visitors too long). Entrances are the visitors' keeper's Claimed Path; the
+  game's claim rule for allied tiles was not found quickly (the small tile tests at 0x453C10 to 0x454040 are about walls), so the mod
+  puts any entrance tile back every second with the new IModGame::SetTile (the map's setter 0x44FC40 and the rooms' refresh 0x4ECDB0,
+  as the level editor paints). The park's rooms use the Treasury's floor pieces (owner's wish); rides are drawn on "Treasury9".
+- 2026-12-10: a Flame crash report (C0000005 at 0x45E148): a creature that is not a worker with the Imp's Teleport. The spell
+  choice 0x45CB00 reads the spell's shot data (world vtable + 0x1B0) with no null check; workers never get there. Fixed in GameFixes
+  (game-fixes.md). Also present in Flame.
+- 2026-12-10: digging marks: the tag (0x512A20, per tile 0x512D20) only asks the terrain's flag 8 (can be dug) and adds a dig or gold
+  task; tile + 0xB bit 1 makes a task of kind 0xB instead. No owner test there. In Terrain.kwd the flags are the dword at record + 0x190
+  (Reinforced Wall 0x1003286D: 8 set). Whether the hand or the Imps' job search refuse a keeper's own wall is not looked at yet.
+  IModGame::SetTile now takes a room's tile out of its room first (as the editor's PaintTile, sale price 0). Tycoon's Wall room uses it.
+- 2026-12-10: Tycoon Park ended at once with "press Space for the debriefing": the skirmish/multiplayer win check (around 0x4BF0A8)
+  counts the other keepers still in play (player + 0x19A 0 or 2) and gives a win (PlayerSetStatus 0x4BE630, 2) when all of them are
+  allies (player + 0x1AE + their number), which Tycoon makes them. Added IModEvents::OnPlayerResult, asked first in CustomCampaign's
+  existing hook of 0x4BE630; Tycoon refuses every result on its map.
+- 2026-12-10: Tycoon stuttered: OnTile meshes are read as each is first drawn. 0x57EF30's second argument reads a new name's file at
+  once (0x57D270); IModMeshes::Preload uses it. Tycoon reads its ride frames at the first game turn, looks the map over every turn,
+  and its art is lighter.
+- 2026-12-10: Tycoon's visitors showed they wanted to leave (their keeper has no lairs, food or pay). Anger is at state block + 0x20
+  (six values, threshold, mood at + 0x3C); added IModGame::CalmCreature, which Tycoon calls for each visitor every second.
+- 2026-12-10: Scorpio's vampire mod (flight, teleports) read: it set the type's Can Fly flag for one creature around the game's
+  "in the air" test (0x48ED40) and jumped with 0x4B5560 and 0x48ECE0. Made into IModGame::SetCreatureFlying, TeleportCreature and
+  IsTileOpen (CreatureFlight, creature-flight.md), and the VampireMod in KeeperForge2_Mods. His flight meshes are made from the
+  game's Vampire meshes, so they are not taken.
+- 2026-12-11: went through 20 saved Flame issues (crash logs from Flame's crash handler: the faulting address, registers and each
+  thread's stack with Flame's names; the DKII addresses are DKII-DX.exe's own). Fixed or guarded (game-fixes.md): leaving the dungeon
+  with no room underfoot (0x45A059), a hero worker's work search with no task list (0x508210), path search for a creature with no
+  owner (0x4D0EA2), a room with no type data (0x4E7CDC), an engine thing placed off the map (0x446F65), and always seen terrain
+  (flag 0x200, only read for skirmish and multiplayer with fog). Already fixed: the pixel converter at 0x5FCB80. Not ours: Flame's
+  own patch.dll replacement (gog::FakeSurface / Fake_Redraw crashes and breakpoints, the Wine GetFileVersionInfoExW loop); our
+  renderer and launcher take its place. Camera angle at high resolutions: WidescreenCamera already keeps the 640x480 framing.
+  Left (no cause found from one log): garbage thing pointers in the world tick (0x4B7851, ESI 0x12EF70FF) and the creature think
+  (0x4770FA, ESI 0x1183FFFF), a stale tile thing list in the tile draw (0x43CD0B, vtable 0x724), a thing whose own tag is not
+  in the thing table (0x4B4A6D, a dead body), an object linked to a missing owner thing while a level loads (0x4B4C5C), and QMIXER
+  freeing a wave on the sound thread while the main thread waits on it (0x1800D016). The computer player not finding gold (Quuz)
+  is behavior, not a crash: not looked at yet.
+- 2026-12-11: the computer player and gold (Quuz's Flame issue: ignores single veins, freezes with no gold, gem seams break it).
+  The gold search 0x501C10 keeps four gold areas but + 0x9A (the area in use) is only ever written 0, so only the nearest is
+  tried; gems have a gold value (3000) so a gem seam is an area that never runs out; the room planner 0x4FC690 starts a dig to
+  gold without 0x4FD590's "does the area hold gold" test, so with none known it dug toward (0, 0) over and over and never got to
+  Create Gold (keeper spell 13). Fixed both (an unreachable area is set aside for 2400 game turns; no gold known leaves state 0).
+  Dead end: the four-area list keeps a stale largest distance once full, so a farther area can replace a nearer one in slots 1..3,
+  but slot 0 is always right and nothing uses 1..3, so left.
+  Details in game-fixes.md, "Computer player gold".
+- 2026-12-11: gem seams and the computer's rooms: the room place search (0x5012A0) takes any tile that can be dug, gems too,
+  and the build (state 3, 0x4FD2B0) then waits on the gem for ever. A tile that is both taggable and impenetrable (Gems, Fog Of
+  War, Claim Scan) now refuses the place (0x501589). game-fixes.md, "Computer player gold".
+- 2026-12-11: gem seams as gold areas: their place is the nearest non-impenetrable tile to the middle, which can be on the
+  far side or beyond state 6's six rings of gold tagging, so the computer "reached" it again and again with no gem tagged.
+  An area whose place has no gold now gets the tile touching the seam nearest its rooms (open first, never its own walls).
+- 2026-12-11: Flame issues 78 to 102 (all still open on Flame's GitHub, so ours to fix). Fixed: 99 (the threat response's pull
+  back half picked a creature it could not lift for ever, and the computer does nothing else while a response is open; same
+  penalty as the drop half, plus a 2400-tick guard), 87 (Possession's own mana per second never charged), 86 (speed keys limited
+  to 4 to 15 while the options give 2 to 16), 79 (the Workshop drops the research bonuses it works out), 84 (Imprison mark kept
+  after a change of owner), 101 in part (Training Room drops past the training cap), 83 (Chicken object lacks the shadow flag).
+  Added: 95 (the computer heals its torture victims). Dead ends: no computer code drops creatures into the Workshop or Library
+  (101's other half); the Goblin's anger text ids in Creatures.kwd look right (85); the Bile Demon's idle shot field not found
+  (92). Details: game-fixes.md, flame-port.md.
+- 2026-12-11 (later): the rest of Flame issues 78 to 102. Fixed: 91's other half (the wall repair state removed its task only
+  for kind 6, its own kind is 0x10, so the Imp came back for ever), 101's other half (the "no work" answer drops a creature into
+  a liked job's room with no work there), 100 (each enemy's breach count and saved breaches run out for good), 98 (one tile left
+  of a room counted as having it). Added: 102 (the computer answers enemies near its heart), 96 (with no Portal to dig to, the
+  nearest neutral room within the level's "neutral room range from heart"). Found unused: the level's "build lost room after",
+  "special range", "special search chance", "special find chance" and "neutral room range from heart" are read and never used.
+  Left: 85 (the Goblin's ids in Creatures.kwd and Speech.str look right; Speech.str's strings are packed), 92, 94 (Summon Horny
+  is refused while a Horned Reaper is still the keeper's), 80 (traps are obstacles only while possessing; making them always so
+  would block corridors), 97 (unclear), 93, 78, 81, 82, 88 (need the game running).
+- 2026-12-12: the online command counted only the player asking. Each machine's online lobby was made with room for 1
+  member, so it was full with its maker alone, and Steam's lobby search leaves out full lobbies (the notice board,
+  made with room for 2, was found). Now room for 2. The moderation commands (rank changes, notify, kick, ban,
+  tempban, unban, bans, steamid64), ranks.dat, bans.dat and the notice board were removed at the owner's request;
+  ranks stay for name colors only. The launcher became a window of its own (console, figures, command box); the
+  game and the renderer process send it their lines through a named pipe instead of sharing a console.
+- 2026-12-12: Flame issues 80 and 97, as the owner decided. 80: the possession test in the steering obstacles (0x4D1447)
+  is gone, so traps are obstacles always. 97 means the computer selling rooms it captured when short of gold: it never sells
+  anything (no call to 0x4C5DB0 with a refund from its code). Captures go through 0x452D38 and 0x5195D7 (both add the tile to
+  the new owner's room); ours notes them, and the computer sells them one a second under 1000 gold.
+- 2026-12-13: the loading screen (0x511020) is drawn once per load: every caller shows it and right away calls 0x511150,
+  which frees its picture, and the load then runs with nothing drawn until the next frame. (A feature that drew
+  KeeperForge2 and what is loading on the title and loading screens was written on this, then deleted on 2026-12-14
+  at the owner's wish, before any release.)
+- 2026-12-14: an ultrawide player reported the screen "not supported at all" (no details). Found in our source: our
+  DirectDraw lists only 4:3 sizes and the desktop's, and Widescreen only added missing sizes to the game's list when
+  patch.dll was loaded, so with our renderer the menu's widened size and hand-set resolutions fell back to other sizes.
+  Now added for our DirectDraw too, and resolution may be up to 15360 wide (7680x4320's pixels at most). Not confirmed
+  as the reported cause. The "too filtered" interface look from the same report: SMAA/FXAA run over the finished frame,
+  panels and text included (renderer.md), and the main menu is drawn 480 tall and scaled up (menu_height). msaa leaves
+  the 2D parts as they are; a higher menu_height makes the menu sharper.
+- 2026-12-14: the cpu, ram, gpu, fps, stats and reset console commands were removed: the launcher's side panel shows
+  everything they did, and its Reset figures button sends the game ConsolePipe::ResetStatsCommand.
+- 2026-12-14: the online, ranks and clear console commands were removed, and with online the invisible Steam lobby each
+  machine kept so it could be counted (SteamMultiplayer's presence lobby). ping and help are what is left.
+- 2026-12-14: the launcher panel's GPU load said "not known here" and its VRAM 0 MB while the game ran with the renderer
+  process (Vulkan): both were measured only for the game's own process (DXGI QueryVideoMemoryInfo is per process; the
+  GPU Engine instances were filtered by the game's pid), and the renderer process does the drawing. Now both count the
+  renderer process too, VRAM from the GPU Process Memory counters. Not tested yet.
+- 2026-12-14: keeper colors in the multiplayer lobby (window 32, same list and free column as skirmish). Each player
+  colors their own keeper and anyone the computer players; shared as Steam lobby member data (kf2kc, kf2kcb), humans
+  matched to slots by name. The creator's, friends' and admins' Game's color is their rank's (rainbow, gold, dark red),
+  checked by Steam account on every machine. Not tested yet.
+- 2026-12-14: alliances (docs/game/alliances.md). Both players must act (offer 0x76, accept 0x7B); the action handlers
+  are in the table set up at 0x5124xx (0x76 at 0x513EE0, 0x7A at 0x513F60, 0x7B at 0x513FF0). Computer players never
+  accept, so the ally window did nothing with them; ComputerAllies accepts for them in the offer's own handling.
+  Found by following the kinds pushed by the ally button (0x425B50) to the table, after a first guess (kind 57 at
+  0x6A564C, stride 0x14 from there) pointed at the wrong handlers: the table's entries start with the kind.
+- 2026-12-14: the rainbow keeper color in the game: kept recolored cache areas and the minimap's entries are colored
+  again at each 0.75 s step (keeper-colors.md). Not tested yet.
+- 2026-12-14: tested: multiplayer keeper colors went back to config.yml's skirmish ones in a game hosted with only
+  computer players, the rainbow stopped, and the ally window never opened. That game runs in the skirmish play mode
+  (its session options were not the host's; it ran at 1 fps unseen), and colors, the ally window (0x425070) and the
+  alliance accept all went by the play mode. Now a game started from the multiplayer lobby is known by KeeperColors
+  at world setup, and the ally window gets the multiplayer mode for its own call.
+- 2026-12-14: tested: the rainbow floors only changed after switching windows; the log kept one recolored area at a time,
+  each keeper texture at 0, 0 of the same surface. That surface is a step on the way: it is painted on into the cache.
+  KeeperColors now follows that second paint. The options menu's buttons keep the window they open at + 0xE (not
+  + 0x16), so the Alliances button's model (End Game, 34) was not found.
+- 2026-12-14: the game's own ally button is window 39's second button, beside the objectives button (Flame's layout:
+  x 88, sprite 0x99, text 262, the ally window's title). Its click 0x4247F0 calls 0x425070 and its tick 0x424810 hides
+  it outside play mode 3, so it never showed in a game hosted with only computer players. The tick is hooked now; the
+  options menu's Alliances button (the stand-in) is taken out.
+- 2026-12-14: tested: the ally window's text flashed. GuiTextCache drew a view in full for only 0.5 s after a change;
+  the rainbow changes the creator's row every 0.75 s, so each change hit a run that was leaving lines out, and the late
+  clear wiped them for a frame. Now 2 s, and changes in runs drawn in full count too.
+- 2026-12-14: CRT effect (crt_effect, off by default; renderer.md): one pass after the anti-aliasing over the whole
+  frame in all three backends and the renderer process. Vulkan's shader (crt.frag) needs compile_vulkan_shaders.bat;
+  until then the backend logs that it is not built. Not built or tested.
+- 2026-12-14: CRT effect in Vulkan with SMAA: black after the videos, nothing in the logs. The SMAA output image was
+  made without the sampled usage (it was only copied before), so the CRT pass could not read it. Fixed; retest.
+- 2026-12-14: CRT flashes: the new "now showing" log lines (DirectDrawLayer) showed the game alternating its frame and
+  a whole screen picture every few ms as the menus start and as a level loads. The effect covered only the frame, so
+  every other picture was plain. Now the CRT covers screen pictures too, in all three backends. Retest.
+- 2026-12-14: slow start: the log showed about 4.5 s between "Runtime initialized" and the game making its window, all in
+  the features' Install. Each hook put in took a snapshot of every thread on the PC (CreateToolhelp32Snapshot) and
+  suspended and resumed the game's other threads. During the start on the game's main thread (before the game's entry)
+  no other thread runs the game's code, so hooks in the exe now skip that (HookManager::SetStartingUp). The log now
+  says how long the set-up took ("features and mods set up in"). Not yet measured after the change. The renderer
+  process (about 1 s to start Vulkan) is only started when the game first draws; starting it earlier is a possible
+  further gain.
+- 2026-12-14: renderer process started early: Init is sent as soon as the game's main window is handed over, and
+  waited for when the game first draws (renderer-process.md). Should take about 1 s off the black screen before the
+  videos. Not yet built or measured.
+- 2026-12-14: start-up measured after the two changes: set-up 187 ms (was about 4500), first video 3.8 s after the
+  launcher starts the game (was 8.6 s); the renderer process starts on the window as planned.
+- 2026-12-14: the ally window still flashed with the text cache drawing it in full for 2 s after a change. Its view
+  (interface + 0x1984, verified at 0x42547F / 0x4255D1) is now left out of the cache entirely. Retest.
+- 2026-12-15: tested: the ally window no longer flashes with its view left out of the text cache.
+- 2026-12-15: test maps (Tools/TestMaps/make_test_maps.py): a survey of the stock levels' things showed room records only for
+  hearts and hero gates (terrain 14, 33, 34, 37, 40); other rooms come from the map's tiles. Hero creatures most often have
+  flags 9, +0x1A 3, +0x1B 19, +0x1E 255. Keeper spells' order: Heal is 10, as the computer's heal fix uses. Not yet tried in game.
+- 2026-12-15: test maps played. Tested: the computer keeper goes for reachable gold, defends its heart and attacks more
+  than once; creatures steer around solid traps. The stuck-walking log lines come mostly while the game is paused (Esc
+  menu) or in the background: not real. The untested fixes now each log once when they first act (GameFixActed and
+  LogOnce in GameFixes.cpp, the chickens' shadow in CreatureFixes.cpp); the wall repair and speed key fixes are byte
+  patches with nothing to log from.
+- 2026-12-15: the two test maps replaced by one, KF2 Auto Test: the player sealed away, two computer keepers (one rich, one poor) laid out to set off the untested fixes by themselves. Not yet played.
+- 2026-12-15: KF2 Auto Test run (build 1033F323) logged: chickens' shadow flag, a neutral room (Library) handed to a computer
+  with range 25 (so the lobby's computer players have one), backstab's facing, the training cap. Not seen in 16 minutes:
+  lost room rebuild (2-tile Workshop), healing prisoners, selling captured rooms, the drop penalty, rooms with no work,
+  leaving, hero workers. The map now has a 3-tile Lair for the rich computer, a larger Library bait, and a hero squad
+  against each computer's land.
+- 2026-12-16: KF2 Auto Test run, 28 minutes (build ED301977): the planner's "has it" check (0x4F940C, 0x4F94A6) was not
+  called once. 0x4F93B0 returns at once while bit 0x10 of the computer's flags is set (a build target is pending, its type
+  at +0x99), and asks about a room type only when that type's state (0x4BAB20) is 3 [verified in the export]. In skirmish
+  and multiplayer (game mode 2 or 3), each keeper's room, trap, door and spell states are overwritten at level start by
+  the front end's lists (made from the .kwd files, not the level), unless world +0x7239 has bit 0x80 [verified: the
+  level start loop, front end 0x5488A0]; so a map's own availability does not count there. Heal's state was 1 for a
+  computer. A debug line now gives the planner's state and room states when it changes.
+- 2026-12-16: correction to the entry above. The next run (build 43CB6F0B) showed both computers with every room and Heal
+  at state 4, the map's own value, so the front end's lists did not replace them there. State 4 is not "available": the
+  room panel (0x410AE0) shows a type with 4 only while the keeper owns one of it, and the planner, research and Heal all
+  use 3. The test map used 4 (from a misread survey of stock levels), so nothing could be built or cast; it now uses 3.
+- 2026-12-16: KF2 Auto Test with availability 3 (build 43CB6F0B, 30 minutes): the planner now asks about rooms; it
+  counted the rich computer's 2-tile Workshop as lost (type 10). A computer cast Heal on a prisoner and the game refused
+  the cast (0x4BBD30 gives 0 for too little mana, the spell recharging, or the spot not allowed); the log now tells a
+  refused cast from one that worked. Nothing seen yet: selling captured rooms, the drop penalty, rooms with no work.
+- 2026-12-16: KF2 Auto Test (build 91C2B95C): Possession's own mana (25 on top of the creature's 678) and the Workshop's
+  research bonus (360 on top of 45) acted. The lost Workshop was counted again; the planner passes the room type in a
+  dword whose upper bytes are not cleared (logged 198033162 = 0x0BCDB00A, type 10), so the log now prints its low byte.
+  Heal on a prisoner was refused again; the refused line now gives the keeper's mana and Heal's last cast turn.
+- 2026-12-16: crash at 0x440494 (reading 0x5F) right after a Vampire first flew: the Vampire mod's AddEffect(431), an effect
+  id not in the stock Effects.kwd (1 to 370; Scorpio's ids were from his own). AddEffect now refuses an id the bridge has no
+  data for; the mod uses stock effects 130, 201 and 25.
+- 2026-12-16: KF2 Auto Test with your own Portal and no gold: every creature of yours went unpaid and left through the
+  Portal, with no crash, but the "leaving with no room underfoot" guard never acted: the leaving state's room check runs
+  once the creature stands on its Portal, so a normal walk out never reaches the no-room case. The old crash needs a
+  creature in that state away from its Portal, which a map cannot set up. The Portal and the gold change were taken out.
+  Later the same day: the leaving check now also logs once when it finds the room (the Portal) and lets the creature
+  leave, so a run where creatures leave shows the changed code ran; the poor computer (no gold, its own Portal) gives
+  the map's leavers.
+
+## 2026-12-16 (Auto Test map, computer behavior flags)
+- With Master Keeper as the lobby's computer type, the planner log showed behavior flags 0x056D955A for players 4
+  and 5 and 0x856D955A for player 6 (the map's idle computer): only it answers "no work" complaints. The complaint
+  needs a creature unhappy with "no work" as its top anger (0x4F9710 takes the highest of the six through
+  0x4871B0, case 3); no creature of the idle computer got there in about 15 minutes. No-work anger is added when a
+  creature's job search finds nothing (0x478260 area, and 0x478F00), by the type's data + 0x6C7 each time.
+
+## 2026-12-16 (bloom)
+- Bloom is laid over the frame at the game's EndScene, like the ray tracer's light, so the 2D panels and text drawn
+  after the scene never glow; it does not need the anti-aliasing branch's "world drawn" point (that branch is not
+  merged, owner's choice). Made in compute passes like the tracer's, because the layer can only draw into the frame.
+  The renderer protocol went to 7 (MakeBloom), skipping 6, which the unmerged anti-aliasing branch uses.
+
+## 2026-12-16 (texture upscaling)
+- Owner asked for textures upscaled to at least 64x64 and at most 512x512 (the game's are about 16 to 128 a side),
+  better quality, and the work done ahead (a tool or the launcher). Done instead as a disk cache
+  (KeeperForge2\cache\textures): the launcher cannot know which textures the game will use or how it samples them
+  (their key), while the cache makes every texture after its first upscale instant. Quality: x2 steps with
+  back-projection (our own; no trained model, per the no-third-party rule).
+
+## 2026-12-17 (texture upscaling cache)
+- The upscale cache's 128x128 pictures were pages of many small textures (sprites, cut-outs, wall pieces in squares of
+  16, 32 and 64), packed differently each game, so whole-picture keys rarely matched (137 of 400 in a second run).
+  Now cached per 16x16 piece in one compressed pack file. The x4 result on grainy stone showed worm-like streaks (the
+  edge-steered kernel following noise, again at each doubling); edges are now found once, on the original, and only
+  clear ones are followed.
+
+## 2026-12-17 (textures decoded ahead, the launcher's settings)
+- The game's texture file [verified in the export]: the names list at 0x79250C (count + 0x400, entries + 0x40C: name,
+  offset, next in its hash chain); at an entry's offset width, height and the compressed length, then the bytes
+  (0x5910D4). The compressed surface's paint (0x590740) locks the target, sets the decoder's output masks with
+  0x5B2450 (cdecl r, g, b, a; recomputed only when red or green change) and decodes with 0x5B26F0 (cdecl bytes,
+  pixels, pitch, width, height): whole 8x8 blocks, fixed work buffers, one rand() a call at 32 bits a pixel. The pages
+  are made with the format at 0x792D98 (0x592BD0). So the main menu can decode every texture as the pages get it,
+  without the game's surfaces: the upscale pass ahead (TexturePrepass).
+- The launcher's settings page reads what a setting can take from the same checks config.yml's loading uses
+  (ConfigCheck carries the words and the number range), so the page and the file never disagree.
+
+## 2026-12-17 (screen-space ambient occlusion)
+- GTAO from the depth buffer, beside the ray tracer's own. The game's depth z is turned into distance by a fit from its own
+  vertices each frame (1/w or w as a straight line of z), not by a reading of the game's projection; the first use logs
+  which fits and how well, to check. Each backend's depth buffer is now readable by compute passes.
+
+## 2026-12-19 (creatures turning into others)
+- 0x48B120 (fastcall, creature) raises a creature one level (not past 10), scales its most health, plays effect 0x153 and a sound,
+  and returns the level; the game's reborn creatures (0x487C70) are made with 0x4B78D0 and raised with it a level at a time
+  [verified]. CreatureTransform swaps a creature for a new type that way (docs/game/creature-transform.md).
+- Endless Keeper (KeeperFX mod, GPL-2.0): its design is to be ported as our own code, not its code (owner's choice). Its endless
+  16x16-chunk world cannot be had in DK2, which keeps one fixed map; phase 1 is one large map made from a seed.
+
+## 2026-12-19 (Endless Keeper mod, phase 1)
+- When a level's files are read: the front end's game start (0x525620 area) turns the level name 0x75AD57 narrow and calls the
+  world's level loader 0x50E620 (thiscall (world, name) ret 4) at 0x52565A, which formats "%sMaps\%s.kwd" and reads it and every
+  listed file through 0x51DE10 [verified in code]. World setup (0x50C800, our OnLevelStart) comes later, from 0x452CBA, so a mod
+  writing a level's files there would be too late. The mod API now has IModEvents::OnLevelLoad on 0x50E620. A joining player
+  reads the host's lobby list through 0x549F60 from the lobby message reader (0x5433F8), so shared settings are there before.
+- Shared settings hold 0 to 254 each, so a 32-bit seed does not fit in four. The Endless Keeper mod packs seed, size, keepers,
+  heroes, riches, rare biomes and 5 bits of its data files' hash into one number of 47 bits (one more than it, so 0 is "did not
+  arrive") and sends it as six digits of base 255.
+- Stock thumbnails are 128x128 at 24 bits (49206 bytes each, by their sizes), not 144 as our editor writes.
+- Terrain.kwd's ids beyond the basic ones [verified: its records' +0x1D6, low byte]: Fog Of War 27, Hero Gate Final 28, Hero
+  Gate Tile 29, Edge of Map 30, Mana Vault 31, Claimed Vault 32, Hero Gate 2x2 33, Hero Gate FrontEnd 34, Hero Lair 35, Hero
+  Stone Bridge 36, Hero Gate 3x1 37, Claim Scan 38, Mercenary Gate 39, Hero Portal 40, Crypt 41. Doors.kwd: Wooden 1, Steel 2,
+  Braced 3, Magic 4, Secret 5, Barricade 6, Hero Barricade 7, Hero Portcullis 8. Traps.kwd 1 to 16: Gas, Boulder, Sentry,
+  Alarm, Fireburst, Lightning, Freeze, Fear, Trigger, Spike, Guard Post, Magic Door, Spare Door 1, Hero Sentry, Hero Alarm,
+  Jack In The Box.
+- Not yet known: whether a map of Hero Lair tiles, neutral rooms out in the world and neutral creature records (0xC6, byte
+  +0x17 left 0) all load as hoped; the first Endless Keeper map tested will tell.
+
+## 2026-12-19 (Endless Keeper phase 3, mod API)
+- A player's availability lists [verified in 0x4BAAD0, rooms, and 0x4BAF40, spells]: count at player + 0x56 (rooms), + 0x5E
+  (traps), + 0x66 (doors), + 0x6E (spells); the list pointer 4 bytes after each. Entries are sorted by type: the type byte, then
+  the state dword at + 1; 9 bytes an entry, 17 for spells. The setters search back from index type - 1. IModGame::IsAvailable
+  reads them; RaiseCreatureLevel calls the level-up 0x48B120 as CreatureTransform does; GetTurnsPerSecond reads the session's
+  + 8 as Autosave does.
+- The Endless Keeper map's logs showed about 4 game turns a second over a skirmish; the mod's day clock now asks the game.
+
+## 2026-12-19 (slow creatures faster, ranged damage by level; written as CreatureBalance, docs/game/creature-balance.md)
+- Walk and run speed live in a type's live data at + 0x5B4 and + 0x5B8 (32 bit, the record's speed / the settings' + 0x40, per
+  turn), copied by 0x492320; movement reads them each time [verified]. Type data + 0x63A is the creature's size, not speed.
+  Stock walk speeds: 0.4 (Bile Demon, Stone Knight) to 0.7 tiles/s for most; run 0.56 to 1.26.
+- Melee damage (0x494D00): type data + 0x5C4 times the settings' + 0x117 table (16 bit percent by level) / 100 [verified].
+- Shots: + 0x13D is the damage (Data1), + 0x141 Data2, + 0x145 the caster's tag. Damage is dealt by the area handlers
+  0x4AC3C0 (fastcall shot; switch on shot data + 0x6B: 1, 2, 3, 4, 8) and the direct hit 0x4AC420 (thiscall, reads + 0x13D),
+  both through 0x4B2CE0 [verified]. Plan: hook both, scale + 0x13D by the caster creature's + 0x117 percent while the
+  original runs, then restore; two new session options (bits 0x02, 0x04 of the second flags byte).
+
+## 2026-12-21 (ui_anti_aliasing; the mods' texture cache kept)
+- The player asked for the panels and text to be smoothed again, but less: ui_anti_aliasing (0 to 100, default 80). The
+  world-only branch (2026-12-14) is left unmerged; instead the backend keeps a copy of the frame at the world's end and a
+  last pass mixes sharp and smoothed where the frame changed since (renderer.md, Anti-aliasing). Protocol 9. Not built
+  or tested; Vulkan needs ui_mix.frag compiled.
+- The mods' texture cache was made again at every start for four starts in a row ("the mods changed"), though the pack
+  file was whole (checked: 32,033 records, none damaged, no repeats). Its signature held when each file was written and
+  the mods' DLLs and .yml files, which change on every rebuild or copy, and when a mod writes its settings or progress.
+  It now holds the mods' names and their textures' contents only. Not built or tested.
+
+## 2026-12-23 (the Dwarf's unused mercenary look)
+- thesoles found unused mercenary textures. The texture file's names list has Mercenary_<name> for ten heroes, the Dwarf with
+  both halves; the game never asks for them: bank 1 (mercenaries) is built as "unique_<name>" at 0x59A3C0, and every engine
+  mesh gets two banks (0x57EF30's fourth argument, 2). The Dwarf's Unique_DWARF textures came out white in game earlier, so
+  its bank 1 is taken from Mercenary_DWARFback and Mercenary_DWARFfrnt through the existing 0x59A3C0 hook (ModPictures),
+  and the other nine heroes' Mercenary_ textures the same way, with mercenary-portal-look: alternate. Not built or tested.
+
+## 2026-12-21 (a map of modded rock and gold slow when zoomed out)
+- 60 fps up close; 55.6 fps over the 10 seconds in which the camera zoomed out to 73 pixels a tile, with 7.8 ms of shaping
+  a frame in the renderer process (1.5 to 5 before). From 70 to 100 pixels rock was still cut into 3 pieces an edge (9
+  triangles each) at medium: now 2 (4 triangles). Points shared by triangles are reshaped once a draw, and the meshes mods
+  name for tiles are no longer searched for by name each frame. Not built or tested, so the gain is not measured.
+
+## 2026-12-23 (a skirmish win no mod heard of)
+- Endless Keeper wrote no next region after the only rival's heart fell. Not the absent keepers: their hearts are destroyed
+  on turn 1 and they lose then. The winner's result is set inside the loser's call of 0x4BE630 (jump at 0x4BEFD6), so
+  IModEvents::OnPlayerResult was asked about the loss only. The hook now looks at who has a result after each call. Not
+  built or tested; found from the assembly and the log.
+
+## 2026-12-23 (computer keepers: heart defense and beaten enemies; ComputerKeepers, docs/game/computer-keepers.md)
+- The user saw computer keepers throw creatures at their heart with no real threat. Cause: the 8-tile circle (through
+  walls) of our heart response, and the game's threat response lifting the first fit creature of its list each pass,
+  with no test that it already stands at the threat. Replaced by an area of 3 steps over walkable tiles (water and lava
+  in) from the heart room's tile chain, a Call to Arms there, drops of creatures outside the area only, 5 quiet seconds to
+  end. Call to Arms: player + 0x76 bit 4, tile + 0x13A/+ 0x13C, object + 0x138, removed with action 0x3F (0x5136E0).
+- Knocked out enemies go to the Prison only when they carry the keeper's "high priority body" bit (0x46D810); the
+  computer's events redraw that bit on every enemy at each event, so ours is put back after each computer tick.
+- Our prisoner heal used the cast at a place; Heal is a creature spell (0x4BBA40 / 0x4BBF90 by tag, as 0x50361D does).
+  Likely why the game refused it in the 2026-12-16 tests. Changed; not built or tested.
+- The game's prisoner step (0x5006D0) runs with its choice bits off; ours sends half to the Torture Chamber, half rot,
+  and with no Torture Chamber heals them and steers the planner's first loop (0x4F940C) to it.
+- Computer keepers can be sent digging to a place by starting state 7 at the planner's call (0x50111F), as the planner does
+  for a neutral Portal; Endless Keeper uses it for research books. Not built or tested.
+- Later the same day: ComputerKeepers switched itself off at start ("unexpected game code"). Its first-bytes checks of the
+  functions it only calls failed on entries other modules hook first (CoopHands: PlayerTakeThing, PlayerHasThing;
+  RoomRegistry: PlayerRoomCount, PlayerRoomAvailability), which start with HookManager's E9 jump. Now an E9 there is
+  accepted (the call runs their detour, which passes through outside co-op and for stock rooms), and a real mismatch names the function.
+- The skirmish win reaches mods now: Endless Keeper wrote its next region (seen in the log, 2026-12-23).
+- No book hunt in that game: its computer never had a Library, stuck on its second room (computer-keepers.md, "A job that
+  never ends"). Not built or tested.
+- The seven game logs of 2026-12-23 were checked against every "not tested" mark; only what a line shows acting was changed, not
+  what a line only says is on. Left as found: Vulkan has no ui_anti_aliasing shader (every renderer log warns), and the worker
+  panel finds no line in any of its five pictures (every game log from 17:52 on).

@@ -1,6 +1,8 @@
 #include "Backend.h"
 #include "ShaderSources.h"
 #include "RayHlsl.h"
+#include "BloomHlsl.h"
+#include "AoHlsl.h"
 #include "Config.h"
 #include "Logger.h"
 #include "StringUtils.h"
@@ -128,6 +130,7 @@ namespace KeeperForge2::Render {
 					whiteTexture = CreateTexture(1, 1);
 					UpdateTexture(whiteTexture, &white, 4);
 					SetUpAntiAliasing();
+					SetUpCrt();
 					return true;
 				}
 
@@ -142,10 +145,12 @@ namespace KeeperForge2::Render {
 					shownTexture.Reset();
 					depthTexture.Reset();
 					depthView.Reset();
+					depthShaderView.Reset();
 					msaaColor.Reset();
 					msaaView.Reset();
 					frameUnresolved = false;
-					for (PostTarget* target : { &aaOutput, &smaaEdges, &smaaWeights }) *target = {};
+					for (PostTarget* target : { &aaOutput, &smaaEdges, &smaaWeights, &crtOutput, &uiMixOutput, &worldCopy }) *target = {};
+					worldKept = false;
 					D3D11_TEXTURE2D_DESC description{};
 					description.Width = width;
 					description.Height = height;
@@ -164,14 +169,35 @@ namespace KeeperForge2::Render {
 					description.BindFlags = 0;
 					description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 					device->CreateTexture2D(&description, nullptr, &frameStaging);
-					description.Format = DXGI_FORMAT_D32_FLOAT;
 					description.Usage = D3D11_USAGE_DEFAULT;
-					description.BindFlags = D3D11_BIND_DEPTH_STENCIL;
 					description.CPUAccessFlags = 0;
 					// MSAA: the draws go into a multisampled color and depth; frameTexture holds the frame resolved.
 					description.SampleDesc.Count = msaaSamples;
-					if (FAILED(device->CreateTexture2D(&description, nullptr, &depthTexture))) return false;
-					device->CreateDepthStencilView(depthTexture.Get(), nullptr, &depthView);
+					// The depth readable too (screen-space ambient occlusion): typeless, seen as depth by the draws and as
+					// numbers by the compute pass. A card that will not make it so gets plain depth (and no such occlusion).
+					description.Format = DXGI_FORMAT_R32_TYPELESS;
+					description.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+					if (SUCCEEDED(device->CreateTexture2D(&description, nullptr, &depthTexture))) {
+						D3D11_DEPTH_STENCIL_VIEW_DESC depthDescription{};
+						depthDescription.Format = DXGI_FORMAT_D32_FLOAT;
+						depthDescription.ViewDimension = msaaSamples > 1 ? D3D11_DSV_DIMENSION_TEXTURE2DMS : D3D11_DSV_DIMENSION_TEXTURE2D;
+						D3D11_SHADER_RESOURCE_VIEW_DESC readDescription{};
+						readDescription.Format = DXGI_FORMAT_R32_FLOAT;
+						readDescription.ViewDimension = msaaSamples > 1 ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
+						readDescription.Texture2D.MipLevels = 1;
+						if (FAILED(device->CreateDepthStencilView(depthTexture.Get(), &depthDescription, &depthView))
+							|| FAILED(device->CreateShaderResourceView(depthTexture.Get(), &readDescription, &depthShaderView))) {
+							depthTexture.Reset();
+							depthView.Reset();
+							depthShaderView.Reset();
+						}
+					}
+					if (!depthTexture) {
+						description.Format = DXGI_FORMAT_D32_FLOAT;
+						description.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+						if (FAILED(device->CreateTexture2D(&description, nullptr, &depthTexture))) return false;
+						device->CreateDepthStencilView(depthTexture.Get(), nullptr, &depthView);
+					}
 					if (msaaSamples > 1) {
 						description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
 						description.BindFlags = D3D11_BIND_RENDER_TARGET;
@@ -183,6 +209,11 @@ namespace KeeperForge2::Render {
 						if (!MakePostTarget(aaOutput, DXGI_FORMAT_B8G8R8A8_UNORM) || (smaa && (!MakePostTarget(smaaEdges, DXGI_FORMAT_R8G8_UNORM) || !MakePostTarget(smaaWeights, DXGI_FORMAT_R8G8B8A8_UNORM)))) {
 							Logger::Warning("Renderer: DirectX 11 could not make the anti-aliasing's pictures; the frame is shown without it.");
 							for (PostTarget* target : { &aaOutput, &smaaEdges, &smaaWeights }) *target = {};
+						}
+						else if (uiMixReady && (!MakePostTarget(uiMixOutput, DXGI_FORMAT_B8G8R8A8_UNORM) || !MakePostTarget(worldCopy, DXGI_FORMAT_B8G8R8A8_UNORM))) {
+							Logger::Warning("Renderer: DirectX 11 could not make ui_anti_aliasing's pictures; the panels and text are smoothed fully.");
+							uiMixOutput = {};
+							worldCopy = {};
 						}
 					}
 					ClearDepth();
@@ -389,6 +420,100 @@ namespace KeeperForge2::Render {
 					return true;
 				}
 
+				// ---- Bloom (BloomSettings in Backend.h, BloomHlsl.h): three compute passes from the frame through two
+				// buffers into the texture, turned (once) into an RGBA picture the last pass writes, as the tracer's are.
+				bool CanBloom() const override { return !bloomFailed; }
+				bool MakeBloom(const BloomSettings& settings, std::uint32_t texture) override {
+					if (bloomFailed || settings.width == 0 || settings.height == 0 || !frameShaderView) return false;
+					if (!bloomReady && !MakeBloomObjects()) {
+						bloomFailed = true;
+						return false;
+					}
+					ID3D11UnorderedAccessView* result = RayWritable(texture, settings.width, settings.height);
+					if (!result || !MakeBloomBuffers(settings.width, settings.height)) return false;
+					Resolve();
+					context->OMSetRenderTargets(0, nullptr, nullptr);
+					ID3D11ShaderResourceView* input = frameShaderView.Get();
+					ID3D11UnorderedAccessView* outputs[3] = { bloomBrightWritable.Get(), bloomBlurredWritable.Get(), result };
+					context->CSSetShaderResources(0, 1, &input);
+					context->CSSetUnorderedAccessViews(0, 3, outputs, nullptr);
+					context->CSSetSamplers(0, 1, bloomSampler.GetAddressOf());
+					const UINT groupsX = (settings.width + 7) / 8;
+					const UINT groupsY = (settings.height + 7) / 8;
+					bool done = true;
+					for (std::uint32_t pass = 0; pass < 3; ++pass) {
+						BloomSettings passSettings = settings;
+						passSettings.pass = pass;
+						D3D11_MAPPED_SUBRESOURCE mapped{};
+						if (FAILED(context->Map(bloomConstants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+							done = false;
+							break;
+						}
+						std::memcpy(mapped.pData, &passSettings, sizeof(passSettings));
+						context->Unmap(bloomConstants.Get(), 0);
+						context->CSSetConstantBuffers(0, 1, bloomConstants.GetAddressOf());
+						context->CSSetShader(bloomPasses[pass].Get(), nullptr, 0);
+						context->Dispatch(groupsX, groupsY, 1);
+					}
+					// Unbound again, so the texture can be drawn from and the frame drawn into.
+					ID3D11ShaderResourceView* noInput = nullptr;
+					ID3D11UnorderedAccessView* noOutputs[3]{};
+					context->CSSetShaderResources(0, 1, &noInput);
+					context->CSSetUnorderedAccessViews(0, 3, noOutputs, nullptr);
+					context->CSSetShader(nullptr, nullptr, 0);
+					return done;
+				}
+
+				// ---- Screen-space ambient occlusion (AoSettings in Backend.h, AoHlsl.h): two compute passes from the depth
+				// buffer through a buffer into the texture, turned (once) into an RGBA picture the blur writes.
+				bool CanScreenAo() const override { return !aoFailed; }
+				bool MakeScreenAo(const AoSettings& settings, std::uint32_t texture) override {
+					if (!CanScreenAo() || !depthShaderView || settings.width == 0 || settings.height == 0) return false;
+					if (!aoReady && !MakeAoObjects()) {
+						aoFailed = true;
+						return false;
+					}
+					ID3D11UnorderedAccessView* result = RayWritable(texture, settings.width, settings.height);
+					if (!result) return false;
+					if (settings.width != aoWidth || settings.height != aoHeight || !aoRaw) {
+						aoRaw.Reset();
+						aoRawWritable.Reset();
+						aoWidth = aoHeight = 0;
+						if (!MakeWritableBuffer(aoRaw, aoRawWritable, settings.width * settings.height, 8)) return false;
+						aoWidth = settings.width;
+						aoHeight = settings.height;
+					}
+					// The depth is read, so it cannot stay bound for drawing meanwhile.
+					context->OMSetRenderTargets(0, nullptr, nullptr);
+					ID3D11ShaderResourceView* input = depthShaderView.Get();
+					ID3D11UnorderedAccessView* outputs[2] = { aoRawWritable.Get(), result };
+					context->CSSetShaderResources(0, 1, &input);
+					context->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
+					const UINT groupsX = (settings.width + 7) / 8;
+					const UINT groupsY = (settings.height + 7) / 8;
+					bool done = true;
+					for (std::uint32_t pass = 0; pass < 2; ++pass) {
+						AoSettings passSettings = settings;
+						passSettings.pass = pass;
+						D3D11_MAPPED_SUBRESOURCE mapped{};
+						if (FAILED(context->Map(aoConstants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+							done = false;
+							break;
+						}
+						std::memcpy(mapped.pData, &passSettings, sizeof(passSettings));
+						context->Unmap(aoConstants.Get(), 0);
+						context->CSSetConstantBuffers(0, 1, aoConstants.GetAddressOf());
+						context->CSSetShader(aoPasses[pass].Get(), nullptr, 0);
+						context->Dispatch(groupsX, groupsY, 1);
+					}
+					ID3D11ShaderResourceView* noInput = nullptr;
+					ID3D11UnorderedAccessView* noOutputs[2]{};
+					context->CSSetShaderResources(0, 1, &noInput);
+					context->CSSetUnorderedAccessViews(0, 2, noOutputs, nullptr);
+					context->CSSetShader(nullptr, nullptr, 0);
+					return done;
+				}
+
 				void UploadScreen(const void* pixels, std::uint32_t width, std::uint32_t height, std::uint32_t pitch) override {
 					if (!screenTexture || width != screenWidth || height != screenHeight) {
 						screenTexture.Reset();
@@ -410,12 +535,22 @@ namespace KeeperForge2::Render {
 					context->UpdateSubresource(screenTexture.Get(), 0, nullptr, pixels, pitch, 0);
 				}
 
+				void KeepWorld() override {
+					if (uiSmoothing >= 1.0f || !worldCopy.texture || !uiMixOutput.shaderView || !frameTexture) return;
+					context->CopyResource(worldCopy.texture.Get(), frameTexture.Get());
+					worldKept = true;
+				}
 				void Present(PresentSource source, const PresentRect& target, bool vsync) override {
 					if (!swapChain || !ResizeToWindow()) return;
 					ID3D11ShaderResourceView* view = screenView.Get();
 					if (source == PresentSource::Frame) {
 						Resolve();
 						view = aaOutput.shaderView ? RunPost() : frameShaderView.Get();
+					}
+					// The CRT effect last, over all of it; over the screen pictures too (videos, loading screens), which the
+					// game shows between frames at times (else those flash without it).
+					if (crtReady && view) {
+						view = source == PresentSource::Frame ? RunCrt(view, frameWidth, frameHeight, target) : RunCrt(view, screenWidth, screenHeight, target);
 					}
 					const float black[4] = { 0, 0, 0, 1 };
 					context->OMSetRenderTargets(1, backBufferView.GetAddressOf(), nullptr);
@@ -460,6 +595,97 @@ namespace KeeperForge2::Render {
 				}
 
 			private:
+				// ---- Screen-space ambient occlusion.
+				bool aoReady = false;
+				bool aoFailed = false;
+				ComPtr<ID3D11ComputeShader> aoPasses[2];
+				ComPtr<ID3D11Buffer> aoConstants;
+				ComPtr<ID3D11Buffer> aoRaw;
+				ComPtr<ID3D11UnorderedAccessView> aoRawWritable;
+				std::uint32_t aoWidth = 0;
+				std::uint32_t aoHeight = 0;
+				bool MakeAoObjects() {
+					// The depth read as it is made: with several samples a pixel (MSAA) the first is read.
+					const std::string source = std::string(msaaSamples > 1 ? "#define AO_MULTISAMPLED 1\n" : "#define AO_MULTISAMPLED 0\n") + Shaders::AoHlsl;
+					const char* entries[2] = { "AoMain", "AoBlurMain" };
+					for (int pass = 0; pass < 2; ++pass) {
+						ComPtr<ID3DBlob> code;
+						if (!CompileHlsl(source.c_str(), entries[pass], "cs_5_0", code)
+							|| FAILED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &aoPasses[pass]))) {
+							Logger::Warning("Renderer: DirectX 11 could not make the ambient occlusion's shaders; it is off.");
+							return false;
+						}
+					}
+					D3D11_BUFFER_DESC constants{};
+					constants.ByteWidth = sizeof(AoSettings);
+					constants.Usage = D3D11_USAGE_DYNAMIC;
+					constants.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+					constants.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+					if (FAILED(device->CreateBuffer(&constants, nullptr, &aoConstants))) {
+						Logger::Warning("Renderer: DirectX 11 could not make the ambient occlusion's objects; it is off.");
+						return false;
+					}
+					aoReady = true;
+					Logger::Info("Renderer: DirectX 11 screen-space ambient occlusion is ready.");
+					return true;
+				}
+				// ---- Bloom.
+				bool bloomReady = false;
+				bool bloomFailed = false;
+				ComPtr<ID3D11ComputeShader> bloomPasses[3];
+				ComPtr<ID3D11Buffer> bloomConstants;
+				ComPtr<ID3D11SamplerState> bloomSampler;
+				ComPtr<ID3D11Buffer> bloomBright;
+				ComPtr<ID3D11Buffer> bloomBlurred;
+				ComPtr<ID3D11UnorderedAccessView> bloomBrightWritable;
+				ComPtr<ID3D11UnorderedAccessView> bloomBlurredWritable;
+				std::uint32_t bloomWidth = 0;
+				std::uint32_t bloomHeight = 0;
+				bool MakeBloomObjects() {
+					const char* entries[3] = { "BrightMain", "BlurAcrossMain", "BlurDownMain" };
+					for (int pass = 0; pass < 3; ++pass) {
+						ComPtr<ID3DBlob> code;
+						if (!CompileHlsl(Shaders::BloomHlsl, entries[pass], "cs_5_0", code)
+							|| FAILED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &bloomPasses[pass]))) {
+							Logger::Warning("Renderer: DirectX 11 could not make bloom's shaders; bloom is off.");
+							return false;
+						}
+					}
+					D3D11_BUFFER_DESC constants{};
+					constants.ByteWidth = sizeof(BloomSettings);
+					constants.Usage = D3D11_USAGE_DYNAMIC;
+					constants.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+					constants.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+					D3D11_SAMPLER_DESC sampler{};
+					sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+					sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+					sampler.ComparisonFunc = D3D11_COMPARISON_NEVER;
+					sampler.MaxLOD = D3D11_FLOAT32_MAX;
+					if (FAILED(device->CreateBuffer(&constants, nullptr, &bloomConstants)) || FAILED(device->CreateSamplerState(&sampler, &bloomSampler))) {
+						Logger::Warning("Renderer: DirectX 11 could not make bloom's objects; bloom is off.");
+						return false;
+					}
+					bloomReady = true;
+					Logger::Info("Renderer: DirectX 11 bloom is ready.");
+					return true;
+				}
+				bool MakeBloomBuffers(std::uint32_t width, std::uint32_t height) {
+					if (width == bloomWidth && height == bloomHeight && bloomBright && bloomBlurred) return true;
+					bloomBright.Reset();
+					bloomBlurred.Reset();
+					bloomBrightWritable.Reset();
+					bloomBlurredWritable.Reset();
+					bloomWidth = bloomHeight = 0;
+					if (!MakeWritableBuffer(bloomBright, bloomBrightWritable, width * height, 16) || !MakeWritableBuffer(bloomBlurred, bloomBlurredWritable, width * height, 16)) {
+						Logger::Warning("Renderer: DirectX 11 could not make bloom's buffers for " + std::to_string(width) + "x" + std::to_string(height) + ".");
+						bloomBright.Reset();
+						bloomBlurred.Reset();
+						return false;
+					}
+					bloomWidth = width;
+					bloomHeight = height;
+					return true;
+				}
 				// ---- The ray tracer.
 				bool rayReady = false;
 				bool rayFailed = false;
@@ -640,6 +866,8 @@ namespace KeeperForge2::Render {
 				ComPtr<ID3D11Texture2D> shownTexture;
 				ComPtr<ID3D11Texture2D> depthTexture;
 				ComPtr<ID3D11DepthStencilView> depthView;
+				// The depth as the compute passes read it (screen-space ambient occlusion); none when the card would not.
+				ComPtr<ID3D11ShaderResourceView> depthShaderView;
 				std::uint32_t frameWidth = 0;
 				std::uint32_t frameHeight = 0;
 				ComPtr<ID3D11Texture2D> screenTexture;
@@ -666,13 +894,99 @@ namespace KeeperForge2::Render {
 				ComPtr<ID3D11PixelShader> copyPixelShader;
 				// FXAA uses pass 0; SMAA passes 0-2 are edges, weights and blending.
 				bool postShaders = false;
-				ComPtr<ID3D11VertexShader> postVertex[3];
-				ComPtr<ID3D11PixelShader> postPixel[3];
+				ComPtr<ID3D11VertexShader> postVertex[4];
+				ComPtr<ID3D11PixelShader> postPixel[4];
+				// ui_anti_aliasing: pass 3 mixes the frame and aaOutput into uiMixOutput; worldCopy is KeepWorld's.
+				bool uiMixReady = false;
+				bool worldKept = false;
+				PostTarget uiMixOutput;
+				PostTarget worldCopy;
 				ComPtr<ID3D11Buffer> postConstants;
 				ComPtr<ID3D11SamplerState> pointSampler;
 				PostTarget aaOutput;
 				PostTarget smaaEdges;
 				PostTarget smaaWeights;
+
+				// ---- The CRT effect (crt_effect, MakeCrtConstants in Backend.h): one pass from the frame, or what the
+				// anti-aliasing made of it, into crtOutput, which is shown instead. crtOutput is the size of the place the
+				// picture is shown in (the window's pixels), so the lines and the grille are as fine as the screen; made again
+				// when that size changes. [tested] At the frame's size the menus (854x480, scaled up to the window) had
+				// lines and grille columns several screen pixels wide.
+				bool crtReady = false;
+				ComPtr<ID3D11VertexShader> crtVertex;
+				ComPtr<ID3D11PixelShader> crtPixel;
+				ComPtr<ID3D11Buffer> crtConstants;
+				PostTarget crtOutput;
+				std::uint32_t crtWidth = 0;
+				std::uint32_t crtHeight = 0;
+				void SetUpCrt() {
+					if (!crt.on) return;
+					const std::string source = CrtHlsl();
+					ComPtr<ID3DBlob> vertex;
+					ComPtr<ID3DBlob> pixel;
+					D3D11_BUFFER_DESC constants{};
+					constants.ByteWidth = sizeof(PostConstants);
+					constants.Usage = D3D11_USAGE_DYNAMIC;
+					constants.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+					constants.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+					crtReady = CompileHlsl(source.c_str(), "PostVertex", "vs_4_0", vertex) && CompileHlsl(source.c_str(), "CrtPixel", "ps_4_0", pixel)
+						&& SUCCEEDED(device->CreateVertexShader(vertex->GetBufferPointer(), vertex->GetBufferSize(), nullptr, &crtVertex))
+						&& SUCCEEDED(device->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr, &crtPixel))
+						&& SUCCEEDED(device->CreateBuffer(&constants, nullptr, &crtConstants));
+					if (crtReady) Logger::Info("Renderer: DirectX 11 CRT effect: on.");
+					else Logger::Warning("Renderer: DirectX 11 could not set up the CRT effect; the frame is shown without it.");
+				}
+				ID3D11ShaderResourceView* RunCrt(ID3D11ShaderResourceView* input, std::uint32_t inputWidth, std::uint32_t inputHeight, const PresentRect& target) {
+					const std::uint32_t width = static_cast<std::uint32_t>(std::max<LONG>(target.right - target.left, 1));
+					const std::uint32_t height = static_cast<std::uint32_t>(std::max<LONG>(target.bottom - target.top, 1));
+					if (!crtOutput.shaderView || width != crtWidth || height != crtHeight) {
+						crtOutput = {};
+						crtWidth = crtHeight = 0;
+						D3D11_TEXTURE2D_DESC description{};
+						description.Width = width;
+						description.Height = height;
+						description.MipLevels = 1;
+						description.ArraySize = 1;
+						description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+						description.SampleDesc.Count = 1;
+						description.Usage = D3D11_USAGE_DEFAULT;
+						description.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+						if (FAILED(device->CreateTexture2D(&description, nullptr, &crtOutput.texture))
+							|| FAILED(device->CreateRenderTargetView(crtOutput.texture.Get(), nullptr, &crtOutput.targetView))
+							|| FAILED(device->CreateShaderResourceView(crtOutput.texture.Get(), nullptr, &crtOutput.shaderView))) {
+							crtOutput = {};
+							return input;
+						}
+						crtWidth = width;
+						crtHeight = height;
+					}
+					D3D11_MAPPED_SUBRESOURCE mapped{};
+					if (FAILED(context->Map(crtConstants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return input;
+					const PostConstants constants = MakeCrtConstants(crt, inputWidth, inputHeight, width, height);
+					std::memcpy(mapped.pData, &constants, sizeof(constants));
+					context->Unmap(crtConstants.Get(), 0);
+					context->OMSetRenderTargets(1, crtOutput.targetView.GetAddressOf(), nullptr);
+					D3D11_VIEWPORT viewport{ 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
+					context->RSSetViewports(1, &viewport);
+					context->RSSetState(rasterizer.Get());
+					context->IASetInputLayout(nullptr);
+					context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+					context->VSSetShader(crtVertex.Get(), nullptr, 0);
+					context->VSSetConstantBuffers(0, 1, crtConstants.GetAddressOf());
+					context->PSSetShader(crtPixel.Get(), nullptr, 0);
+					context->PSSetConstantBuffers(0, 1, crtConstants.GetAddressOf());
+					ID3D11SamplerState* samplers[2] = { presentSampler.Get(), presentSampler.Get() };
+					context->PSSetSamplers(0, 2, samplers);
+					context->PSSetShaderResources(0, 1, &input);
+					const float factor[4] = { 0, 0, 0, 0 };
+					context->OMSetBlendState(presentBlend.Get(), factor, 0xFFFFFFFF);
+					context->OMSetDepthStencilState(presentDepth.Get(), 0);
+					context->Draw(3, 0);
+					ID3D11ShaderResourceView* none = nullptr;
+					context->PSSetShaderResources(0, 1, &none);
+					context->OMSetRenderTargets(0, nullptr, nullptr);
+					return crtOutput.shaderView.Get();
+				}
 
 				// Turns the asked-for anti-aliasing down (MSAA samples the card cannot do) or off (shaders that do not
 				// compile), and says in the log what is used.
@@ -731,6 +1045,14 @@ namespace KeeperForge2::Render {
 							|| FAILED(device->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr, &postPixel[pass]))) {
 							return false;
 						}
+					}
+					{
+						ComPtr<ID3DBlob> vertex;
+						ComPtr<ID3DBlob> pixel;
+						uiMixReady = CompileHlsl(source.c_str(), "PostVertex", "vs_4_0", vertex) && CompileHlsl(source.c_str(), "UiMixPixel", "ps_4_0", pixel)
+							&& SUCCEEDED(device->CreateVertexShader(vertex->GetBufferPointer(), vertex->GetBufferSize(), nullptr, &postVertex[3]))
+							&& SUCCEEDED(device->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr, &postPixel[3]));
+						if (!uiMixReady) Logger::Warning("Renderer: DirectX 11 could not make ui_anti_aliasing's shader; the panels and text are smoothed fully.");
 					}
 					D3D11_BUFFER_DESC constants{};
 					constants.ByteWidth = sizeof(PostConstants);
@@ -818,10 +1140,19 @@ namespace KeeperForge2::Render {
 						PostPass(2, aaOutput, { frameShaderView.Get(), smaaWeights.shaderView.Get(), nullptr });
 					}
 					else PostPass(0, aaOutput, { frameShaderView.Get(), nullptr, nullptr });
+					ID3D11ShaderResourceView* result = aaOutput.shaderView.Get();
+					if (uiSmoothing < 1.0f && uiMixOutput.shaderView && worldCopy.shaderView
+						&& SUCCEEDED(context->Map(postConstants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+						const PostConstants mix = MakeUiMixConstants(uiSmoothing, worldKept, frameWidth, frameHeight);
+						std::memcpy(mapped.pData, &mix, sizeof(mix));
+						context->Unmap(postConstants.Get(), 0);
+						PostPass(3, uiMixOutput, { frameShaderView.Get(), aaOutput.shaderView.Get(), worldCopy.shaderView.Get() });
+						result = uiMixOutput.shaderView.Get();
+					}
 					ID3D11ShaderResourceView* none[3] = {};
 					context->PSSetShaderResources(0, 3, none);
 					context->OMSetRenderTargets(0, nullptr, nullptr);
-					return aaOutput.shaderView.Get();
+					return result;
 				}
 				void PostPass(int pass, PostTarget& target, std::initializer_list<ID3D11ShaderResourceView*> inputs) {
 					// The target first: one pass's target is the next one's input, and cannot be both at once.

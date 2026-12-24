@@ -134,6 +134,10 @@ namespace KeeperForge2::Game {
 		constexpr std::uintptr_t MenuRenderVersion = 0x00537E10;
 		constexpr std::uintptr_t GameVersionMajor = 0x006BC430;
 		constexpr std::uintptr_t GameVersionMinor = 0x006BC434;
+		// The creature panel's tall Imp picture's render, cdecl (button, panel): by the panel's view (+ 0x124, 0 to 3) it sets the
+		// button's picture (+ 0x2C) to 0x9E to 0xA1 (gui\tabs\t-cp-total, -jobs, -fights, -moods) and draws it with the
+		// generic picture render 0x4129E0; a view above 3 draws nothing (Flame's layout: the button at 368, 12, 64 by 264).
+		constexpr std::uintptr_t PanelTallPictureRender = 0x004177D0;
 		// A button's layout box: thiscall (int* box), ret 4
 		constexpr std::uintptr_t GuiButtonRect = 0x00528570;
 		// Text drawing as the version renderer does it: a text drawer object (thiscall constructor/destructor), its
@@ -568,6 +572,9 @@ namespace KeeperForge2::Game {
 		constexpr std::uintptr_t CreatureIsFlying = 0x0048ED40;
 		// In a creature's turn right after its speed has moved it (0x48A20B): not 0 when it does not walk this turn, fastcall (creature).
 		constexpr std::uintptr_t CreatureSkipsWalking = 0x004739C0;
+		// A creature's think, fastcall (state block), returns 1 when it did nothing this turn: the creature's turn calls it at
+		// 0x48A030 unless it is possessed.
+		constexpr std::uintptr_t CreatureThink = 0x00476FC0;
 		// A thing's look moves on a turn (its animation's frame), fastcall (thing + ThingLook).
 		constexpr std::uintptr_t ThingLookAdvance = 0x004B3AD0;
 		// The percent of its cost that anything sells for (a byte), read by all three prices (0x4A77E0, 0x4AABB0, 0x4EBF20).
@@ -807,6 +814,15 @@ namespace KeeperForge2::Game {
 		constexpr std::uintptr_t PossessedTargetReach = 0x005162E0;
 		// Experience: added up to the next level and no further, thiscall (creature, amount), ret 4.
 		constexpr std::uintptr_t CreatureAddExperienceCapped = 0x004858B0;
+		// A creature up one level (not past 10), fastcall (creature): its most health scaled to the new level, the level-up
+		// effect (0x153) and sound; returns the level. The game raises reborn creatures with it (0x487C70) [verified].
+		constexpr std::uintptr_t CreatureLevelUp = 0x0048B120;
+		// A shot's damage dealt to what it hit or the things around it (CreatureBalance, ranged-level-damage) [verified]:
+		// area handlers by the shot data's + 0x6B kind (1, 2, 3, 4, 8), fastcall (shot), no stack arguments; a direct hit,
+		// thiscall (shot, target thing, owner tag 16 bit) ret 8, its damage doubled when the shot's + 0x165 is set. Both read
+		// the shot's damage (ShotDamage) and deal it through 0x4B2CE0.
+		constexpr std::uintptr_t ShotAreaDamage = 0x004AC3C0;
+		constexpr std::uintptr_t ShotDirectHit = 0x004AC420;
 		// A state block (creature + 0x24E): set its state, thiscall (block, state, value), ret 8; go to bed (when its
 		// sleep left is not 0), thiscall (block); follow a possessed creature, thiscall (block, leader tag), ret 4.
 		constexpr std::uintptr_t StateBlockSetState = 0x00476D30;
@@ -1001,6 +1017,141 @@ namespace KeeperForge2::Game {
 		constexpr std::uintptr_t ThreatPickOwnedTest = 0x004FE544;
 		constexpr std::uintptr_t ThreatPickOwned = 0x004FE54C;
 		constexpr std::uintptr_t ThreatPickNotOwned = 0x004FE914;
+		// The same function's other half, pulling creatures back when the slot's threat is below 0 (EDI the creature, ESI
+		// the computer player): "cmp dword [edi+0x25E], 0x4C; jnz 0x4FE1D2" (9 bytes at 0x4FE1B4) picks the creature,
+		// 0x4FE1BD tries the next. Then "test eax, eax; jz 0x4FE2E7" (8 bytes at 0x4FE1F1) after 0x48E6A0 skips the pick
+		// up when it is not the keeper's (one it cannot lift, unconscious ones), and the next pass picks it again.
+		constexpr std::uintptr_t ThreatPullLastTest = 0x004FE1B4;
+		constexpr std::uintptr_t ThreatPullNext = 0x004FE1BD;
+		constexpr std::uintptr_t ThreatPullPicked = 0x004FE1D2;
+		constexpr std::uintptr_t ThreatPullOwnedTest = 0x004FE1F1;
+		constexpr std::uintptr_t ThreatPullOwned = 0x004FE1F9;
+		constexpr std::uintptr_t ThreatPullNotOwned = 0x004FE2E7;
+		// The computer player's tick: fastcall (computer player). While a response slot is open (flags & 0x3C0000, the
+		// count; slot index at flags >> 14 & 0xF, its state at + 0x22 + slot * 4, its threat at + 0x5A + slot * 8) only
+		// the response runs; every other job (Call to Arms, building, digging, attacks) waits.
+		constexpr std::uintptr_t ComputerPlayerTick = 0x00500C20;
+		// ---- Computer keepers (ComputerKeepers, docs/game/computer-keepers.md) [all verified in the assembly].
+		// What the computer's threat response (0x4FE0B0, at 0x4FE860) and prisoner step (0x5006D0) call to move a creature by
+		// hand: the player readies it for lifting, thiscall (player, creature) ret 4 (state 0x4B, its action stopped); takes it,
+		// PlayerTakeThing; checks it is held, PlayerHasThing; and drops it, PlayerDropAt (position + 0x800 or + 0x900 into
+		// the tile, direction 0). Whether a creature may be lifted by a player, thiscall (creature, player tag) ret 4 (not
+		// unconscious, its type liftable, the player's own or that player's prisoner, not in states 0x4C or 0xC1).
+		constexpr std::uintptr_t PlayerReadyToLift = 0x004BFBD0;
+		constexpr std::uintptr_t CreatureLiftableBy = 0x0048E6A0;
+		// A creature's state kind, fastcall (state block, creature + 0x24E): the byte at CreatureStateInfo + 1 for its state
+		// (that of + 0xDF when it is 2). The state table: 0x19 bytes a state; the response skips states whose first byte is 7
+		// or 3 and creatures whose kind is 0x16.
+		constexpr std::uintptr_t CreatureStateKind = 0x00478050;
+		constexpr std::uintptr_t CreatureStateInfo = 0x006DA8C6;
+		// A keeper spell cast on a creature (Heal and the other creature spells: the computer, 0x50361D, and the player's
+		// action 0x513340 use these, not CastKeeperSpell): whether it may be cast, then the cast, both thiscall (player, spell,
+		// creature tag, flag 0) ret 0xC. The cast refuses Heal on a creature at full health.
+		constexpr std::uintptr_t SpellOnCreatureAllowed = 0x004BBA40;
+		constexpr std::uintptr_t CastSpellOnCreature = 0x004BBF90;
+		// The computer's prisoner step, thiscall (computer, budget byte) ret 4, returns what is left of the budget. It picks
+		// one prisoner of a random Prison of its keeper and takes it, by the computer's level setting (+ 0x4B6 >> 28 & 3), to
+		// the Torture Chamber (1), Combat Pit (2) or Temple (3), or leaves it (0); its own creatures held there go to a Lair.
+		constexpr std::uintptr_t ComputerPrisonerStep = 0x005006D0;
+		// Runs a player action at once on this machine, thiscall (world, action) ret 4: the action's kind at + 0xC picks
+		// its handler. The computer removes its Call to Arms (0x4FF22C) with kind 0x3F: + 0 the Call to Arms object's tag
+		// (player + 0x138), + 0x10 the player's tag; its handler (0x5136E0) has the player lift that object.
+		constexpr std::uintptr_t WorldRunAction = 0x0050E5C0;
+		// The tag (16 bit) of the thing holding the list of dead bodies: its + 0x12 the first body's tag, a body's + 0x10 the
+		// next; + 0x132 set while it is being carried. The Graveyard's worker search walks it (0x46D3C0).
+		constexpr std::uintptr_t DeadBodyListHolder = 0x006F2548;
+		// Player actions' handlers (the table set up at 0x5124xx, a kind and its handler each), thiscall (world, action) ret 4,
+		// the action + 0 the other player's tag, + 4 a value, + 0x10 the acting player's tag. Kind 0x76, an alliance offer
+		// (value 1) or taking it back (0): the acting player's + 0x1B6 + other's number. Kind 0x7B, accepting one: both
+		// players' offers cleared and both allies (+ 0x1AE + the other's number), with the game's messages (ComputerAllies).
+		constexpr std::uintptr_t AllianceOfferAction = 0x00513EE0;
+		// The ally window (window 42) opened or closed, cdecl (0, 0, interface): the ally key's (0x40635C) and the window's
+		// close button. It only opens the window when the play mode (0x75AD4B) is multiplayer (3).
+		constexpr std::uintptr_t AllyWindowToggle = 0x00425070;
+		// The ally button beside the objectives button (window 39, its second button, x 88): its tick, cdecl (button,
+		// interface), shows it (+ 0x61) only when the play mode is multiplayer; its click (0x4247F0) calls 0x425070.
+		constexpr std::uintptr_t AllyButtonTick = 0x00424810;
+		// The in-game options menu (Esc, window 22): its window config and button list [verified in the export: id byte 0x16,
+		// buttons pointer at + 0x3E]. Buttons [reference: Flame's layout]: title, Level Objective 20,160; Game Options
+		// 20,320; Load 20,480; Save 20,640; End Game 1280,160; Restart Level 1280,320; Continue 20,1100 (each 1240x72).
+		constexpr std::uintptr_t EscOptionsWindowConfig = 0x00696BE8;
+		constexpr std::uintptr_t EscOptionsButtons = 0x006945C8;
+		constexpr std::uintptr_t AllianceAcceptAction = 0x00513FF0;
+		// A keeper's mana spent each second, fastcall (player): Imps (+ 0x10D2) and traps (+ 0x10D6), the possessed
+		// creature (player + 0x134; its type's cost at type data + 0x764, by level), Call to Arms (spell 3's + 0x5C) and
+		// the Horned Reaper (spell 5's). The Possession spell's own cost (spell 2's + 0x5C) was never added.
+		constexpr std::uintptr_t PlayerManaDrain = 0x004C17A0;
+		// Game speed (world + 4, its + 8: game turns a second). The numpad keys send action 0x2D (+1 or -1; handler
+		// 0x5127B0) and action 0x2E sets it (0x512800). Each ignores a speed outside 4 to 15 ("cmp eax, 4; jc" and
+		// "cmp eax, 0xF; ja", 10 bytes here) and then clamps to 2 to 16, as level start does with the options' speed.
+		// Work done for a keeper, thiscall (player, amount, creature) ret 8: research (0x4C2DC0) and manufacture
+		// (0x4C3200). On each whole second (game turn % turns a second == 0) research adds bonuses on top of the amount:
+		// player + 0x20D set: turns a second * hi word(0x6F2914) * turns a second * amount / 100; the creature's type being
+		// tortured (0x4F2300, thiscall (creature, its owner's tag)): (turns a second + lo word(0x6F2914)) * turns a
+		// second * amount / 100; the creature slapped (+ 0x4BB, the turn) less than hi word(0x6F2938) seconds ago:
+		// turns a second * lo word(0x6F2938) * turns a second * amount / 100 (all unsigned 32 bit). Manufacture makes
+		// the same calls but drops the results: it adds the amount alone to player + 0x217.
+		// A creature's new owner, thiscall (creature, owner's tag) ret 4 (creature vtable + 0x24). The creature's
+		// "high priority body" marks (+ 0x3F7, a bit for each player number, player + 0x10FC; shown as the Imprison
+		// icon to that player, action 0x6A toggles it; Imps fetch marked unconscious bodies first, 0x46D3C0) are not
+		// touched here; only the Torture Chamber's conversion (0x4F2800) clears its converter's bit.
+		constexpr std::uintptr_t CreatureSetOwner = 0x0048D050;
+		// Computer player drops creatures to train (0x4FF5C0; EBX's BL the creature's level, ESI the creature): near its
+		// next level (+ 0x3FF above 3/4 of what it needs) or at level >= the Training Room's cap (byte 0x6F28FC, a
+		// creature only trains below it, 0x485240) and below the computer's pit level (+ 0x4B2 >> 19 & 0xF): to the Combat
+		// Pit (0x4FF86B). Otherwise to the Training Room (0x4FF70F), past the cap too. "jc 0x4FF86B" at 0x4FF709 (6
+		// bytes) is the last pit test; 0x4FFA23 goes on to the next creature.
+		constexpr std::uintptr_t ComputerTrainPitTest = 0x004FF709;
+		constexpr std::uintptr_t ComputerTrainToPit = 0x004FF86B;
+		constexpr std::uintptr_t ComputerTrainToRoom = 0x004FF70F;
+		constexpr std::uintptr_t ComputerTrainNext = 0x004FFA23;
+		constexpr std::uintptr_t TrainingLevelCap = 0x006F28FC;
+		// The computer's answer to a creature's complaint (0x4F9710), "no work" (case 3): for each job the creature
+		// likes, the room for it (table 0x6ED490, 0x11 bytes a job) is looked up with 0x4C6460 (thiscall (player, room
+		// type, room **) ret 8: one of the keeper's rooms of that type, picked with the game's random numbers) at 0x4F9948 (ESI the creature), and the creature
+		// is dropped there. Nothing checks that the room has work: creatures research only while player + 0x213 (the
+		// research) is set (0x4759D0), make things only while the Workshop's list count (player + 0xA1C, a byte) is not 0.
+		// Worker states for walls: reinforcing (0x466390, task kind 6, 0x453DC0 "a neutral wall to reinforce") and
+		// repairing one's own damaged wall (0x466710, task kind 0x10, 0x453E30). When the wall no longer needs it, each
+		// removes its task (0x508040) if the task's tile matches and its kind is right; the repair state compares the
+		// kind with 6 ("cmp byte [esp+0x1C], 6" at 0x46680E, 5 bytes), so its task was never removed and the worker came
+		// back to it for ever.
+		constexpr std::uintptr_t RepairTaskKindTest = 0x0046680E;
+		constexpr std::uintptr_t PlayerFirstRoomOfType = 0x004C6460;
+		constexpr std::uintptr_t ComputerWorkRoomCall = 0x004F9948;
+		// The computer's next room to build (0x4F93B0): the first type of its room list (+ 0x4C6, then every type
+		// from 16) that is available and that 0x4C6460 says it has none of, at 0x4F940C and 0x4F94A6 (two "call
+		// 0x4C6460", for available and for to-be-researched types). A room sold or claimed down to one tile still
+		// counts, so it was never built again.
+		// The planner's dig to a neutral Portal (0x4FC690, its "nothing else to build" step): 0x4C61C0 (thiscall
+		// (player, room type, int position[3] *, room **, flag) ret 0x10: the player's room of that type nearest the
+		// place, by first tile + 0x2D, + 0x2E) on the neutral player for a Portal (3), then at 0x4FCC12 for a Hero Portal
+		// (0x19, ESI the computer player). Any other neutral room was only dug to when it was the next type to build
+		// (0x4FC799). The computer's "neutral room range from heart" (+ 0x4E0), "special range" (+ 0x4DF), "special
+		// search chance" (+ 0x4C5), "special find chance" (+ 0x4D5) and "build lost room after" (+ 0x4DE) are read from
+		// the level and never used.
+		constexpr std::uintptr_t NearestRoomOfType = 0x004C61C0;
+		// The planner itself, fastcall (computer player), called only from the tick's state 0 here ("call", 5 bytes): the
+		// computer's choice of its next job. It starts a dig to a place as state 7 with sub state 4 (ComputerDigPlan).
+		constexpr std::uintptr_t ComputerPlannerCall = 0x0050111F;
+		constexpr std::uintptr_t ComputerPlanner = 0x004FC690;
+		constexpr std::uintptr_t NeutralHeroPortalCall = 0x004FCC12;
+		constexpr std::uintptr_t NextRoomHasCall = 0x004F940C;
+		constexpr std::uintptr_t NextRoomHasCall2 = 0x004F94A6;
+		// Flame issue 80: the steering obstacles near a creature (0x4D12B0) take traps (thing + 0x12 == 3) with trap flag
+		// 0x10000 only while the local player possesses (0x6ECA78): "test al, al; jz" at 0x4D1447 (84 C0 74 6B).
+		constexpr std::uintptr_t TrapObstaclePossessTest = 0x004D1447;
+		// Flame issue 97: a capturable room tile (room data + 0x17B & 0x10) that changes owner is added to the new
+		// owner's room by "call PlayerAddRoomTile" (thiscall new owner, x, y, room type, game turn, 1, 1, 8) at 0x452D38
+		// (0x452BD0, a tile's owner changed) and 0x5195D7 (case 0x16 of 0x518AD0).
+		constexpr std::uintptr_t CaptureAddTileCall = 0x00452D38;
+		constexpr std::uintptr_t CaptureAddTileCall2 = 0x005195D7;
+		constexpr std::uintptr_t PlayerManufactureWork = 0x004C3200;
+		constexpr std::uintptr_t CreatureTypeTortured = 0x004F2300;
+		constexpr std::uintptr_t WorkBonusTorture = 0x006F2914;
+		constexpr std::uintptr_t WorkBonusSlap = 0x006F2938;
+		constexpr std::uintptr_t SpeedStepRange = 0x005127BE;
+		constexpr std::uintptr_t SpeedSetRange = 0x00512809;
 		// Computer player: 16 bit stores of a 32 bit threat total into its response slot (cp + slot * 8 + 0x5A), each
 		// "mov word [...], reg" of 5 bytes, followed by its resume address. 0x4F9B90 and 0x4FA000 (two events): enemy
 		// threat * cp + 0x4DA / 100 - own threat (DX), and minus own threat (AX after neg); 0x4FE9xx (an attack task):
@@ -1010,10 +1161,74 @@ namespace KeeperForge2::Game {
 		constexpr std::uintptr_t ThreatStoreC = 0x004FA37A; // [esi + ebx*8 + 0x5A], dx
 		constexpr std::uintptr_t ThreatStoreD = 0x004FA3B6; // [esi + ebx*8 + 0x5A], ax
 		constexpr std::uintptr_t ThreatStoreE = 0x004FEF82; // [ebp + edi*8 + 0x5A], ax
+		// Computer player gold [verified in the assembly]. The gold search, thiscall (computer player), plain ret: clears
+		// and fills four gold areas at + 0x2E (8 bytes each: x word, y word, gold total dword; nearest to its rooms
+		// first). Each area is a flood fill of tiles whose terrain has a gold value (terrain data + 0x185, gems too), its
+		// place the nearest tile to the middle that is not impenetrable. + 0x9A, the area in use, is only ever set to 0.
+		constexpr std::uintptr_t ComputerGoldSearch = 0x00501C10;
+		// The room planner (0x4FC690), when the next room costs more than the keeper has: "xor eax, eax; mov ecx, esi;
+		// mov al, [esi + 0x9A]" (10 bytes) starts copying area + 0x9A into the dig target (+ 0x72, + 0x74) with no test
+		// that the area holds gold (0x4FD590 tests + 0x32), then rescans and goes to state 5 (dig to gold). Resume at the
+		// copy (EAX the area, ECX the computer player); 0x4FC9E9 is its "pop edi; pop esi; pop ebx; mov esp, ebp".
+		constexpr std::uintptr_t ComputerPoorDigToGold = 0x004FC9AE;
+		constexpr std::uintptr_t ComputerPoorDigResume = 0x004FC9B8;
+		constexpr std::uintptr_t ComputerPlannerReturn = 0x004FC9E9;
+		// State 7 of the computer player (plan a dig from + 0x76 to the target at + 0x72), thiscall (computer player,
+		// budget) ret 4, returning the budget left in AL; called only from the tick's switch, "call" (5 bytes) here.
+		// State 5 (0x4FD660) starts a dig to gold as state 7 with sub state 6 (flags 0x19C00000; state is flags >> 22 &
+		// 0xF, sub state flags >> 26 & 0xF). It ends in state 6 (tag gold around + 0x76) or, with the target outside
+		// the computer's build area, state 4.
+		constexpr std::uintptr_t ComputerDigPlanCall = 0x00501226;
+		constexpr std::uintptr_t ComputerDigPlan = 0x004FDC50;
+		// The computer's search for a room's place (0x5012A0, from state 1 0x4FCE70), each tile of the square: ECX the
+		// tile's terrain data, EAX the tile. "test byte [ecx + 0x17B], 8; jnz 0x5015BB" (9 bytes) takes any tile that
+		// can be dug as good, gems too (taggable and impenetrable, so never dug away); the build (state 3, 0x4FD2B0)
+		// then waits on that tile for ever. 0x501592 goes on with the other tests ("mov dl, [ecx + 0x1CB]"), 0x5015D5
+		// is the place refused ("mov [esp + 0x28], ebx").
+		constexpr std::uintptr_t ComputerRoomTileDiggable = 0x00501589;
+		constexpr std::uintptr_t ComputerRoomTileOtherTests = 0x00501592;
+		constexpr std::uintptr_t ComputerRoomTileGood = 0x005015BB;
+		constexpr std::uintptr_t ComputerRoomTileBad = 0x005015D5;
 		// Creature melee hit (0x498E30): after the angle from target to attacker (0x65FB54, cdecl (dx, dy)), "and eax,
 		// 0xFFFF; add esp, 8" (8 bytes), then "and eax, 0x7FF" at the resume address. ESI is the target creature.
 		constexpr std::uintptr_t BackstabAngle = 0x004990DB;
 		constexpr std::uintptr_t BackstabAngleResume = 0x004990E3;
+		// A creature choosing a spell to cast (0x45CB00, skipped for workers: creature data + 0x686 flag 1): for a spell whose flags (spell
+		// data + 0x27) have 2 and not 1 or 4, it looks up the spell's shot (spell + 0x44) with the world's getShotTypeData (vtable
+		// + 0x1B0) and reads "cmp byte [eax + 0x6A], 4; jnz 0x45CE43" with no null check. A spell with no shot (the Imp's Teleport)
+		// on a creature that is not a worker gives null and crashed here. Next spell at CreatureSpellNext, else on at
+		// CreatureSpellShotResume.
+		constexpr std::uintptr_t CreatureSpellShotTest = 0x0045E148;
+		constexpr std::uintptr_t CreatureSpellShotResume = 0x0045E152;
+		constexpr std::uintptr_t CreatureSpellNext = 0x0045CE43;
+		// Leaving the dungeon (state handler 0x45A000, fastcall (state block)): when the creature stands on its owner's Portal, or
+		// its flags (creature + 0x3E6) have 0x4000, it looks up the room under it, "mov ecx, edi; call 0x4559B0" (EDI = the
+		// tile; 0x4559B0 gives the room thing of the tile's room tag, null for none), then reads the room's tile at + 0x27 with no
+		// check. With the flag set and no room under the creature it crashed (0x45A059). LeavingRoomResume goes on with the room
+		// in EAX; LeavingNotThere is the handler's own "not at the Portal yet" return (0).
+		constexpr std::uintptr_t LeavingRoomLookup = 0x0045A046;
+		constexpr std::uintptr_t LeavingRoomResume = 0x0045A04D;
+		constexpr std::uintptr_t LeavingNotThere = 0x0045A0C7;
+		constexpr std::uintptr_t TileRoomThing = 0x004559B0;
+		// A worker's idle state (0x463DF0, fastcall (state block)) starts "mov eax, [esi + 8]; mov cx, [eax + 0x28]; cmp cx,
+		// [neutral player tag]; jnz": a neutral worker goes to state 0xC (ImpIdleNoWork, "push 0; push 0xC; call 0x476D30") and
+		// returns. Every other owner goes on to the work search, which reads the owner's task list (player + 0x1105) with no
+		// check; the Good player has none (PlayerInitTaskSkip), so a hero worker in this state crashed (0x508210 in multiplayer).
+		constexpr std::uintptr_t ImpIdleOwnerTest = 0x00463DF7;
+		constexpr std::uintptr_t ImpIdleOwnerResume = 0x00463DFE;
+		constexpr std::uintptr_t ImpIdleNoWork = 0x00463E07;
+		// Sets the path search's walking rules from a creature, then searches, stdcall (creature, place, flags) ret 0xC (ECX is
+		// not read). Reads the creature's owner (creature + 0x2A) and its + 0x10FC with no check; a creature with no owner
+		// crashed here (0x4D0EA2, from the computer player's 0x4FE9C0).
+		constexpr std::uintptr_t CreaturePathRules = 0x004D0E60;
+		// A room's turn, fastcall (room): the type's own tick (if any), then 0x4E7CD0, which reads the room's type data
+		// (room + 0x19) with no check (crash at 0x4E7CDC with none).
+		constexpr std::uintptr_t RoomTurn = 0x004E4B00;
+		// The engine's world (a pointer). At + 0x326 its per-tile lists of engine things: + 4 the heads (16 bit each, row by
+		// row), + 8 the width, + 0xC the height. EngineTileList (0x4435E0, thiscall (lists, x, y) ret 8) gives a tile's head,
+		// or null outside the grid; EngineThingMove uses it with no check, so an engine thing placed off the map crashed
+		// (0x446F65).
+		constexpr std::uintptr_t EngineWorld = 0x006DA458;
 		// The world's room array: made by RoomsCreate, thiscall (rooms, world) ret 4, as 96 * 7 = 0x2A0 rooms of 0xA9 bytes
 		// with the count in front ("push 0x1BBA4" to the allocator, "push 0x2A0" and "mov [eax], 0x2A0" for the
 		// constructor loop, "cmp eax, 0x1BBA0" ending its setup loop); a second loop over all of them ends with
@@ -1128,6 +1343,9 @@ namespace KeeperForge2::Game {
 		// floats, tiles), rotation (9 floats, row major, view to world: 0x594E70 multiplies a view direction by it in the
 		// screen-to-world code 0x572920), focal length (pixels), the viewport (left, right, top, bottom) and its middle.
 		// The projection (0x575F10): screen = middle + focal * view.xy / view.z. Read by the ray tracer.
+		// 0x575A00 itself, cdecl (camera, light scale): the world drawn from that camera (its only caller is 0x5990E5, in the
+		// engine interface's frame 0x598880); the tiles in view are found from the camera it sets. MenuCamera hooks it.
+		constexpr std::uintptr_t EngineDrawWorld = 0x00575A00;
 		constexpr std::uintptr_t EngineCameraPosition = 0x00760AB8;
 		constexpr std::uintptr_t EngineCameraRotation = 0x00760AC4;
 		constexpr std::uintptr_t EngineCameraFocal = 0x00760AE8;
@@ -1290,6 +1508,8 @@ namespace KeeperForge2::Game {
 		constexpr std::uintptr_t TilePieceMake = 0x0059A050;
 		constexpr std::uintptr_t MeshNumberByName = 0x0057EF30;
 		constexpr std::uintptr_t MeshNames = 0x00766A6C;
+		// How many names the list holds (the list object is at 0x766660, its count at +0x400) [verified in the assembly].
+		constexpr std::uintptr_t MeshNameCount = 0x00766A60;
 		constexpr std::uintptr_t TileMeshes = 0x0043C310;
 		constexpr std::uintptr_t TileMeshList = 0x0043E320;
 		constexpr std::uintptr_t WorldTerrainData = 0x00508DD0;
@@ -1397,6 +1617,20 @@ namespace KeeperForge2::Game {
 		constexpr std::uintptr_t TextureFileNames = 0x0079250C;
 		constexpr std::uintptr_t TextureFileEntries = 0x00792918;
 		constexpr std::uintptr_t TextureFile = 0x007920E0;
+		// The texture file's names list: its count (the list + 0x400; TextureFileEntries is its entries' pointer, + 0x40C), and
+		// the file's path (a pointer to the name the game opened, "<folder>\EngineTextures.dat", made at 0x592871). At an
+		// entry's offset: width, height and the compressed bytes' length (4 each), then the bytes (read so at 0x5910D4).
+		constexpr std::uintptr_t TextureFileNameCount = 0x0079290C;
+		constexpr std::uintptr_t TextureFilePath = 0x007920DC;
+		// The texture decoder (the compressed surface's paint, 0x590740, calls these two): the output's channel masks,
+		// cdecl (red, green, blue, alpha); and a texture decoded, cdecl (bytes, pixels, pitch, width, height). It writes 8x8
+		// blocks, keeps its work in fixed buffers (the game's thread only), and at 32 bits a pixel draws one rand() each
+		// call. Set up by the first format call (its flag, nonzero after). The texture pages' pixel format (0x592BD0 makes
+		// the pages with it): + 8 bytes a pixel, + 0x1C to + 0x28 the red, green, blue and alpha masks.
+		constexpr std::uintptr_t TextureDecoderFormat = 0x005B2450;
+		constexpr std::uintptr_t TextureDecode = 0x005B26F0;
+		constexpr std::uintptr_t TextureDecoderReady = 0x007982E4;
+		constexpr std::uintptr_t TexturePageFormat = 0x00792D98;
 		constexpr std::uintptr_t GameFseek = 0x00637EB0;
 		constexpr std::uintptr_t GameFread = 0x00638040;
 		// A player's set-up for a level, thiscall (player, value) ret 4: fills its portal table (+ 0xB57) with the world's
@@ -1435,6 +1669,14 @@ namespace KeeperForge2::Game {
 		// state) ret 8. State 3 = available to cast.
 		constexpr std::uintptr_t PlayerSpellState = 0x004BAFA0;
 		constexpr std::uintptr_t SetPlayerSpellState = 0x004BAF40;
+		// The same setters for rooms, traps and doors, thiscall (player, type, state) ret 8: the player's sorted 9-byte lists at
+		// + 0x5A, + 0x62 and + 0x6A (counts + 0x56, + 0x5E, + 0x66). The world's set-up gives them the lobby's lists in skirmish and
+		// multiplayer (0x50CA8D, 0x50CACA, 0x50CB0A, 0x50CB46, after the level's own). States: 1 not available, 2 to be researched,
+		// 3 available (finished research sets 3). An entry is the type (a byte) and its state (a dword at + 1); spells' list at + 0x72
+		// (count + 0x6E) has 17-byte entries [verified in 0x4BAAD0 and 0x4BAF40; ModApiHost's IsAvailable reads them].
+		constexpr std::uintptr_t SetPlayerRoomState = 0x004BAAD0;
+		constexpr std::uintptr_t SetPlayerTrapState = 0x004BAC80;
+		constexpr std::uintptr_t SetPlayerDoorState = 0x004BADE0;
 		// Casts a keeper spell, thiscall (player, spell, position, flag) ret 0xC. Create Imp spawns the creature type
 		// in the spell's data (+0x43).
 		constexpr std::uintptr_t CastKeeperSpell = 0x004BBD30;
@@ -1527,6 +1769,13 @@ namespace KeeperForge2::Game {
 		constexpr std::uintptr_t HandTexturesMercenary = 0x0040D7F5;
 		// World setup at each level start, thiscall (world): applies the lobby options, AI players and so on
 		constexpr std::uintptr_t WorldSetup = 0x0050C800;
+		// The world loads a level by name, thiscall (world, const char* level name without .kwd) ret 4: formats
+		// "%sMaps\\%s.kwd" and reads the level and every file it lists (0x51DE10). Called by the front end's game start
+		// (0x52565A, with 0x75AD57 made narrow) before world setup; starts "sub esp, 0x10C; push ebx; push ebp; mov ebx, ecx; push esi".
+		constexpr std::uintptr_t WorldLoadLevel = 0x0050E620;
+		// The sound system object's pointer (vtable 0x66F7FC; docs/game/sound.md): + 0x1C category lookup, thiscall (bank, name)
+		// ret 8; + 0x20 play at a position, thiscall (old handle, category, sound, int position[3]) ret 0x10.
+		constexpr std::uintptr_t SoundSystem = 0x0075B468;
 		// Lobby game options packed into front end + 0x6026..0x6029: written from GameCfg (0x549D10) and read back
 		// into it (0x549F60, which starts by reading 0x75AE97). Both thiscall (front end).
 		constexpr std::uintptr_t LobbyWriteOptions = 0x00549D10;
@@ -1605,6 +1854,12 @@ namespace KeeperForge2::Game {
 		// its creature and its task's index in that list.
 		constexpr std::uintptr_t CreaturePlayer = 0x2A;
 		constexpr std::uintptr_t PlayerTaskList = 0x1105;
+		// The engine world's per-tile lists of engine things (Address::EngineWorld): + 8 width, + 0xC height, in tiles.
+		constexpr std::uintptr_t EngineTileLists = 0x326;
+		constexpr std::uintptr_t EngineTileListsWidth = 0x8;
+		constexpr std::uintptr_t EngineTileListsHeight = 0xC;
+		// The world's map (Offset::WorldMap) holds its tiles at + 0x14 (a pointer, 16 bytes a tile, row by row).
+		constexpr std::uintptr_t MapTileArray = 0x14;
 		constexpr std::uintptr_t WorkerJobCreature = 0x8;
 		constexpr std::uintptr_t WorkerJobTask = 0x8A;
 		// Worker job (the creature's state block, creature + 0x24E): the face (0-3) and slot (0-2) it holds in a dig or
@@ -1616,6 +1871,13 @@ namespace KeeperForge2::Game {
 		constexpr std::uintptr_t InputKeyState = 0x70;
 		constexpr std::uintptr_t KeyStateKeys = 0x1C;
 		constexpr std::uintptr_t CreatureStateBlock = 0x24E;
+		// A creature's anger, in its state block (+ 0x20 of it, which 0x478B80 hands to 0x487030): six values (no lair, no food, no
+		// pay, no work, slapped, held), the threshold, then its mood: 0 happy, 1 unhappy (the highest anger at the threshold or
+		// more), 2 angry (above 0x7FFF), which shows the creature wanting to leave. 0x487030 adds to one and works the mood out
+		// again [verified in the assembly].
+		constexpr std::uintptr_t CreatureAnger = 0x26E;
+		constexpr std::size_t CreatureAngerCount = 6;
+		constexpr std::uintptr_t CreatureMood = 0x28A;
 		constexpr std::uintptr_t WorkerJobFace = 0x94;
 		constexpr std::uintptr_t WorkerJobSlot = 0x96;
 		constexpr std::uintptr_t CreatureType = 0x36F;
@@ -1817,7 +2079,44 @@ namespace KeeperForge2::Game {
 		// Player: its current timed action (0 = none) and its player number (1 Good, 2 neutral, 3+ keepers)
 		constexpr std::uintptr_t PlayerAction = 0x186;
 		constexpr std::uintptr_t PlayerNumber = 0x10FC;
+		// Allies: a byte for each player number from here, not 0 for an ally. The enemy test 0x4BF390 and the ally test 0x4BF3D0
+		// read the other player's number (+ PlayerNumber) and this byte (a player is its own ally, never its own enemy).
+		constexpr std::uintptr_t PlayerAllies = 0x1AE;
+		// ---- Computer keepers (ComputerKeepers) [verified in the assembly].
+		// Player: its first player in the world's list (a pointer to the tag), flags (bit 4: Call to Arms placed, 0x4778E0),
+		// the Call to Arms object's tag and its tile (16 bit each), and how many things its hand holds (byte).
+		constexpr std::uintptr_t PlayerFirstPlayer = 0x10FD;
+		constexpr std::uintptr_t PlayerFlags = 0x76;
+		constexpr std::uint32_t PlayerCallToArmsFlag = 0x4;
+		constexpr std::uintptr_t PlayerCallToArmsObject = 0x138;
+		constexpr std::uintptr_t PlayerCallToArmsX = 0x13A;
+		constexpr std::uintptr_t PlayerCallToArmsY = 0x13C;
+		// Computer player: its world, its keeper, flags (bit 0x80: a Call to Arms of its own is out, which 0x4FEFC0 takes
+		// back), turns it waits after an attack (32 bit, counted down by its tick; it casts no Call to Arms while not 0),
+		// level settings (32 bit), its room order (15 room types, the planner reads + 0x4C6 to + 0x4D4) and a room type
+		// the planner passes over (+ 0x98, low 7 bits).
+		constexpr std::uintptr_t ComputerWorld = 0xA;
+		constexpr std::uintptr_t ComputerKeeper = 0xE;
+		constexpr std::uint32_t ComputerOwnCallToArms = 0x80;
+		constexpr std::uintptr_t ComputerAttackWait = 0x4F3;
+		constexpr std::uintptr_t ComputerLevelFlags = 0x4B6;
+		constexpr std::uintptr_t ComputerRoomOrder = 0x4C6;
+		constexpr std::size_t ComputerRoomOrderCount = 15;
+		constexpr std::uintptr_t ComputerPassedRoom = 0x98;
+		// Creature: unconscious (knocked out) flag in CreatureFlags (the worker searches 0x46D810 test it), and its "high
+		// priority body" marks (16 bit, bit number - 1 for each player number): an Imp takes a marked unconscious enemy on its
+		// keeper's land to the Prison (0x46D810), an unmarked one never.
+		constexpr std::uint32_t CreatureUnconsciousFlag = 0x200000;
+		constexpr std::uintptr_t CreatureHighPriorityBody = 0x3F7;
+		// Room: a tile of it (16 bit x, y) where the game drops creatures into it, its first creature, and a creature's next
+		// in the same room.
+		constexpr std::uintptr_t RoomPlaceX = 0x27;
+		constexpr std::uintptr_t RoomPlaceY = 0x29;
+		constexpr std::uintptr_t RoomFirstCreature = 0xA;
+		constexpr std::uintptr_t CreatureNextInRoom = 0x238;
 		constexpr std::uintptr_t PlayerTag = 0x4;
+		// Any thing's own tag (creatures, objects, traps: the same place as a player's).
+		constexpr std::uintptr_t ThingTag = 0x4;
 		// Next player in the world's list (from world + 0x7A), and mana
 		constexpr std::uintptr_t PlayerNext = 0x3A;
 		constexpr std::uintptr_t PlayerMana = 0x82;
@@ -2017,6 +2316,12 @@ constexpr std::uintptr_t WorldGameSeed = 0x15A0;
 		constexpr std::uintptr_t InterfaceHeldTrap = 0x13E8;
 		// The world's effect maker, thiscall (world, effect, player tag, position, angle (16 bit), made thing) ret 0x14.
 		constexpr std::uintptr_t WorldMakeEffect = 0x38C;
+		// What it makes an effect with (0x50E490): the object at world + 4, then its + 0x10 (the bridge); none, and no effect
+		// is made. The bridge's effect data by id is its vtable + 0x184, thiscall (bridge, id) ret 4, 0 for an id with no
+		// record; making an effect (0x440420) reads that data's + 0x5F without testing it, so an unknown id crashed there.
+		constexpr std::uintptr_t WorldEngine = 0x4;
+		constexpr std::uintptr_t EngineBridge = 0x10;
+		constexpr std::uintptr_t BridgeEffectData = 0x184;
 		// A thing's look: its animation's last frame and the present one.
 		constexpr std::uintptr_t ThingLook = 0x44;
 		constexpr std::uintptr_t LookLastFrame = 0x30;
@@ -2060,8 +2365,13 @@ constexpr std::uintptr_t WorldGameSeed = 0x15A0;
 		constexpr std::uintptr_t CreatureLevel = 0x403;
 		// A creature's hit points now, 32 bit (the makers set it, 0x52098C) [verified].
 		constexpr std::uintptr_t CreatureHealth = 0x40;
+		// Creature data (CreatureData): its health at level 1, 16 bit; other levels are the settings' percent table below
+		// times it / 100 (0x48B120) [verified].
+		constexpr std::uintptr_t CreatureDataHealth = 0x692;
 		// In the global settings (GlobalSettingsPointer): the most health percent table, 16 bit by level.
 		constexpr std::uintptr_t SettingsLevelHealthPercent = 0xE1;
+		// The melee damage percent table, 16 bit by level (level 1 uses the base damage, 0x494E6D) [verified].
+		constexpr std::uintptr_t SettingsLevelMeleePercent = 0x117;
 		constexpr std::uintptr_t CreatureFlags = 0x3E6;
 		// Possession actions (docs/game/possession.md). A creature: hunger (32 bit, state block + 0x4C), sleep left (32
 		// bit, state block + 0x58), its bed object's tag, prison holder (the player whose Prison or pit holds it), attack
@@ -2090,6 +2400,12 @@ constexpr std::uintptr_t WorldGameSeed = 0x15A0;
 		// A shot: the tag of the thing that cast it, and "cast by a possessed creature" (32 bit).
 		constexpr std::uintptr_t ShotCastBy = 0x145;
 		constexpr std::uintptr_t ShotCastByPossessed = 0x151;
+		// A shot's damage (32 bit; from the shot data's + 0x37, or the casting creature's spell, 0x49846F) [verified].
+		constexpr std::uintptr_t ShotDamage = 0x13D;
+		// Creature data: walk and run speed per game turn (32 bit; the record's speed / the settings' + 0x40, copied by
+		// 0x492320); movement reads them each time [verified].
+		constexpr std::uintptr_t CreatureDataWalkSpeed = 0x5B4;
+		constexpr std::uintptr_t CreatureDataRunSpeed = 0x5B8;
 		constexpr std::uintptr_t CreatureSleepLeft = 0x2A6;
 		constexpr std::uintptr_t CreatureBed = 0x3B7;
 		constexpr std::uintptr_t CreaturePrisonHolder = 0x3CB;
@@ -2174,6 +2490,12 @@ constexpr std::uintptr_t WorldGameSeed = 0x15A0;
 		// pre-rendered text index
 		constexpr std::uintptr_t ButtonConfigId = 0x1;
 		constexpr std::uintptr_t ButtonConfigClick = 0x6;
+		// The window a click opens (and a flag after it, 1) [verified in the export: the options menu's buttons have 33, 25,
+		// 23, 24, 34, 35 there, the windows Level Objective to Restart Level open].
+		constexpr std::uintptr_t ButtonConfigOpensWindow = 0xE;
+		// The player interface's view the ally window (window 42, 0x4250F0) draws its text into, with the interface as
+		// GuiViewText's this [verified in the export: LEA EDX,[EBX + 0x1984] pushed as the view, then MOV ECX,EBX, 0x4255D1].
+		constexpr std::uintptr_t InterfaceAllyView = 0x1984;
 		// Right-click handler, and the first argument both handlers get (the second is at + 0x1A)
 		constexpr std::uintptr_t ButtonConfigRightClick = 0xA;
 		constexpr std::uintptr_t ButtonConfigClickArgument = 0x16;
@@ -2229,6 +2551,9 @@ constexpr std::uintptr_t WorldGameSeed = 0x15A0;
 	constexpr std::size_t PlayerTableEntrySize = 0x1125;
 	constexpr std::uint16_t TagMask = 0xFFF;
 	constexpr std::uint32_t TerrainIsRoomFlag = 0x10;
+	// Terrain flag: always seen. At world setup, skirmish and multiplayer games with fog of war (0x451FD0, from 0x50C800) mark
+	// such tiles seen (tile + 8 | 0x2000, the TileSeen bit); campaign levels and My Pet Dungeon never did. No stock terrain has it.
+	constexpr std::uint32_t TerrainAlwaysSeenFlag = 0x200;
 	constexpr std::uint16_t RoomOverWaterFlag = 1;
 	constexpr std::uint16_t RoomOverLavaFlag = 2;
 	constexpr std::int32_t MultiplayerWindowId = 32;
@@ -2269,8 +2594,6 @@ constexpr std::uintptr_t WorldGameSeed = 0x15A0;
 	// A list row is { type, count, 3 bytes }. The game copies and sends the last 3 but level setup only reads type and
 	// count, so they can carry our session values.
 	constexpr std::size_t CreatureListFreeByte = 2;
-	// The heroes' starting number in the lobby's creature list
-	constexpr std::uint8_t HeroLobbyDefault = 16;
 	constexpr std::size_t CreatureAttractionBytes = 6;
 	constexpr std::size_t CreatureAttractionEntrySize = 3;
 	constexpr std::uint8_t AttractionKindRoom = 1;

@@ -128,6 +128,11 @@ its own, so the graphics card's memory, the drivers' own memory and the sharper 
    - The layer (StartBackend) asks the renderer process first with renderer_process: on, and draws in the game's
      process when it cannot start (the hidden test window always stays in the game's process). Switching window or
      renderer ends the renderer process and starts a new one.
+   - Started early (2026-12-14, not yet measured): as soon as the game hands over its main window (SetCooperativeLevel
+     with "_BullfrogLibScreen"), the layer starts the renderer process and sends Init without waiting
+     (Backend::BeginInit). The renderer process starts its API (about 1 s for Vulkan, seen in its log) while the game
+     sets up its screen modes (about 2 s); StartBackend takes that backend when the game first draws and Init only
+     waits for the reply. Begun on another window or API, it is ended and started again as before.
    - First test [verified, 2026-11-30, RTX A4000, 4K, Vulkan, a 43 s session]: KeeperForge2Renderer.exe (64-bit)
      started 1.7 s after the game asked and drew everything: the intro video, the front end and a level at 854x480
      and 3840x2160, with model, wall and fog smoothing (fog check 100%, heights 1.00 to 2.00), texture upscaling and
@@ -137,7 +142,7 @@ its own, so the graphics card's memory, the drivers' own memory and the sharper 
      session is needed to compare. The game's own memory figure was taken only at the start (70 MB). The renderer
      process's log ends at its start-up lines: the game closed without telling it to stop, so the job ended it.
 4. **Starting, watching and falling back**, and the log lines on both sides (start, the backend chosen, its name and
-   the card, a lost process and the fall back). [written, 2026-11-30; not built or tested]
+   the card, a lost process and the fall back). [starting tested in game 2026-12-23; losing the process and falling back not]
    - Watching: the game's side takes the renderer process as lost when it ends, when a reply is missing for 20 s, when
      the ring stays full for 10 s, or when presents stop for 10 s. A crash is found within two frames: Present then
      waits on the process. The "lost" line gives its exit code (a crash's exception code).

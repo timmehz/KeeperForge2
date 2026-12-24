@@ -34,10 +34,16 @@ $arrays = @(
 	(Compile 'SmaaEdgeFragment' 'smaa.frag' @('SMAA_PASS_EDGE')),
 	(Compile 'SmaaWeightFragment' 'smaa.frag' @('SMAA_PASS_WEIGHT')),
 	(Compile 'SmaaBlendFragment' 'smaa.frag' @('SMAA_PASS_BLEND')),
+	(Compile 'UiMixFragment' 'ui_mix.frag'),
+	(Compile 'CrtFragment' 'crt.frag'),
 	(Compile 'RayAoCompute' 'ray_ao.comp'),
 	# The same with the card's ray tracing hardware (ray queries need SPIR-V 1.4, so Vulkan 1.2); the renderer process uses it.
 	(Compile 'RayAoHardwareCompute' 'ray_ao.comp' @('HARDWARE') 'vulkan1.2'),
-	(Compile 'RayBlurCompute' 'ray_blur.comp')
+	(Compile 'RayBlurCompute' 'ray_blur.comp'),
+	(Compile 'BloomCompute' 'bloom.comp'),
+	(Compile 'AoCompute' 'ao.comp'),
+	# The same for a multisampled depth buffer (MSAA).
+	(Compile 'AoMultisampledCompute' 'ao.comp' @('MULTISAMPLED'))
 )
 $body = $arrays -join "`n"
 $header = @"

@@ -38,6 +38,26 @@ opening its copy has not been tried yet.
   around 0x51EC79 reads them, after the loader's own 12 bytes of x and y]. The other two are not
   understood, and are kept as they are.
 
+## Headers of every section [verified: a survey of all stock levels' files, 2026-12-05]
+- The first block of a section (Level 0xDD, Players 0xB5, Things 0xBF, Variables 0xE7; Triggers 0xD3 has 4 bytes more) is an 8 byte
+  header with its size 0x1C (0x20 for Triggers), then: the record count (32 bit; Triggers two counts), 1 (a version), and two
+  date stamps of 10 bytes (the year, 16 bit, then the date and time). The Map section's first block (0x65) is only its header,
+  width and height. A block's size never counts its own 8 byte header.
+- The .kwd's 0xDD block: 16 bit counts of files and of 4 byte entries, 10649 in every level (not understood), the two dates. The 4
+  byte entries come after the file list, inside its 0xDE block: they are the creature types the level uses (keeper creatures and
+  heroes, Maiden of the Nest 45; level1 only 1, 7, 29, 14) [verified: a survey of all stock levels].
+- Description +0x6404 is the number of keepers: 2 in Small, 4 in Swiss Cheese, 1 in the my pet dungeon levels [verified: the
+  survey].
+- Then the data block's header (S+2: id, size) and the records.
+
+## Which list a level is in [verified: a survey of all stock levels' descriptions]
+- The description's flags word (+0x638C) is 0x0C04 in every stock multiplayer and skirmish map (Small, Swiss Cheese, Bottleneck
+  ...), except Islands (0x0424), Platform (0x0414), Gonzalez (0x0C14) and TrapTime (0x0804). Campaign levels have neither 0x400 nor
+  0x800 (0x0004, 0x0204, 0x0014 ...); the my pet dungeon levels (mpd1 to mpd7) 0x0084. What each bit means to the map lists is
+  [unverified]: they were not found in the map list's code yet.
+- A multiplayer map's player records count the Good player and neutral too: Small (two keepers) has 4, Swiss Cheese (four) 6.
+- +0x63B7 is 1 in all but a few levels; +0x63B8 differs from level to level (0x28 to 0x39 in multiplayer maps, 0 in many).
+
 ## Description (block 0xDF of the level section)
 - 0x6453 bytes in current files; the reader 0x56C4E0 zero-fills a shorter one. 0x56C100 copies its fields out [verified]:
   - wide texts: +0 0x40 characters (the level's file name in stock levels), +0x80 0x400, +0x880 0x40, +0x900 0x40, +0x980 0x400.
@@ -61,11 +81,17 @@ opening its copy has not been tried yet.
 - Kind 2 is availability: (2, player * 0x10000 + category, type, value). Player 0 is every keeper. Categories 1 rooms, 2 creatures,
   3 traps, 4 doors, 5 keeper spells, as 0x51CAE0 calls each list's setter (player +0x5A, +0x52, +0x6A, +0x62, +0x72) [verified, and
   the official editor writes them this way]. Every entry starts at 1 when the player's lists are made.
-- Values, from a survey of all 67 stock levels' Variables [verified]: rooms a keeper starts with (Treasury, Lair, Hatchery, Library,
-  Portal) have 4, rooms researched later (Training Room, Work Shop, Torture Chamber, the bridges ...) 3, and 1 keeps one back (a
-  few levels: Portal, Treasury, Library). Traps, doors and spells alike: most 3, the advanced ones 1 in some levels, the basic ones
-  4 in a few. So 4 available from the start, 3 researchable, 1 not available. Creatures always 3. 2 is in 3 records only (Guard
-  Post, Jack In The Box, Barricade), meaning not known. Stock levels only use players 3 to 7 (up to five keepers), never 0.
+- Values: the game keeps them as they are, and reads them as 1 not available (hidden), 2 researchable (shown, not yet
+  usable), 3 usable (rooms can be built, spells cast, and research sets 3 when it finishes), 4 listed in the room panel
+  only while the keeper owns one of it, and never chosen by the computer's planner [verified: the room panel 0x410AE0, research done 0x4E1340,
+  the computer's planner 0x4F93B0 and its Heal check want 3; a test map with 4 everywhere gave state 4 in game]. Stock
+  levels: the basic rooms (Treasury to Library) have 4 or 1, later rooms mostly 3, spells mostly 3 or 1; 2 is in 3 records
+  only (Guard Post, Jack In The Box, Barricade). Creatures always 3. Stock levels only use players 3 to 7 (up to five
+  keepers), never 0.
+- The level start (0x50C800, game mode 2 or 3, world +0x7239 without bit 0x80) also has code that sets every keeper's
+  states from the front end's lists (made from the .kwd files) [verified: the code]. Whether a skirmish game started
+  from the menu uses it is not known: one test run had Heal at 1 for a computer keeper, the next the map's own values
+  [unverified].
 - Kind 1 is a keeper's creature pool: (1, creature type, how many may come, player), 20 to 60 in stock levels. Every creature
   with availability 3 has one, and no other [verified: the two sets match one for one in every stock level].
 - Others seen: 66 (211 records, small numbers, perhaps alliances), 74, 241 and 242 once in every level, and kinds 3 to 240 once
@@ -156,6 +182,12 @@ opening its copy has not been tried yet.
   rest] Ids are at their own place in a record. Terrain's records are 0x228 bytes, id at +0x1D6: the
   game's converter 0x56ED20 copies it to +0x28E of what 0x51EB50 then reads [verified in code; the
   check logs them]. Others not found yet, so the order in the file is not to be taken for the id.
+- Terrain ids (the low byte of +0x1D6, 1 to 41 in file order) [verified 2026-12-19]: Impenetrable Rock 1, Rock 2, Dirt Path 3,
+  Water 4, Lava 5, Gold 6, Gems 7, Claimed Path 8, Reinforced Wall 9, Treasury 10, Lair 11, Portal 12, Hatchery 13, Dungeon Heart 14,
+  Library 15, Training Room 16, Wooden Bridge 17, Guard Room 18, Work Shop 19, Prison 20, Torture Chamber 21, Temple 22, Graveyard 23,
+  Casino 24, Combat Pit 25, Stone Bridge 26, Fog Of War 27, Hero Gate Final 28, Hero Gate Tile 29, Edge of Map 30, Mana Vault 31,
+  Claimed Vault 32, Hero Gate 2x2 33, Hero Gate FrontEnd 34, Hero Lair 35, Hero Stone Bridge 36, Hero Gate 3x1 37, Claim Scan 38,
+  Mercenary Gate 39, Hero Portal 40, Crypt 41. The high byte holds flags.
 
 ## Things
 `<name>Things.kld` is one section 0xBE, in all 67 stock levels. [verified: a script read them all, with counts and sizes adding up]
@@ -167,7 +199,11 @@ opening its copy has not been tried yet.
 - All creature kinds: +0 x, +4 y, +8 z (tiles), +0xC 16 bit gold, +0xE level, +0xF flags (9 in most). [verified in the converters]
   - Neutral: +0x10 health percent, +0x14 16 bit, +0x16 type.
   - Hero: +0x10 dword, +0x14 health percent, +0x18 16 bit, +0x1A and +0x1B bytes (mostly 3 and 23), +0x1C type, +0x1D, +0x1E (always
-    255), +0x1F. What the unnamed ones mean is not known.
+    255), +0x1F. +0x1B is the hero's objective, by the official editor's table (pro, 0x50AA48 on, name and id): 6 Manufacture, 7 Guard,
+    8 Torture, 10 Drink, 11 Leave, 12 Destroy Rooms, 13 Destroy Walls, 14 Steal Gold, 15 Steal Spells, 17 Rebel, 18 Steal Manufacture
+    Crates, 19 Kill Creatures, 20 Kill Player, 22 Tunnelling, 23 Wait, 24 Send To Action Point, 25 Explore, 26 Steal Enemy Gold, 27 Combat
+    Pit Spectate, 28 Jail Break [reference, editor]. Seen in game (2026-12-19): an Endless Keeper map with every hero at 19 had its
+    fortresses' heroes hunt the keepers from the start; stock heroes mostly wait (23). The others are not known.
   - Keeper: +0x10 health percent, +0x14 dword, +0x18 16 bit, +0x1A type, +0x1B player number.
 - Object (0xC2, 0x18 bytes): +0 x, +4 y, +8 z, +0xC a dword, +0x10 a dword, +0x14 16 bit, +0x16 type, +0x17 player. [verified in
   0x56F730 and the maker 0x520BB0] The maker skips type 28 (Portal Gem). Type 7 with +0xC 2 to 18 becomes a Special (117 to 129).
@@ -196,6 +232,11 @@ opening its copy has not been tried yet.
 - Tiles: the third byte is 1 on every stock tile; the fourth is 0 or 1, 1 on most. [verified: counted over all stock maps]
 - Map size: no largest in the game (docs/game/level-editor.md, New map). Stock maps run from 30x30 to 121x66; width and height often
   differ. The level's .kwd holds no copy of the size. [verified: no stock .kwd holds its map's width and height as two 16 or 32 bit numbers]
+- The practical largest is 255 tiles a side: a room keeps its tiles' places as bytes (level-editor.md), so on a larger map keepers could
+  dig ground where no room can stand, and level load already crashed in the room code on a 1024x512 map. The Endless Keeper mod offers 96
+  to 255. [verified in code: the byte coordinates; unverified: how the computer keepers and path finding cope with 255x255, not played yet]
+- Thumbnails (`Data\editor\maps\Thumbnails\<name>144.bmp`): 128x128, 24 bits, 49206 bytes, despite the 144 in the name [verified: the
+  stock files' sizes]. Made from scratch by the Endless Keeper mod's LevelWriter (whole map, its shape kept, on black).
 - Trap: +0 x, +4 y, +8 z, +0xC above 0 is a finished trap and 0 a blueprint (mostly 4; only tested against 0 at 0x520EDB), +0xD type,
   +0xE player, +0xF a flag byte the make function does not read. Door: +0 x, +4 y, +8 z, +0xC 16 bit, +0xE type, +0xF player, +0x10
   flags (bit 1 passed to 0x4A66C0, bit 0 to 0x4A6800), the rest junk. [verified in 0x56F690, 0x56F600, 0x520E50, 0x520F40] Their types

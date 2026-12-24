@@ -210,6 +210,61 @@ PostOut PostVertex(uint id : SV_VertexID) {
 }
 )";
 
+	// ui_anti_aliasing (MakeUiMixConstants in Backend.h), after FXAA or SMAA: input0 the sharp frame, input1 the smoothed
+	// one, input2 the frame as it was when only the 3D world was drawn. A pixel that changed since, or is next to one that
+	// did, is a panel, menu or text and gets params.x of the smoothing; the world gets all of it. Without a world
+	// (params.y 0) everything is 2D. Kept in step with RendererCore/Shaders/ui_mix.frag (Vulkan).
+	inline constexpr const char* UiMixHlsl = R"(
+float4 UiMixPixel(PostOut input) : SV_Target {
+	int2 at = int2(input.position.xy);
+	int2 last = int2(metrics.zw) - 1;
+	float4 crisp = input0.Load(int3(at, 0));
+	float4 soft = input1.Load(int3(at, 0));
+	if (params.y > 0.5) {
+		const int2 around[5] = { int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+		float most = 0.0;
+		[unroll] for (int i = 0; i < 5; ++i) {
+			int3 place = int3(clamp(at + around[i], int2(0, 0), last), 0);
+			float3 change = abs(input0.Load(place).rgb - input2.Load(place).rgb);
+			most = max(most, max(change.r, max(change.g, change.b)));
+		}
+		if (most < 0.002) return soft;
+	}
+	return lerp(crisp, soft, params.x);
+}
+)";
+
+	// The CRT effect (crt_effect; MakeCrtConstants in Backend.h): the frame drawn as an old tube screen shows it, at the
+	// size it is shown at (the grille's columns are the screen's pixels; the scanlines are spaced by the screen's height). The
+	// picture bulges a little (corners pulled in, black outside), each point is blended a little with its neighbors to the
+	// side (the beam's spread), dark lines run between the scanlines (params.x of them, lined up with the frame's rows so
+	// alternate rows are lit and dark), each column is one of an aperture grille's red, green and blue (the other two
+	// colors dimmed by params.z), it is made brighter by about what those take away, and the edges darken. Kept in step
+	// with RendererCore/Shaders/crt.frag (Vulkan).
+	inline constexpr const char* CrtHlsl = R"(
+float2 CrtCurve(float2 uv) {
+	float2 c = uv * 2.0 - 1.0;
+	c *= 1.0 + params.y * (c.yx * c.yx);
+	return c * 0.5 + 0.5;
+}
+float4 CrtPixel(PostOut input) : SV_Target {
+	float2 uv = CrtCurve(input.uv);
+	if (any(uv < 0.0) || any(uv > 1.0)) return float4(0.0, 0.0, 0.0, 1.0);
+	float2 side = float2(metrics.x, 0.0);
+	float3 color = input0.SampleLevel(linearSampler, uv, 0.0).rgb * 0.5;
+	color += input0.SampleLevel(linearSampler, uv - side, 0.0).rgb * 0.25;
+	color += input0.SampleLevel(linearSampler, uv + side, 0.0).rgb * 0.25;
+	float scanline = (uv.y * metrics.w - 0.5) * params.x * metrics.y;
+	float scan = 1.0 - params.w * (0.5 - 0.5 * cos(6.28318531 * scanline));
+	int column = int(input.position.x) % 3;
+	float3 grille = float3(column == 0 ? 1.0 : 1.0 - params.z, column == 1 ? 1.0 : 1.0 - params.z, column == 2 ? 1.0 : 1.0 - params.z);
+	color *= scan * grille * (1.0 + params.w * 0.5 + params.z * 0.6);
+	float2 edge = uv * (1.0 - uv);
+	color *= pow(saturate(edge.x * edge.y * 15.0), 0.2);
+	return float4(saturate(color), 1.0);
+}
+)";
+
 	// FXAA, our own version of the idea: where the brightness changes sharply, find which way the edge runs, follow it
 	// both ways to its ends, and read the picture shifted across the edge by how far this pixel is from the nearer
 	// end (pixels near the middle of a long edge barely move, those near an end of a step move up to half a pixel).

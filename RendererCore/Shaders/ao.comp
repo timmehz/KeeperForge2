@@ -1,0 +1,159 @@
+#version 450
+// Screen-space ambient occlusion (GTAO; see AoSettings in Backend.h and docs/game/renderer.md), kept in step with AoHlsl in
+// RendererCore/Source/AoHlsl.h. One shader for both passes, picked by settings.pass: 0 the occlusion from the depth
+// buffer, 1 a blur that keeps edges, writing the texture's pixels (BGRA, gray) for the copy into it. Built a second time
+// with MULTISAMPLED for a depth buffer with several samples a pixel (MSAA; the first is read).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#ifdef MULTISAMPLED
+layout(binding = 0) uniform sampler2DMS depthBuffer;
+float DepthAt(ivec2 p) { return texelFetch(depthBuffer, p, 0).r; }
+#else
+layout(binding = 0) uniform sampler2D depthBuffer;
+float DepthAt(ivec2 p) { return texelFetch(depthBuffer, p, 0).r; }
+#endif
+layout(std430, binding = 1) buffer Raw { vec2 raw[]; };
+layout(std430, binding = 2) writeonly buffer Result { uint result[]; };
+
+// AoSettings in Backend.h (64 bytes).
+layout(push_constant) uniform Settings {
+	uvec2 size;
+	vec2 frameSize;
+	vec2 center;
+	float focal;
+	float depthA;
+	float depthB;
+	uint depthMode;
+	float radius;
+	float strength;
+	uint directions;
+	uint steps;
+	uint pass;
+	float mostPixels;
+} settings;
+
+const float Pi = 3.14159265;
+// Depth this far or more: nothing was drawn there (the depth buffer is cleared to 1).
+const float Nothing = 0.99999;
+
+float Distance(float z) {
+	float v = settings.depthA * z + settings.depthB;
+	return settings.depthMode == 0u ? 1.0 / max(v, 1e-6) : v;
+}
+// The camera-space point at a full-size pixel (clamped into the frame); empty where nothing was drawn.
+vec3 PointAt(vec2 pixel, out bool empty) {
+	ivec2 p = clamp(ivec2(floor(pixel)), ivec2(0), ivec2(settings.frameSize) - 1);
+	float z = DepthAt(p);
+	empty = z >= Nothing;
+	float w = Distance(z);
+	return vec3((vec2(p) - settings.center) * w / settings.focal, w);
+}
+
+void Occlusion(ivec2 at, uint index) {
+	vec2 pixel = vec2(at) * 2.0;
+	bool empty;
+	vec3 here = PointAt(pixel, empty);
+	if (empty || here.z <= 0.0) {
+		raw[index] = vec2(1.0, 0.0);
+		return;
+	}
+	// The surface's normal from the nearer neighbour each way (so an edge does not bend it), turned toward the camera.
+	bool unused;
+	vec3 right = PointAt(pixel + vec2(1.0, 0.0), unused) - here;
+	vec3 left = here - PointAt(pixel - vec2(1.0, 0.0), unused);
+	vec3 below = PointAt(pixel + vec2(0.0, 1.0), unused) - here;
+	vec3 above = here - PointAt(pixel - vec2(0.0, 1.0), unused);
+	vec3 across = abs(right.z) < abs(left.z) ? right : left;
+	vec3 down = abs(below.z) < abs(above.z) ? below : above;
+	vec3 normal = normalize(cross(down, across));
+	vec3 view = normalize(-here);
+	if (dot(normal, view) < 0.0) normal = -normal;
+	float radiusPixels = min(settings.radius * settings.focal / here.z, settings.mostPixels);
+	if (radiusPixels < 1.0) {
+		raw[index] = vec2(1.0, here.z);
+		return;
+	}
+	// A fixed pattern per pixel (no change from frame to frame, so nothing crawls); the blur evens it out.
+	float noise = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
+	float jitter = fract(noise * 7.13 + 0.37);
+	uint directions = max(settings.directions, 1u);
+	uint steps = max(settings.steps, 1u);
+	float radius2 = settings.radius * settings.radius;
+	float visibility = 0.0;
+	for (uint d = 0u; d < directions; ++d) {
+		float angle = (float(d) + noise) * Pi / float(directions);
+		vec2 direction = vec2(cos(angle), sin(angle));
+		vec3 slice = vec3(direction, 0.0);
+		vec3 orthogonal = slice - view * dot(slice, view);
+		vec3 axis = normalize(cross(orthogonal, view));
+		vec3 projected = normal - axis * dot(normal, axis);
+		float projectedLength = length(projected);
+		if (projectedLength < 1e-4) {
+			visibility += 1.0;
+			continue;
+		}
+		float cosN = clamp(dot(projected, view) / projectedLength, 0.0, 1.0);
+		float n = sign(dot(orthogonal, projected)) * acos(cosN);
+		float best0 = -1.0;
+		float best1 = -1.0;
+		for (uint s = 0u; s < steps; ++s) {
+			float t = (float(s) + jitter) / float(steps);
+			float reach = max(t * t * radiusPixels, 1.0);
+			bool empty0;
+			bool empty1;
+			vec3 other0 = PointAt(pixel - direction * reach, empty0) - here;
+			vec3 other1 = PointAt(pixel + direction * reach, empty1) - here;
+			if (!empty0) {
+				float length2 = dot(other0, other0);
+				float cosH = dot(other0, view) * inversesqrt(max(length2, 1e-8));
+				best0 = max(best0, mix(-1.0, cosH, clamp(1.0 - length2 / radius2, 0.0, 1.0)));
+			}
+			if (!empty1) {
+				float length2 = dot(other1, other1);
+				float cosH = dot(other1, view) * inversesqrt(max(length2, 1e-8));
+				best1 = max(best1, mix(-1.0, cosH, clamp(1.0 - length2 / radius2, 0.0, 1.0)));
+			}
+		}
+		float h0 = -acos(clamp(best0, -1.0, 1.0));
+		float h1 = acos(clamp(best1, -1.0, 1.0));
+		h0 = n + max(h0 - n, -Pi * 0.5);
+		h1 = n + min(h1 - n, Pi * 0.5);
+		float arc0 = -cos(2.0 * h0 - n) + cosN + 2.0 * h0 * sin(n);
+		float arc1 = -cos(2.0 * h1 - n) + cosN + 2.0 * h1 * sin(n);
+		visibility += projectedLength * 0.25 * (arc0 + arc1);
+	}
+	raw[index] = vec2(clamp(visibility / float(directions), 0.0, 1.0), here.z);
+}
+
+// A 5x5 blur that only mixes pixels at nearly the same distance (2%), so edges stay sharp; then the strength.
+void Blur(ivec2 at, uint index) {
+	ivec2 size = ivec2(settings.size);
+	vec2 here = raw[index];
+	float open = here.x;
+	if (here.y > 0.0) {
+		float sum = 0.0;
+		float weights = 0.0;
+		for (int dy = -2; dy <= 2; ++dy) {
+			for (int dx = -2; dx <= 2; ++dx) {
+				ivec2 other = clamp(at + ivec2(dx, dy), ivec2(0), size - 1);
+				vec2 value = raw[other.y * size.x + other.x];
+				if (value.y <= 0.0) continue;
+				float weight = exp(-float(dx * dx + dy * dy) / 4.5) * exp(-abs(value.y - here.y) / (here.y * 0.02 + 1e-6));
+				sum += value.x * weight;
+				weights += weight;
+			}
+		}
+		if (weights > 0.0) open = sum / weights;
+	}
+	uint gray = uint(clamp(1.0 - settings.strength * (1.0 - open), 0.0, 1.0) * 255.0 + 0.5);
+	// BGRA in memory: blue in the low byte.
+	result[index] = 0xFF000000u | (gray << 16) | (gray << 8) | gray;
+}
+
+void main() {
+	ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+	if (at.x >= int(settings.size.x) || at.y >= int(settings.size.y)) return;
+	uint index = uint(at.y) * settings.size.x + uint(at.x);
+	if (settings.pass == 0u) Occlusion(at, index);
+	else Blur(at, index);
+}

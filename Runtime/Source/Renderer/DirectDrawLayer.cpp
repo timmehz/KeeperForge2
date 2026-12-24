@@ -66,11 +66,19 @@ namespace KeeperForge2::Render::Layer {
 
 		Api selectedApi = Api::D3D11;
 		std::unique_ptr<Backend> backend;
+		// renderer_process: the renderer process started as soon as the game's window is there (StartRendererEarly), its
+		// API starting while the game sets up; StartBackend takes it when the game first draws.
+		std::unique_ptr<Backend> earlyBackend;
+		Api earlyApi = Api::D3D11;
+		HWND earlyWindow = nullptr;
 		// When the game closes, the backend is left for Windows to clean up: by the time static objects are destroyed
 		// the game's window is gone and the graphics drivers may already be unloading (destroying it there crashed).
 		// Declared after backend, so it runs first.
 		struct LeaveBackendAtExit {
-			~LeaveBackendAtExit() { static_cast<void>(backend.release()); }
+			~LeaveBackendAtExit() {
+				static_cast<void>(backend.release());
+				static_cast<void>(earlyBackend.release());
+			}
 		} leaveBackendAtExit;
 		bool backendFailed = false;
 		bool inUse = false;
@@ -81,6 +89,7 @@ namespace KeeperForge2::Render::Layer {
 		Renderer::VideoAreaFn videoArea = nullptr;
 		bool videoAreaLogged = false;
 		Renderer::OverlayFn overlay = nullptr;
+		Renderer::OverlayRectsFn overlayRects = nullptr;
 		// The overlay's icons, made on the backend that draws them (0: not made for this backend yet).
 		std::uint32_t overlayIcons[3]{};
 		bool vsync = false;
@@ -116,15 +125,14 @@ namespace KeeperForge2::Render::Layer {
 		// pixels wide.
 		float viewTilePixels = 0.0f;
 		bool viewScaleLogged = false;
-		// Fog shaping's grid (pieces an edge) for this zoom: model_smoothing's plus one up close, fewer when zoomed out
+		// Fog shaping's grid (pieces an edge) for this zoom: model_smoothing's plus one up close, two when zoomed out
 		// (the lumps and banks are a few pixels there), and far out only the corners moved (a tile is a few pixels; zoomed
 		// out over a busy dungeon shaping took 11 to 19 ms a frame in the renderer process). The same for every draw of a
 		// frame, so shared edges still match.
 		constexpr float ShapingFarPixels = 40.0f;
 		std::uint32_t FogSegmentsForView(std::uint32_t full) {
 			if (viewTilePixels <= 0.0f || viewTilePixels >= 100.0f) return full;
-			if (viewTilePixels >= 70.0f) return full > 2 ? full - 1 : 2;
-			if (viewTilePixels >= ShapingFarPixels) return 2;
+			if (viewTilePixels >= ShapingFarPixels) return (std::min)(full, 2u);
 			return 1;
 		}
 		// Model smoothing's pieces for this zoom: model_smoothing's up close, the fewest (2) from 100 pixels a tile down,
@@ -296,6 +304,7 @@ namespace KeeperForge2::Render::Layer {
 		PresentSource lastPresent = PresentSource::Frame;
 
 		bool EnsureBackend();
+		void StartRendererEarly();
 		void UpdateViewScale();
 		// Ray tracing: a solid draw's triangles kept for the frame's scene; at the end of the scene, the scene traced and
 		// its ambient occlusion laid over the frame; a scene never ended dropped before the frame is shown.
@@ -303,6 +312,20 @@ namespace KeeperForge2::Render::Layer {
 		void RayAdd(const Vertex* vertices, std::uint32_t vertexCount, const std::uint16_t* indices, std::uint32_t indexCount, float material);
 		void RayFinishScene();
 		void RayDropScene();
+		// Bloom: the glow of a scene's world laid over the frame at its end, before the 2D panels and text.
+		void BloomWorld();
+		bool bloomWorldDrawn = false;
+		// ui_anti_aliasing: the finished world kept by the backend, to tell the 2D panels and text drawn after it from it. The
+		// amount is handed to the backend when it changed (uiSmoothingSent; below 0 for a new backend).
+		void KeepWorldForUi();
+		void SendUiSmoothing();
+		float uiSmoothing = 0.8f;
+		float uiSmoothingSent = -1.0f;
+		// Screen-space ambient occlusion: a few of the world's triangles kept as it is drawn (to learn how its depth turns
+		// into distance, and its scale), then the occlusion laid over the frame at the scene's end.
+		void AoSample(const Vertex* vertices, std::uint32_t vertexCount, const std::uint16_t* indices, std::uint32_t indexCount);
+		void AoWorld();
+		void AoForget();
 		void MoveToWindow();
 		void PresentFrame();
 		void PresentSurface(SurfaceObject* surface);
@@ -1311,7 +1334,16 @@ namespace KeeperForge2::Render::Layer {
 			const std::uint16_t indices[6] = { 0, 1, 2, 2, 1, 3 };
 			backend->Draw(state, corners, 4, indices, 6);
 		}
+		void DrawOverlayRects(std::uint32_t frameWidth, std::uint32_t frameHeight) {
+			if (overlayRects == nullptr || !backend || frameWidth == 0 || frameHeight == 0) return;
+			Renderer::OverlayRect rects[16]{};
+			const std::size_t count = std::min<std::size_t>(overlayRects(rects, std::size(rects)), std::size(rects));
+			if (count == 0) return;
+			const DrawState plain = OverlayState(static_cast<float>(frameWidth), static_cast<float>(frameHeight), false);
+			for (std::size_t i = 0; i < count; ++i) DrawOverlayQuad(plain, rects[i].left, rects[i].top, rects[i].right, rects[i].bottom, rects[i].color);
+		}
 		void DrawOverlay(std::uint32_t frameWidth, std::uint32_t frameHeight) {
+			DrawOverlayRects(frameWidth, frameHeight);
 			if (overlay == nullptr || !backend || frameWidth == 0 || frameHeight == 0) return;
 			Renderer::OverlayBar bars[4]{};
 			const std::size_t count = std::min<std::size_t>(overlay(bars, std::size(bars)), std::size(bars));
@@ -1355,6 +1387,9 @@ namespace KeeperForge2::Render::Layer {
 		}
 
 		void PresentFrame() {
+			// A world never ended as a scene does not glow (or darken) in the next frame.
+			bloomWorldDrawn = false;
+			AoForget();
 			if (!renderTarget) return LogSkipped("no render target");
 			if (!appActive) {
 				// Time in the background is neither a slow frame nor a hang.
@@ -1377,6 +1412,7 @@ namespace KeeperForge2::Render::Layer {
 				renderTarget->gpuCurrent = true;
 			}
 			DrawOverlay(renderTarget->width, renderTarget->height);
+			SendUiSmoothing();
 			const std::int64_t presentStarted = Ticks();
 			backend->Present(PresentSource::Frame, Target(renderTarget->width, renderTarget->height), vsync);
 			CountShownFrame(renderTarget->width, renderTarget->height, TicksToMs(Ticks() - presentStarted));
@@ -1675,6 +1711,12 @@ namespace KeeperForge2::Render::Layer {
 				STDMETHOD(EndScene)() override {
 					Guard lock(layerMutex);
 					RayFinishScene();
+					// Screen-space ambient occlusion, then bloom over it (after the ray traced light, so lit places glow as shown).
+					const bool world = bloomWorldDrawn;
+					AoWorld();
+					BloomWorld();
+					// Last: the world as it will be shown.
+					if (world) KeepWorldForUi();
 					return D3D_OK;
 				}
 				STDMETHOD(GetDirect3D)(LPDIRECT3D3* direct3D) override;
@@ -2353,6 +2395,11 @@ namespace KeeperForge2::Render::Layer {
 					// ray_tracing: whether this draw goes into the frame's scene (the game's own triangles, culled), as what
 					// material. With the renderer process making the scene, the mark goes before the draw it is for.
 					const float rayMaterial = RayMaterialFor(state, static_cast<std::uint32_t>(indexScratch.size() / 3));
+					// bloom: a solid draw of the world (depth tested and written, not blended) makes the scene's end glow.
+					if (state.depthTest && state.depthWrite && !state.blend) {
+						bloomWorldDrawn = true;
+						AoSample(vertexScratch.data(), vertexCount, indexScratch.data(), static_cast<std::uint32_t>(indexScratch.size()));
+					}
 					if (rayMaterial >= 0.0f && backend->CollectsRayScene()) backend->RayCollectNext(rayMaterial);
 					const std::uint8_t* kinds = (request.flags & ShapeRequest::Fog) != 0 ? fogKinds.data() : nullptr;
 					if (shape && backend->ShapesDraws()) {
@@ -2602,6 +2649,7 @@ namespace KeeperForge2::Render::Layer {
 							+ std::to_string(client.bottom - client.top) + ").");
 						MoveToWindow();
 						WatchWindow(handle);
+						StartRendererEarly();
 					}
 					return DD_OK;
 				}
@@ -2701,13 +2749,21 @@ namespace KeeperForge2::Render::Layer {
 		// ---- Backends.
 		// config.yml anti_aliasing. Not for the hidden test window, which only checks the API can start.
 		AntiAliasing antiAliasingSetting = DefaultAntiAliasing;
+		// config.yml crt_effect.
+		CrtSettings crtSetting;
 		std::unique_ptr<Backend> StartBackend(Api api, HWND target, bool probe = false) {
 			// renderer_process: the API in the 64-bit renderer process, drawing on the same window; if it cannot, in this
 			// process as before. The hidden test window only checks an API can start, so it stays in this process.
 			if (rendererProcess && !probe) {
-				auto remote = CreateRemoteBackend(api);
-				remote->SetAntiAliasing(antiAliasingSetting);
-				remote->SetAnisotropy(textureAnisotropy);
+				std::unique_ptr<Backend> remote;
+				if (earlyBackend && earlyApi == api && earlyWindow == target) remote = std::move(earlyBackend);
+				else {
+					earlyBackend.reset();
+					remote = CreateRemoteBackend(api);
+					remote->SetAntiAliasing(antiAliasingSetting);
+					remote->SetAnisotropy(textureAnisotropy);
+					remote->SetCrtEffect(crtSetting);
+				}
 				if (remote->Init(target)) return remote;
 				Logger::Warning(std::string("Renderer: the renderer process could not draw with ") + ApiName(api) + "; drawing in the game's process instead.");
 			}
@@ -2716,9 +2772,28 @@ namespace KeeperForge2::Render::Layer {
 			if (!probe) {
 				made->SetAntiAliasing(antiAliasingSetting);
 				made->SetAnisotropy(textureAnisotropy);
+				made->SetCrtEffect(crtSetting);
 			}
 			if (!made->Init(target)) return nullptr;
 			return made;
+		}
+		// renderer_process: the renderer process started on the game's own window as soon as it is handed over, so its API
+		// (about a second for Vulkan) starts while the game goes on setting up (its screen modes, about two seconds)
+		// instead of when it first draws. Only the game's main window ("_BullfrogLibScreen"), not the ModeList one.
+		void StartRendererEarly() {
+			if (!rendererProcess || backend || earlyBackend || backendFailed || !window) return;
+			char name[64]{};
+			GetClassNameA(window, name, sizeof(name));
+			if (std::strcmp(name, "_BullfrogLibScreen") != 0) return;
+			auto remote = CreateRemoteBackend(selectedApi);
+			remote->SetAntiAliasing(antiAliasingSetting);
+			remote->SetAnisotropy(textureAnisotropy);
+			remote->SetCrtEffect(crtSetting);
+			if (!remote->BeginInit(window)) return;
+			earlyBackend = std::move(remote);
+			earlyApi = selectedApi;
+			earlyWindow = window;
+			Logger::Debug(std::string("Renderer: the renderer process is starting ") + ApiName(selectedApi) + " on the game's window while the game sets up.");
 		}
 		// Surfaces whose picture is only on the card (CopyFrameOnCard), into memory, before their backend goes.
 		void BringCardPicturesHome() {
@@ -2729,6 +2804,7 @@ namespace KeeperForge2::Render::Layer {
 		// Hands every surface the new backend needs to it: the frame (from memory) and, as they are used, the textures.
 		void AdoptBackend(std::unique_ptr<Backend> made) {
 			backend = std::move(made);
+			uiSmoothingSent = -1.0f;
 			// A new renderer process has no fog tiles yet.
 			sentFogGrid.clear();
 			for (auto& icon : overlayIcons) icon = 0;
@@ -3289,6 +3365,462 @@ namespace KeeperForge2::Render::Layer {
 			rayRemoteTriangles = 0;
 		}
 
+		// A texture stretched over the whole frame (linear sampling, no depth) with this blending.
+		void LayOverFrame(std::uint32_t texture, Blend source, Blend destination) {
+			DrawState state;
+			state.blend = true;
+			state.source = source;
+			state.destination = destination;
+			state.depthTest = false;
+			state.depthWrite = false;
+			state.depthFunc = Compare::Always;
+			ShaderConstants& constants = state.constants;
+			std::memset(&constants, 0, sizeof(constants));
+			for (int stage = 0; stage < 4; ++stage) {
+				constants.colorOp[stage] = D3DTOP_DISABLE;
+				constants.alphaOp[stage] = D3DTOP_DISABLE;
+			}
+			constants.colorOp[0] = D3DTOP_SELECTARG1;
+			constants.colorArg1[0] = D3DTA_TEXTURE;
+			constants.alphaOp[0] = D3DTOP_SELECTARG1;
+			constants.alphaArg1[0] = D3DTA_TEXTURE;
+			constants.misc[1] = 1;
+			const float frameWidth = static_cast<float>(renderTarget->width);
+			const float frameHeight = static_cast<float>(renderTarget->height);
+			constants.view[0] = 2.0f / frameWidth;
+			constants.view[1] = backend->FlipsY() ? 2.0f / frameHeight : -2.0f / frameHeight;
+			constants.view[2] = backend->FlipsY() ? -1.0f : 1.0f;
+			constants.depth[0] = 1.0f;
+			state.samplers[0] = { Address::Clamp, Address::Clamp, true };
+			state.textures[0] = texture;
+			// The shaders add half a pixel, so corners half a pixel back cover the whole frame.
+			Render::Vertex corners[4]{};
+			const float places[4][4] = { { -0.5f, -0.5f, 0.0f, 0.0f }, { frameWidth - 0.5f, -0.5f, 1.0f, 0.0f },
+				{ -0.5f, frameHeight - 0.5f, 0.0f, 1.0f }, { frameWidth - 0.5f, frameHeight - 0.5f, 1.0f, 1.0f } };
+			for (int i = 0; i < 4; ++i) {
+				corners[i].x = places[i][0];
+				corners[i].y = places[i][1];
+				corners[i].rhw = 1.0f;
+				corners[i].diffuse = 0xFFFFFFFF;
+				corners[i].uv[0][0] = places[i][2];
+				corners[i].uv[0][1] = places[i][3];
+			}
+			const std::uint16_t quad[6] = { 0, 1, 2, 2, 1, 3 };
+			backend->Draw(state, corners, 4, quad, 6);
+			renderTarget->cpuCurrent = false;
+		}
+
+		// ---- Screen-space ambient occlusion (config.yml ambient_occlusion; AoSettings in Backend.h; docs/game/renderer.md).
+		// At the end of a scene that drew the world, the backend works out how closed in each point of the depth buffer is
+		// (GTAO, at half the frame's size, blurred keeping edges) and the layer multiplies the frame by it, before the 2D
+		// panels and text. The depth buffer holds the game's z, which is not the distance: how z turns into it is learned
+		// from the world's own vertices (z and 1/w each), up to SampleTriangles a frame, fitted both ways (1/w or w a straight
+		// line of z) and used only when the fit holds; the same triangles give the scene's typical edge (its scale, about a
+		// tile), which the radius is measured in. Off while the ray tracer's own ambient occlusion is on.
+		AoConfig aoSetting;
+		struct AoCorner {
+			float x, y, z, rhw;
+		};
+		std::vector<AoCorner> aoCorners;
+		// [user, 2026-12-18, the second test] 256 triangles, 4 a draw, took only the frame's first 64 solid draws; now 2 a
+		// draw from up to 512 draws, so the whole world is in the fit.
+		constexpr std::uint32_t AoSampleTriangles = 1024;
+		constexpr std::uint32_t AoTrianglesPerDraw = 2;
+		// The fit's largest error allowed (a share of the distance), over the corners that follow it.
+		constexpr double AoFitError = 0.02;
+		// [user, 2026-12-18, the second test] In the game (not the main menu) one line through every sampled corner was off
+		// by 28% to 148% in every frame: some solid draws use a depth rule of their own (the keeper's hand and what it holds
+		// are drawn with a near range of their own, [unverified]). So the fit is robust: the line most corners follow (tried
+		// through pairs of corners, then fitted again on those that follow it), used when at least AoFitShare of them do.
+		// The others are left out; where they are on screen the shading may be wrong.
+		constexpr double AoInlierError = 0.015;
+		// [user, 2026-12-19] Up to a third of a level's frames went without it with 60% (55 to 59% of corners on one line), and
+		// the user wants it on as many frames as can be: 40% now, and a frame whose own fit falls short uses the last good one.
+		constexpr double AoFitShare = 0.4;
+		// The last depth rule that fitted, kept for frames whose own corners do not settle one (the rule is the camera's
+		// projection, which stays as it is while the screen keeps its size).
+		struct AoKeptFit {
+			bool valid = false;
+			std::uint32_t mode = 0;
+			float a = 0.0f, b = 0.0f;
+			std::uint32_t width = 0, height = 0;
+		} aoKeptFit;
+		// The fit's outcome, for the log.
+		struct AoFitInfo {
+			double share = 0.0;
+			std::size_t corners = 0;
+			std::size_t outliers = 0;
+			double outlierZLow = 0.0, outlierZHigh = 0.0, outlierWLow = 0.0, outlierWHigh = 0.0;
+		};
+		bool aoOutliersLogged = false;
+		std::uint32_t aoTexture = 0;
+		const Backend* aoTextureOwner = nullptr;
+		std::uint32_t aoTextureWidth = 0;
+		std::uint32_t aoTextureHeight = 0;
+		bool aoLogged = false;
+		bool aoUnavailableLogged = false;
+		bool aoFailureLogged = false;
+		bool aoFitLogged = false;
+		bool aoRayLogged = false;
+		// [user, 2026-12-18, the first test] The log only said the first frame, in the main menu, and one frame whose
+		// depth did not fit: whether the game's frames had it could not be told. So: the first frame at each size, and every
+		// 10 s (debug) how many frames had it and how many not, and why.
+		std::uint32_t aoLoggedWidth = 0;
+		std::uint32_t aoLoggedHeight = 0;
+		struct AoCounts {
+			std::uint64_t shown = 0;
+			// Of those shown, how many used the last good rule as their own did not fit.
+			std::uint64_t kept = 0;
+			std::uint64_t depthOff = 0;
+			std::uint64_t failed = 0;
+			double worstFit = 0.0;
+			// The lowest share of corners on one line among the frames without it.
+			double lowestShare = 0.0;
+		} aoCounts;
+		ULONGLONG aoCountsSince = 0;
+		void AoCountsLog() {
+			const ULONGLONG now = GetTickCount64();
+			if (aoCountsSince == 0) aoCountsSince = now;
+			if (now - aoCountsSince < 10000) return;
+			const auto& c = aoCounts;
+			if (c.shown + c.depthOff + c.failed != 0) {
+				char line[320];
+				char missed[96] = "";
+				if (c.depthOff != 0) std::snprintf(missed, sizeof(missed), " (as few as %.0f%% of the corners on one line)", c.lowestShare * 100.0);
+				std::snprintf(line, sizeof(line), "Renderer: ambient occlusion, last %llu s: %llu frames with it (%llu with the last good depth rule; fit off by up to "
+					"%.2f%%), %llu without as the depth did not fit%s, %llu failed.", static_cast<unsigned long long>((now - aoCountsSince) / 1000),
+					static_cast<unsigned long long>(c.shown), static_cast<unsigned long long>(c.kept), c.worstFit * 100.0, static_cast<unsigned long long>(c.depthOff), missed,
+					static_cast<unsigned long long>(c.failed));
+				Logger::Debug(line);
+			}
+			aoCounts = {};
+			aoCountsSince = now;
+		}
+		void AoForget() { aoCorners.clear(); }
+		void AoSample(const Vertex* vertices, std::uint32_t vertexCount, const std::uint16_t* indices, std::uint32_t indexCount) {
+			if (aoSetting.quality == 0 || indexCount < 3) return;
+			const std::uint32_t triangles = indexCount / 3;
+			const std::uint32_t room = AoSampleTriangles - static_cast<std::uint32_t>(aoCorners.size() / 3);
+			const std::uint32_t take = (std::min)({ triangles, AoTrianglesPerDraw, room });
+			for (std::uint32_t i = 0; i < take; ++i) {
+				const std::uint32_t triangle = static_cast<std::uint32_t>(static_cast<std::uint64_t>(i) * triangles / take);
+				const std::uint16_t* corners = indices + static_cast<std::size_t>(triangle) * 3;
+				if (corners[0] >= vertexCount || corners[1] >= vertexCount || corners[2] >= vertexCount) continue;
+				for (std::uint32_t corner = 0; corner < 3; ++corner) {
+					const Vertex& v = vertices[corners[corner]];
+					aoCorners.push_back({ v.x, v.y, v.z, v.rhw });
+				}
+			}
+		}
+		// How the depth turns into distance: mode 0, 1/w = a z + b; mode 1, w = a z + b, for most of the sampled corners.
+		// False when no line holds for enough of them.
+		bool AoFitDepth(std::uint32_t& mode, float& a, float& b, double& error, AoFitInfo& info) {
+			std::vector<std::pair<double, double>> points;
+			points.reserve(aoCorners.size());
+			double low = 2.0, high = -1.0;
+			for (const AoCorner& c : aoCorners) {
+				if (!(c.rhw > 0.0f) || !(c.z > 0.0f) || !(c.z < 1.0f)) continue;
+				points.emplace_back(c.z, c.rhw);
+				low = (std::min)(low, static_cast<double>(c.z));
+				high = (std::max)(high, static_cast<double>(c.z));
+			}
+			info = {};
+			info.corners = points.size();
+			error = 1e30;
+			if (points.size() < 8 || high - low < 1e-4) return false;
+			const std::size_t n = points.size();
+			// A point's error against a line: a share of its distance.
+			const auto miss = [](std::uint32_t tried, double fa, double fb, double z, double rhw) {
+				const double v = fa * z + fb;
+				const double w = tried == 0 ? (v > 0.0 ? 1.0 / v : 1e30) : v;
+				return std::fabs(w * rhw - 1.0);
+			};
+			std::size_t bestCount = 0;
+			for (std::uint32_t tried = 0; tried < 2; ++tried) {
+				const auto value = [tried](double rhw) { return tried == 0 ? rhw : 1.0 / rhw; };
+				// Lines through pairs of corners spread over the sample (the same pairs each frame).
+				double candidateA = 0.0, candidateB = 0.0;
+				std::size_t candidateCount = 0;
+				constexpr std::size_t Pairs = 64;
+				for (std::size_t k = 0; k < Pairs; ++k) {
+					const std::size_t first = k * n / Pairs;
+					const std::size_t second = (first + n / 2 + k * 7 + 1) % n;
+					const auto& [z1, r1] = points[first];
+					const auto& [z2, r2] = points[second];
+					if (std::fabs(z1 - z2) < 1e-6) continue;
+					const double fa = (value(r2) - value(r1)) / (z2 - z1);
+					const double fb = value(r1) - fa * z1;
+					std::size_t count = 0;
+					for (const auto& [z, rhw] : points) count += miss(tried, fa, fb, z, rhw) <= AoInlierError ? 1 : 0;
+					if (count > candidateCount) {
+						candidateCount = count;
+						candidateA = fa;
+						candidateB = fb;
+					}
+				}
+				if (candidateCount < 8) continue;
+				// Fitted again on the corners that follow it, twice (each fit may take in a few more).
+				double fa = candidateA, fb = candidateB;
+				for (int round = 0; round < 2; ++round) {
+					double sz = 0, sv = 0, szz = 0, szv = 0, m = 0;
+					for (const auto& [z, rhw] : points) {
+						if (miss(tried, fa, fb, z, rhw) > AoInlierError) continue;
+						const double v = value(rhw);
+						sz += z;
+						sv += v;
+						szz += z * z;
+						szv += z * v;
+						m += 1;
+					}
+					const double d = m * szz - sz * sz;
+					if (m < 8 || std::fabs(d) < 1e-18) break;
+					fa = (m * szv - sz * sv) / d;
+					fb = (sv - fa * sz) / m;
+				}
+				std::size_t count = 0;
+				double worst = 0.0;
+				for (const auto& [z, rhw] : points) {
+					const double e = miss(tried, fa, fb, z, rhw);
+					if (e > AoInlierError) continue;
+					++count;
+					worst = (std::max)(worst, e);
+				}
+				if (count > bestCount || (count == bestCount && worst < error)) {
+					bestCount = count;
+					error = worst;
+					mode = tried;
+					a = static_cast<float>(fa);
+					b = static_cast<float>(fb);
+				}
+			}
+			if (bestCount == 0) return false;
+			info.share = static_cast<double>(bestCount) / static_cast<double>(n);
+			bool firstOutlier = true;
+			for (const auto& [z, rhw] : points) {
+				if (miss(mode, a, b, z, rhw) <= AoInlierError) continue;
+				const double w = 1.0 / rhw;
+				if (firstOutlier) {
+					info.outlierZLow = info.outlierZHigh = z;
+					info.outlierWLow = info.outlierWHigh = w;
+					firstOutlier = false;
+				}
+				info.outlierZLow = (std::min)(info.outlierZLow, z);
+				info.outlierZHigh = (std::max)(info.outlierZHigh, z);
+				info.outlierWLow = (std::min)(info.outlierWLow, w);
+				info.outlierWHigh = (std::max)(info.outlierWHigh, w);
+				++info.outliers;
+			}
+			return info.share >= AoFitShare && error <= AoFitError;
+		}
+		void AoWorld() {
+			const bool drawn = bloomWorldDrawn;
+			struct Forget {
+				~Forget() { AoForget(); }
+			} forget;
+			if (aoSetting.quality == 0 || !drawn || !backend || !renderTarget || !renderTarget->gpuCurrent) return;
+			if (RayTracingActive() && rayOcclusion) {
+				if (!aoRayLogged) {
+					aoRayLogged = true;
+					Logger::Info("Renderer: ambient_occlusion is not laid over the world while the ray tracer's own ambient occlusion is on.");
+				}
+				return;
+			}
+			if (!backend->CanScreenAo()) {
+				if (!aoUnavailableLogged) {
+					aoUnavailableLogged = true;
+					Logger::Warning(std::string("Renderer: ambient_occlusion is on, but ") + backend->Name() + " cannot make it here (see the lines above; Vulkan needs "
+						"ao.comp built into VulkanShaders.h by compile_vulkan_shaders.bat); the picture is shown without it.");
+				}
+				return;
+			}
+			AoSettings settings;
+			double fitError = 0.0;
+			AoCountsLog();
+			AoFitInfo fit;
+			const auto frameW = static_cast<std::uint32_t>(renderTarget->width), frameH = static_cast<std::uint32_t>(renderTarget->height);
+			bool keptRule = false;
+			if (AoFitDepth(settings.depthMode, settings.depthA, settings.depthB, fitError, fit)) {
+				aoKeptFit = { true, settings.depthMode, settings.depthA, settings.depthB, frameW, frameH };
+			}
+			else if (aoKeptFit.valid && aoKeptFit.width == frameW && aoKeptFit.height == frameH) {
+				// This frame's corners did not settle a rule: the last good one, at the same screen size.
+				settings.depthMode = aoKeptFit.mode;
+				settings.depthA = aoKeptFit.a;
+				settings.depthB = aoKeptFit.b;
+				fitError = 0.0;
+				keptRule = true;
+			}
+			else {
+				if (aoCorners.size() >= 24) {
+					++aoCounts.depthOff;
+					aoCounts.lowestShare = aoCounts.depthOff == 1 ? fit.share : (std::min)(aoCounts.lowestShare, fit.share);
+				}
+				if (!aoFitLogged && aoCorners.size() >= 24) {
+					aoFitLogged = true;
+					Logger::Warning("Renderer: ambient_occlusion: the game's depth follows one straight line of the distance or its inverse for only "
+						+ std::to_string(static_cast<int>(fit.share * 100.0 + 0.5)) + "% of " + std::to_string(fit.corners)
+						+ " sampled corners here (at least 40% needed) and no earlier rule fits this screen size; frames like this are shown without it.");
+				}
+				return;
+			}
+			if (fit.outliers != 0 && !aoOutliersLogged) {
+				aoOutliersLogged = true;
+				char line[320];
+				std::snprintf(line, sizeof(line), "Renderer: ambient occlusion: %.0f%% of %zu sampled corners follow the depth rule; the other %zu (z %.4g to %.4g, "
+					"distance %.4g to %.4g) are drawn with a rule of their own and left out of the fit.", fit.share * 100.0, fit.corners, fit.outliers,
+					fit.outlierZLow, fit.outlierZHigh, fit.outlierWLow, fit.outlierWHigh);
+				Logger::Debug(line);
+			}
+			// The engine's own projection when it has one that fits this frame; else the middle and WidescreenCamera's focal length.
+			RayCamera camera{};
+			const float frameWidth = static_cast<float>(renderTarget->width), frameHeight = static_cast<float>(renderTarget->height);
+			if (RayTracing::Camera(camera) && camera.centerX > 0.0f && camera.centerX < frameWidth && camera.centerY > 0.0f && camera.centerY < frameHeight) {
+				settings.focal = camera.focal;
+				settings.centerX = camera.centerX;
+				settings.centerY = camera.centerY;
+			}
+			else {
+				settings.focal = WidescreenCamera::FocalLength(renderTarget->height);
+				settings.centerX = frameWidth * 0.5f;
+				settings.centerY = frameHeight * 0.5f;
+			}
+			// The scene's typical edge: the middle of the sampled triangles' longest sides, in camera space.
+			std::vector<float> edges;
+			edges.reserve(aoCorners.size() / 3);
+			for (std::size_t i = 0; i + 2 < aoCorners.size(); i += 3) {
+				float place[3][3];
+				bool usable = true;
+				for (int c = 0; c < 3; ++c) {
+					const AoCorner& corner = aoCorners[i + c];
+					if (!(corner.rhw > 0.0f)) usable = false;
+					const float w = usable ? 1.0f / corner.rhw : 0.0f;
+					place[c][0] = (corner.x - settings.centerX) * w / settings.focal;
+					place[c][1] = (corner.y - settings.centerY) * w / settings.focal;
+					place[c][2] = w;
+				}
+				if (!usable) continue;
+				float longest = 0.0f;
+				for (int c = 0; c < 3; ++c) {
+					const float* p = place[c];
+					const float* q = place[(c + 1) % 3];
+					longest = (std::max)(longest, std::sqrt((p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]) + (p[2] - q[2]) * (p[2] - q[2])));
+				}
+				if (longest > 0.0f) edges.push_back(longest);
+			}
+			if (edges.empty()) return;
+			std::nth_element(edges.begin(), edges.begin() + static_cast<std::ptrdiff_t>(edges.size() / 2), edges.end());
+			const float typicalEdge = edges[edges.size() / 2];
+			settings.width = AoSize(renderTarget->width);
+			settings.height = AoSize(renderTarget->height);
+			settings.frameWidth = frameWidth;
+			settings.frameHeight = frameHeight;
+			settings.radius = typicalEdge * (0.25f + 1.75f * static_cast<float>((std::min)(aoSetting.radius, 100u)) / 100.0f);
+			settings.strength = static_cast<float>((std::min)(aoSetting.strength, 100u)) / 100.0f;
+			settings.directions = aoSetting.quality == 1 ? 2u : aoSetting.quality == 2 ? 3u : 4u;
+			settings.steps = aoSetting.quality == 1 ? 4u : aoSetting.quality == 2 ? 6u : 8u;
+			settings.mostPixels = frameHeight * 0.15f;
+			if (aoTextureOwner != backend.get() || aoTextureWidth != settings.width || aoTextureHeight != settings.height) {
+				// A texture of a backend that is gone (switched) went with it.
+				if (aoTextureOwner == backend.get() && aoTexture != 0) backend->DestroyTexture(aoTexture);
+				aoTexture = backend->CreateTexture(settings.width, settings.height);
+				aoTextureOwner = backend.get();
+				aoTextureWidth = settings.width;
+				aoTextureHeight = settings.height;
+			}
+			if (aoTexture == 0) return;
+			if (!backend->MakeScreenAo(settings, aoTexture)) {
+				++aoCounts.failed;
+				if (!aoFailureLogged) {
+					aoFailureLogged = true;
+					Logger::Warning(std::string("Renderer: ") + backend->Name() + " could not make the ambient occlusion for a frame (its depth buffer cannot be "
+						"read here, or it failed); frames like this are shown without it.");
+				}
+				return;
+			}
+			// Laid over the frame: color times the texture (blend zero and source color).
+			LayOverFrame(aoTexture, Blend::Zero, Blend::SrcColor);
+			++aoCounts.shown;
+			if (keptRule) ++aoCounts.kept;
+			aoCounts.worstFit = (std::max)(aoCounts.worstFit, fitError);
+			if (!aoLogged || aoLoggedWidth != renderTarget->width || aoLoggedHeight != renderTarget->height) {
+				aoLogged = true;
+				aoLoggedWidth = renderTarget->width;
+				aoLoggedHeight = renderTarget->height;
+				char line[400];
+				std::snprintf(line, sizeof(line), "Renderer: ambient occlusion laid over the 3D world (first time at this size): %ux%u from a %ux%u frame; depth: %s = %.6g * z + %.6g (off by up "
+					"to %.2f%%); focal %.1f, middle %.1f,%.1f; typical edge %.4g, radius %.4g; %u directions, %u steps.",
+					settings.width, settings.height, renderTarget->width, renderTarget->height, settings.depthMode == 0 ? "1/w" : "w", settings.depthA, settings.depthB,
+					fitError * 100.0, settings.focal, settings.centerX, settings.centerY, typicalEdge, settings.radius, settings.directions, settings.steps);
+				Logger::Debug(line);
+			}
+		}
+
+		// ---- Bloom (config.yml bloom; BloomSettings in Backend.h; docs/game/renderer.md). At the end of a scene that drew
+		// the world, the backend makes the glow of the frame's bright parts into a texture a quarter of the frame's size each
+		// way, laid over the frame with screen blending (glow + frame * (1 - glow): it brightens without going past white),
+		// stretched with linear sampling. The 2D panels and text come after the scene, so they never glow.
+		BloomConfig bloomSetting;
+		std::uint32_t bloomTexture = 0;
+		const Backend* bloomTextureOwner = nullptr;
+		std::uint32_t bloomTextureWidth = 0;
+		std::uint32_t bloomTextureHeight = 0;
+		bool bloomLogged = false;
+		bool bloomUnavailableLogged = false;
+		bool bloomFailureLogged = false;
+		void BloomWorld() {
+			const bool drawn = bloomWorldDrawn;
+			bloomWorldDrawn = false;
+			if (!bloomSetting.on || !drawn || !backend || !renderTarget || !renderTarget->gpuCurrent) return;
+			if (!backend->CanBloom()) {
+				if (!bloomUnavailableLogged) {
+					bloomUnavailableLogged = true;
+					Logger::Warning(std::string("Renderer: bloom is on, but ") + backend->Name() + " cannot make it here (see the lines above; Vulkan needs "
+						"bloom.comp built into VulkanShaders.h by compile_vulkan_shaders.bat); the picture is shown without it.");
+				}
+				return;
+			}
+			const BloomSettings settings = MakeBloomSettings(bloomSetting, renderTarget->width, renderTarget->height);
+			if (bloomTextureOwner != backend.get() || bloomTextureWidth != settings.width || bloomTextureHeight != settings.height) {
+				// A texture of a backend that is gone (switched) went with it.
+				if (bloomTextureOwner == backend.get() && bloomTexture != 0) backend->DestroyTexture(bloomTexture);
+				bloomTexture = backend->CreateTexture(settings.width, settings.height);
+				bloomTextureOwner = backend.get();
+				bloomTextureWidth = settings.width;
+				bloomTextureHeight = settings.height;
+			}
+			if (bloomTexture == 0) return;
+			if (!backend->MakeBloom(settings, bloomTexture)) {
+				if (!bloomFailureLogged) {
+					bloomFailureLogged = true;
+					Logger::Warning(std::string("Renderer: ") + backend->Name() + " could not make bloom for a frame; the picture is shown without it.");
+				}
+				return;
+			}
+			LayOverFrame(bloomTexture, Blend::One, Blend::InvSrcColor);
+			if (!bloomLogged) {
+				bloomLogged = true;
+				char line[256];
+				std::snprintf(line, sizeof(line), "Renderer: bloom laid over the 3D world (first time): %ux%u from a %ux%u frame, threshold %.2f, strength %.2f, spread %.2f.",
+					settings.width, settings.height, renderTarget->width, renderTarget->height, settings.threshold, settings.strength, settings.radius);
+				Logger::Debug(line);
+			}
+		}
+
+		void SendUiSmoothing() {
+			if (!backend || uiSmoothingSent == uiSmoothing) return;
+			backend->SetUiSmoothing(uiSmoothing);
+			uiSmoothingSent = uiSmoothing;
+			const auto mode = backend->GetAntiAliasing().mode;
+			if (mode == AntiAliasingMode::Fxaa || mode == AntiAliasingMode::Smaa) {
+				Logger::Debug("Renderer: the panels, menus and text get " + std::to_string(static_cast<int>(uiSmoothing * 100.0f + 0.5f)) + "% of the anti-aliasing (ui_anti_aliasing).");
+			}
+		}
+		void KeepWorldForUi() {
+			if (!backend || !renderTarget || !renderTarget->gpuCurrent) return;
+			SendUiSmoothing();
+			backend->KeepWorld();
+		}
+
 		// renderer_process: the renderer process was lost (it crashed or stopped answering). Its picture and textures are
 		// gone with it; what the game's side keeps in memory is what is left: the frame's memory copy and every texture's
 		// picture, which AdoptBackend hands to the next backend. That one runs in the game's process for the rest of the
@@ -3477,6 +4009,11 @@ namespace KeeperForge2::Render::Layer {
 		overlay = value;
 	}
 
+	void SetOverlayRects(Renderer::OverlayRectsFn value) {
+		Guard lock(layerMutex);
+		overlayRects = value;
+	}
+
 	void SetVideoArea(Renderer::VideoAreaFn area) {
 		Guard lock(layerMutex);
 		videoArea = area;
@@ -3522,6 +4059,26 @@ namespace KeeperForge2::Render::Layer {
 		antiAliasingSetting = value;
 	}
 
+	void SetUiAntiAliasing(std::uint32_t percent) {
+		Guard lock(layerMutex);
+		uiSmoothing = static_cast<float>((std::min)(percent, 100u)) / 100.0f;
+	}
+
+	void SetCrtEffect(const CrtSettings& value) {
+		Guard lock(layerMutex);
+		crtSetting = value;
+	}
+
+	void SetBloom(const BloomConfig& value) {
+		Guard lock(layerMutex);
+		bloomSetting = value;
+	}
+
+	void SetAmbientOcclusion(const AoConfig& value) {
+		Guard lock(layerMutex);
+		aoSetting = value;
+	}
+
 	void SetModelSmoothing(std::uint32_t segments) {
 		Guard lock(layerMutex);
 		smoothingSegments = segments == 0 ? 0 : std::clamp<std::uint32_t>(segments, 2, 4);
@@ -3539,6 +4096,7 @@ namespace KeeperForge2::Render::Layer {
 		// this way it closes its log). No lock: other threads may be gone already, and nothing draws any more. A backend
 		// in the game's own process is left alone, as before: its driver may be gone already too.
 		if (backend && IsRemoteBackend(*backend)) backend.reset();
+		earlyBackend.reset();
 	}
 
 	void SetRendererProcess(bool on) {
@@ -3548,7 +4106,7 @@ namespace KeeperForge2::Render::Layer {
 
 	void SetTextureUpscale(std::uint32_t factor) {
 		Guard lock(layerMutex);
-		upscaleFactor = factor >= 4 ? 4 : factor >= 2 ? 2 : 1;
+		upscaleFactor = factor >= 8 ? 8 : factor >= 4 ? 4 : factor >= 2 ? 2 : 1;
 	}
 
 	void SetFogSmoothing(bool on) {

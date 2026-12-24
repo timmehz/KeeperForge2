@@ -26,6 +26,12 @@ all it should differ in, from the element up.
   0x4ADC5B: it kills). KeeperForge2 makes those four places see a copy as the original while its process is the original's.
   [written; not built or tested]
 
+## An effect id with no record crashes the maker
+[verified in a crash, 2026-12-16] The world's effect maker (world vtable + 0x38C, through 0x50E490 to the bridge at world + 4, then
++ 0x10) looks up the effect's data (bridge vtable + 0x184, by id) and reads its + 0x5F without testing it (0x440494), so an id with
+no record crashes the game. The Vampire mod asked for 418, 431 and 435, effects from Scorpio's own modded Effects.kwd; the stock
+one has 1 to 370. IModGame::AddEffect now looks the id up first and refuses one with no record, with a warning in the log.
+
 ## Live ones do have a limit
 [verified] Things in the world, creatures and shots alike, have tags up to 0xFFF, so 4095 at once; effects and particles on the
 screen have a table of 4096 (0x6D6458). When it is full nothing new is made. Not changed here: adding types costs none of it, but an

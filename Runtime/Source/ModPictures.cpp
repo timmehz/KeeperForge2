@@ -7,6 +7,7 @@
 #include "Paths.h"
 #include "PictureFiles.h"
 #include "StringUtils.h"
+#include "TexturePrepass.h"
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -30,6 +31,15 @@ namespace KeeperForge2 {
 		// and textures apart: the same name can have another size in each.
 		std::unordered_map<std::string, std::string> opened;
 		std::unordered_map<std::string, std::string> textures;
+		// UseForBank: a texture's name in lower case, and the one its bank 1 look is taken from.
+		std::unordered_map<std::string, std::string> bankTextures;
+		// CleanTexture: by the texture's name in lower case, what cleans it and the name of the PNG it made (empty: the game's own).
+		struct Cleaner {
+			ModPictures::CleanFn clean = nullptr;
+			bool tried = false;
+			std::string own;
+		};
+		std::unordered_map<std::string, Cleaner> cleaners;
 
 		// The game's file object (an empty one is 8 bytes), and a picture as its readers describe it: masks and bits, then pixels,
 		// width, height and bytes a row.
@@ -129,7 +139,52 @@ namespace KeeperForge2 {
 		}
 		// The panel's pictures are textures, asked for here by name before the game looks for one it has already made: it gets the
 		// name of ours, a loose PNG.
+		std::string MakeCleaned(const char* name, ModPictures::CleanFn clean) {
+			std::vector<std::uint8_t> rgba;
+			std::uint32_t width = 0, height = 0;
+			if (!TexturePrepass::ReadTexture(name, rgba, width, height) || rgba.size() < static_cast<std::size_t>(width) * height * 4) {
+				Logger::Warning(std::string("Mod pictures: the game's ") + name + " could not be read; it stays as it is.");
+				return {};
+			}
+			std::vector<std::uint32_t> pixels(static_cast<std::size_t>(width) * height);
+			for (std::size_t i = 0; i < pixels.size(); ++i) {
+				pixels[i] = static_cast<std::uint32_t>(rgba[i * 4 + 3]) << 24 | static_cast<std::uint32_t>(rgba[i * 4]) << 16
+					| static_cast<std::uint32_t>(rgba[i * 4 + 1]) << 8 | rgba[i * 4 + 2];
+			}
+			if (!clean(name, pixels, width, height)) return {};
+			std::string base = name;
+			if (const auto slash = base.find_last_of("\\/"); slash != std::string::npos) base = base.substr(slash + 1);
+			const auto own = "kf2_" + base + "_clean";
+			std::error_code error;
+			fs::create_directories(CacheFolder() / "EngineTextures", error);
+			const auto target = CacheFolder() / "EngineTextures" / (own + ".png");
+			if (!Render::WritePng(target.wstring(), width, height, pixels)) {
+				Logger::Warning(std::string("Mod pictures: the cleaned ") + name + " could not be written; the game's own stays.");
+				return {};
+			}
+			Logger::Debug(std::string("Mod pictures: ") + name + " (" + std::to_string(width) + " by " + std::to_string(height) + ") is used cleaned, as " + own + ".");
+			return own;
+		}
+
 		std::int32_t __cdecl ResolveTextureDetour(char* resolved, const char* name, std::uint32_t flags) {
+			if (name != nullptr && !cleaners.empty()) {
+				const auto cleaner = cleaners.find(StringUtils::ToLower(name));
+				if (cleaner != cleaners.end()) {
+					if (!cleaner->second.tried) {
+						cleaner->second.tried = true;
+						cleaner->second.own = MakeCleaned(name, cleaner->second.clean);
+					}
+					if (!cleaner->second.own.empty()) {
+						std::memcpy(resolved, cleaner->second.own.c_str(), cleaner->second.own.size() + 1);
+						return 1;
+					}
+				}
+			}
+			// The bank 1 look from another texture (UseForBank); the game's own name when the file does not have that one.
+			if ((flags & 1) != 0 && name != nullptr && !bankTextures.empty()) {
+				const auto other = bankTextures.find(StringUtils::ToLower(name));
+				if (other != bankTextures.end() && originalResolveTexture(resolved, other->second.c_str(), flags & ~1u) != 0) return 1;
+			}
 			const auto found = originalResolveTexture(resolved, name, flags);
 			if (name == nullptr || replacements.empty()) return found;
 			const auto lower = StringUtils::ToLower(name);
@@ -196,5 +251,20 @@ namespace KeeperForge2 {
 		return own.empty() ? fs::path{} : CacheFolder() / "EngineTextures" / (own + ".png");
 	}
 
-	fs::path ModPictures::DataFolder() { return replacements.empty() ? fs::path{} : CacheFolder(); }
+	bool ModPictures::UseForBank(const char* name, const char* bankTexture) {
+		if (name == nullptr || *name == 0 || bankTexture == nullptr || *bankTexture == 0 || !Install()) return false;
+		bankTextures[StringUtils::ToLower(name)] = bankTexture;
+		return true;
+	}
+
+	bool ModPictures::CleanTexture(const char* name, CleanFn clean) {
+		if (name == nullptr || *name == 0 || clean == nullptr || !Install()) return false;
+		// The game adds the folder to its list at its start, so it has to be there then.
+		std::error_code error;
+		fs::create_directories(CacheFolder() / "EngineTextures", error);
+		cleaners[StringUtils::ToLower(name)] = Cleaner{ clean };
+		return true;
+	}
+
+	fs::path ModPictures::DataFolder() { return replacements.empty() && cleaners.empty() ? fs::path{} : CacheFolder(); }
 }

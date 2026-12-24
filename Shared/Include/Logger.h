@@ -8,7 +8,8 @@ namespace KeeperForge2 {
 	class Logger {
 		public:
 			// Loads config.yml for the minimum level, then opens KeeperForge2\Logs\<name>-<timestamp>.log (or
-			// <name>-<timestamp>_<tag>.log with a tag) and the console. First, the oldest .log files are deleted so
+			// <name>-<timestamp>_<tag>.log with a tag) and the console: the launcher's window (ConsolePipe) when the
+			// launcher started this process, else a console window it has or its parent's. First, the oldest .log files are deleted so
 			// that, with the new one, the folder holds at most logs_kept of them (config.yml, 0 = keep all).
 			static bool Initialize(const std::string& name, const std::string& tag = {});
 			static constexpr std::size_t DefaultLogsKept = 10;
@@ -19,6 +20,13 @@ namespace KeeperForge2 {
 			// Whether Error and Critical show a message box before closing (on by default). A fullscreen game
 			// turns it off: the box can end up hidden behind the game and keep the process alive.
 			static void SetErrorBox(bool show);
+			// The launcher's own window instead of a console: each line goes to `sink` (any thread), with its level
+			// (0 Trace to 5 Critical) or -1 for text as it is. Before Initialize.
+			using ConsoleSink = void (*)(int level, std::string_view text);
+			static void SetConsoleSink(ConsoleSink sink);
+			// The figures for the launcher window's side panel (replacing the last ones). Nothing when this process
+			// was not started by the launcher.
+			static void SendStats(std::string_view text);
 			static void Trace(const std::string& message);
 			static void Debug(const std::string& message);
 			static void Info(const std::string& message);

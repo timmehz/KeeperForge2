@@ -43,7 +43,23 @@ Target: DKII-DX.exe v1.70. Addresses are virtual addresses at image base 0x40000
   device index), ret 8. It appends {dwWidth (+0xC), dwHeight (+0x8),
   bit count (+0x54), palettized flag (bit 5 of +0x4C)} to that device's list
   using the game's own realloc. The runtime calls it to add the wanted size
-  when patch.dll is loaded.
+  when patch.dll is loaded, or when our own DirectDraw (Renderer) is chosen.
+- [verified in our source] Our DirectDraw's EnumDisplayModes lists only
+  640x480, 800x600, 1024x768, 1280x1024, 1600x1200 and the desktop's size, but
+  its SetDisplayMode takes any size. Before the runtime added sizes for it too,
+  a size not in that list fell back to the closest listed one: a resolution set
+  by hand that is not the desktop's, and the main menu's widened 480-tall size
+  (menu_height; 1147x480 on a 3440x1440 ultrawide), which then ran at the full
+  resolution instead. Reported from an ultrawide screen as "not supported at
+  all" (no log or screenshot yet); this is our best guess at the cause, not
+  confirmed for ultrawide. A size set by hand is [verified in game 2026-12-16]: resolution 1920x1080 on a
+  3840x2160 desktop was added to the list ("added 1920x1080x32") and the game and a level ran at 1920x1080.
+- resolution takes up to 15360 wide (three screens side by side) and 4320
+  tall, but no more pixels than 7680x4320: the game's buffers that were fixed
+  (below) grow with the screen's area, not its width.
+- [unverified] Wider than 16:9: in-game dialogs that keep the 4:3 layout's place
+  (WidescreenGui's Anchor::Center: options, messages) sit at the left 4:3 area
+  rather than centered, further left the wider the screen.
 - [verified] The main menu calls the same setup with a hardcoded 640x480
   (push 0x1E0 / push 0x280 at 0x52F21B / 0x52F220).
 - [verified] The settings are only written back to the registry by 0x565FD0,

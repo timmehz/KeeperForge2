@@ -103,6 +103,7 @@ namespace KeeperForge2::Render::Vk {
 		LayoutUndefined = 0,
 		LayoutColorAttachment = 2,
 		LayoutDepthStencilAttachment = 3,
+		LayoutDepthStencilReadOnly = 4,
 		LayoutShaderReadOnly = 5,
 		LayoutTransferSrc = 6,
 		LayoutTransferDst = 7,

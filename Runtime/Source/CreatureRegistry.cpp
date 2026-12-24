@@ -1,4 +1,5 @@
 #include "CreatureRegistry.h"
+#include "CreatureTransform.h"
 #include "EffectRegistry.h"
 #include "LevelFiles.h"
 #include "Logger.h"
@@ -219,6 +220,14 @@ namespace KeeperForge2 {
 					if (number < 1 || number > 2 || power.spellId == 0 || !CanChange(creatureType, power.spellId)) return false;
 					spellChanges[creatureType].specials[number - 1u] = CreatureRegistry::SpellChanges::Special{ SpecialAbility::None, power };
 					return true;
+				}
+				bool SetTransformation(std::uint8_t creatureType, std::uint8_t atLevel, std::uint8_t intoType) override {
+					if (RecordOf(creatureType) == nullptr || RecordOf(intoType) == nullptr) {
+						Logger::Warning("Creature registry: " + currentMod + " asked for creature type " + std::to_string(creatureType) + " to become type "
+							+ std::to_string(intoType) + ", and one of them does not exist.");
+						return false;
+					}
+					return CreatureTransform::Add(creatureType, atLevel, intoType, currentMod);
 				}
 		};
 		Registry registry;

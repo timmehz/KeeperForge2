@@ -89,6 +89,12 @@ worse late in the game, none over 10 s).
   "the game's automatic resync save took N ms" from 100 ms.
 - Out of step: seed or checksum differ. Each machine loads its save and replays. The
   game's own log lines (0x5595C0) with "Sync" now reach ours as "Game: ...".
+- A resync that does not help ends the level [verified in the export]: in the session's frame, a "Need To Resync" packet makes
+  each machine load its last rolling save and replay. If the world goes wrong again at or before that save's turn, the other save is
+  tried once; the next time the level is ended, with no message (also when the save cannot be loaded). "Need To Resync" was not in
+  our log until 2026-12-04, as only "Sync" was looked for.
+- So players whose worlds differ from the start (other mods) are put out of the level within seconds. [unverified: seen once, in a
+  co-op game, 7 s after the start, where ModCheck had warned that the mods differ]
 - Waiting on the network. "Game stall: no game turn for N ms" from 750 ms, with
   Steam's ping and quality for each other player.
 Changes made without knowing which it is:
@@ -127,22 +133,20 @@ Changes made without knowing which it is:
   redirected so lines from the creator's slot get the rainbow (the whole line). [verified] The first try only colored
   the in-game chat, so the lobby chat kept the player color.
 
-- Ranks (PlayerRanks.cpp holds the Steam account lists): None -> Friend -> Admin -> Creator. Admins and the creator's
-  friends are checked the same way as the creator. In the same places, admins' names and chat lines are drawn in dark
-  red (#8B0000) and friends' in gold; neither is animated. An account in two lists gets the higher rank.
-  - Join and leave notices for admins too: "SYSTEM: Admin of KeeperForge2 has joined the lobby!" (or "has left"),
-    white like the others.
-  - Moderation rule (PlayerRanks::CanModerate): a player may moderate only players of a lower rank, never
-    themselves. Admins: None and Friends. The creator: None, Friends and Admins. Nobody: the creator.
-  - Ranks can be changed in the game with the console's rank command, sent to the lobby as Steam lobby chat
-    messages; see docs/api/console-commands.md.
-- KeeperForge2's own messages: SendLobbyMessage (Steam lobby chat, to our lobby) and PostToEveryone (every
-  KeeperForge2 player on Steam: an invisible notice board lobby plus direct questions on Steam networking channel 1;
-  details under the notify command in docs/api/console-commands.md). Both give receivers the sender's account as
-  Steam reports it. [unverified in game] That a player can keep an invisible lobby besides their normal one (the SDK
-  says one regular and up to two invisible).
-  - Commands to come must be checked on the receiving machine, against the sender's Steam account as the Steam lobby
-    gives it, never against a name or a rank sent in the message.
+- Ranks (PlayerRanks.cpp holds the Steam account lists): None -> Friend -> Creator. The creator's friends are checked
+  the same way as the creator. In the same places, friends' names and chat lines are drawn in gold (not animated).
+  - [user, 2026-12-18] The Admin rank (dark red, with its own join and leave notices) was removed: only the creator
+    and the creator's friends have a rank.
+  - Ranks only choose name colors; they give no rights. The moderation commands (rank changes, notices to everyone,
+    kicks, bans) and the notice board lobby they used were removed.
+- KeeperForge2's own messages: SendLobbyMessage (Steam lobby chat, to our lobby). It gives receivers the sender's
+  account as Steam reports it. Anything acting on such a message must be checked on the receiving machine, against
+  the sender's Steam account as the Steam lobby gives it, never against a name or a rank sent in the message.
+- Member data of KeeperForge2's own: SetMyData puts a key on this player in every Steam lobby it is in (only that
+  player can set it), MemberData reads any member's. Keeper colors in multiplayer use it (`kf2kc`, `kf2kcb`; see
+  docs/game/keeper-colors.md).
+- There is no "online" lobby any more: the console's online command, and the invisible lobby each machine kept
+  for it, were removed.
 - [verified code; unverified in game] Lobby chat notices. The lobby chat handler 0x542BF0 (cdecl: sender, message,
   front end) is the network's chat callback (0x7581C0, its front end at 0x7581C4, set at 0x542647 while the lobby is
   up; called at 0x559F01). It adds "<sender's slot digit><slot's name>: <text>" to the chat (front end + 0x30CAB, wide
@@ -151,7 +155,7 @@ Changes made without knowing which it is:
   (front end + 0x5AAC, a byte), or 0xFFFC / 0xFFFE. Before each draw of the lobby chat (0x544FA0, hooked), the human
   slots are compared with the last look: when the creator or a friend appears or goes, the handler is called as slot 0
   with slot 0's name swapped for "SYSTEM" for the call, giving "SYSTEM: Creator of KeeperForge2 has joined the lobby!"
-  (or "has left", or "Friend of Creator of KeeperForge2 ...", or "Admin of KeeperForge2 ..."). Only on each machine; nothing is sent. The notices are
+  (or "has left", or "Friend of Creator of KeeperForge2 ..."). Only on each machine; nothing is sent. The notices are
   drawn in white (easier to read than the rainbow or gold they had first). After 3 s without the lobby being drawn, everyone counts as new.
 
 ## Public lobbies (steam_lobby, default public)

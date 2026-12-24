@@ -124,11 +124,44 @@ digits (RRGGBB) or `game` for the game's own. Each is named by the keeper's own 
   - The boxes are pictures in the game's pixel format, drawn with 0x52CF90, as the custom campaign briefing picture
     is drawn.
 
+## Multiplayer (KeeperColors.cpp, written 2026-12-14, not tested yet)
+- The multiplayer lobby (window 32) has the same player list in the same place (id 0x1CE, x 64, y 536, w 1328, h 300;
+  docs/game/skirmish-lobby.md), and the same free column beside it. KeeperColors adds the same boxes widget (id 9002)
+  to its button list too.
+- Who may change what: a player only their own keeper's color (the row in the slot the game gave this machine,
+  0x758334) and any computer player's (slot kind 1). Clicking another human's box does nothing, and only rows this
+  player may change light up under the mouse.
+- How the colors travel: as Steam lobby member data, which only its own player can set and every member can read
+  (SteamMultiplayer::SetMyData, MemberData).
+  - `kf2kc`: this player's own color: six hex digits, `game`, or a rank's own word.
+  - `kf2kcb`: the computer players' colors, "<number>:<5 words>" (one a slot). Each change takes the newest set any
+    member has put up, changes one slot and puts it up with the next number. The newest number wins (the higher Steam
+    id on a tie).
+  - Each machine reads them twice a second while the lobby is up. A human slot is matched to a lobby member by name
+    (the slot's 16 characters against the Steam name cut the same way), as CreatorName matches names.
+  - After the lobby (in the game) the colors stay as they were when the game started.
+- "Game's color" in the picker of any keeper is the game's own color. [user, 2026-12-18] The ranks' own colors are
+  gone: the creator's `rainbow` (stepping through the colors every 0.75 s, with every claimed floor, wall top and
+  minimap entry of that keeper colored again at each step), a friend's `gold` and an admin's `admin` (dark red). A
+  player's color is six hex digits or `game`; any other word from another player counts as `game`, and config.yml's
+  keeper_color_multiplayer goes back to `game` if it holds one of them. (Names in multiplayer keep their rank colors:
+  CreatorName, steam-multiplayer.md.)
+- This player's own color is kept in config.yml (`keeper_color_multiplayer`) for the next lobby. The computer
+  players' colors last as long as the Steam lobby.
+- Multiplayer here means: the multiplayer lobby was the last lobby screen drawn, and it is still up or the game now
+  was started from it (KeeperColors::MultiplayerGame: at each level's start, world setup, the lobby was drawn in the
+  last 30 s). Then the colors in use are these, not config.yml's keeper_color_* ones. Without Steam multiplayer, a
+  multiplayer lobby and game keep the game's colors (they could not be shared).
+  - [verified in game, 2026-12-14] The play mode cannot tell: a game hosted with only computer players is played in
+    the skirmish mode (0x75AD4B = 2). The session options at its start were not "the host's", and it went to 1 fps
+    while unseen, as skirmish does. Going by the play mode, the colors went back to config.yml's skirmish ones two
+    seconds into such a game.
+
 ## When colors are set
 - The table is filled by the game's start-up, which may run after KeeperForge2's install, so the game's own colors are
   kept, and ours written, on the first frame shown (FrameRate's after-present callback), and again after each change.
   Things set up in their owner's color take the table as it is then, so colors are chosen before a game starts.
-- Only the local machine's table changes: in a multiplayer game each player sees their own choice.
+- Only the local machine's table changes. In multiplayer every machine sets the same colors (above).
 
 ## The color picker
 - The picker (ColorPicker) is a Windows window on the game's thread, as EditorDialogs' windows are. It is dark

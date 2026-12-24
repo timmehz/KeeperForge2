@@ -4,6 +4,7 @@
 #include "Logger.h"
 #include "Memory.h"
 #include "ModManager.h"
+#include "TexturePrepass.h"
 #include "WidescreenGui.h"
 #include <cstdint>
 #include <cwchar>
@@ -41,6 +42,8 @@ namespace KeeperForge2 {
 
 		// Replaces the game's version renderer: cdecl (button, menu).
 		void __cdecl RenderVersionDetour(void* button, void* menu) {
+			// Drawn each frame of the main menu: the texture upscaling ahead does its part of the work then.
+			TexturePrepass::OnMainMenuFrame();
 			std::int32_t layoutBox[4]{};
 			std::int32_t box[4]{};
 			GameFunction<ButtonRectFn>(Game::Address::GuiButtonRect)(button, nullptr, layoutBox);

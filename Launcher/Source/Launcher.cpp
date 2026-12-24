@@ -142,6 +142,9 @@ namespace KeeperForge2 {
 	}
 	bool Launcher::LaunchGame(const fs::path& gamePath, PROCESS_INFORMATION& processInfo) {
         STARTUPINFOW startupInfo{};
+        // A game started again (the settings page's restart): the last game's job is let go, which ends anything of it
+        // still running (its renderer process).
+        if (jobHandle) { CloseHandle(jobHandle); }
         jobHandle = CreateJobObject(nullptr, nullptr);
         if (!jobHandle) { Logger::Error("Failed creating Job Object."); }
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION jobInfo{};

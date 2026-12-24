@@ -67,9 +67,9 @@ Names are Flame's switch names, so each one can be found in Flame's code.
 | autosave | Saves every few minutes, with switches in the save menu | done | game/autosave.md, with the Save window's two buttons (not tested yet) |
 | custom_campaign | Single Player menu button to play a custom campaign (folder of levels) | done (our own) | Flame's is switched off and unfinished; ours: game/custom-campaign.md (approved 2026-11-18, phases 1 and 2 written, not tested) |
 | alternative_resources | Load data folders (Flame packs) before the game's own | covered | ModData (flame_packs) |
-| registry_to_config | Game settings in a file instead of the registry | done | KeeperForge2\game-registry-config.yml (the owner's choice), `game_registry_file`, game/game-registry.md. Not tested yet |
+| registry_to_config | Game settings in a file instead of the registry | done | KeeperForge2\game-registry-config.yml (the owner's choice), `game_registry_file`, game/game-registry.md. Reading tested in game (2026-12-23), saving not checked |
 | replace_gog_config | patch.dll's Config.ini in our config | covered | Our renderer replaces patch.dll's display wrapper; its settings are in config.yml |
-| replace_mouse_dinput_to_user32 | Mouse from Windows messages instead of DirectInput | done | game/mouse.md, `windows_mouse` (WindowsMouse). Not tested yet. Adds holding the pointer to the window; drops Flame's modifier tracking (the game sets those bits itself) |
+| replace_mouse_dinput_to_user32 | Mouse from Windows messages instead of DirectInput | done | game/mouse.md, `windows_mouse` (WindowsMouse). Tested in game (2026-12-23, a 26 minute game). Adds holding the pointer to the window; drops Flame's modifier tracking (the game sets those bits itself) |
 | disable_bonus_damage | Option: no melee bonus damage | done | `melee-bonus-damage: off`, a session option, game/game-fixes.md ("No melee bonus"). Not tested yet |
 | auto_network | Start straight into a network menu | skip | Developer shortcut |
 | original_compatible | Turns off fixes that break play with the original 1.7 | skip | All KeeperForge2 players run the same build (ModCheck) |
@@ -89,6 +89,38 @@ Names are Flame's switch names, so each one can be found in Flame's code.
 | inspect_tools | Socket logging, debug info | covered | Packet log and LanAddress's log lines |
 | visual_debug | Dumps surfaces as pictures | skip | Built on CImg (a bundled library); not asked for |
 | scheduler | Run a function later | skip | Helper; we use our own events |
+
+## Flame's open issues
+
+Bug reports on Flame's GitHub (78 to 102, its first two pages, read 2026-12-11). All were still open there, so there
+is no Flame fix to port: each is ours to find and fix. Status: todo unless noted.
+
+| Issue | Area | Report (in short) | Status / notes |
+|---|---|---|---|
+| 102 | Computer player | Does not defend its Dungeon Heart | done, new behavior (computer-keepers.md, heart defense; game-fixes.md, "Computer player defends its heart") |
+| 101 | Computer player | Drops creatures into rooms every second without checks (training past level 4, Workshop with no orders, Library with nothing to research) | done (game-fixes.md, "Computer player training past the cap") |
+| 100 | Computer player | Breaches (digging and bridging to attack) only once; its attack check ignores its creatures' number and level | done (game-fixes.md, "Computer player attacks only once") |
+| 99 | Computer player | A defense flag never ends while corpses or doors are in its area, and the rest of the computer stops | done (game-fixes.md, "Computer player frozen by one threat response") |
+| 98 | Computer player | Never rebuilds destroyed rooms | done (game-fixes.md, "Computer player rebuilds rooms it lost") |
+| 97 | Computer player | Never sells enemy rooms | done, new behavior: the computer sells captured room tiles when short of gold (game-fixes.md, "Computer player sells captured rooms") |
+| 96 | Computer player | Digs only to neutral Portals, never other neutral rooms or special objects | neutral rooms done, new behavior (game-fixes.md, "Computer player digs to neutral rooms"); special objects not |
+| 95 | Computer player | Never heals tortured prisoners, so they always die; the editor's prisoner choices make no difference | done, a new feature (game-fixes.md, "Computer player heals its prisoners"; computer-keepers.md, prisoners) |
+| 94 | Creatures | The Horned Reaper gets stuck and cannot be summoned again | todo: cause needs a game where it happens; game-fixes.md (Todo) |
+| 93 | Creatures | Creatures locked in a room jerk about when a need (sleep, food, pay) cannot be met | todo: needs the game running |
+| 92 | Level data | Bile Demon's idle animation fires the Heal effect | todo; findings in game-fixes.md (Todo) |
+| 91 | Workers | Imps keep digging a tile whose dig mark was taken off; cannot then reinforce it | done: digging (creature-behavior.md, "Workers and untagged tiles"), repairing (game-fixes.md, "Wall repair task left behind") |
+| 89 | Display | Widescreen | covered: Widescreen (game/screen-resolution.md) |
+| 88 | Level data | Small mistakes in stock levels (MPD5 bridge, MPD3 rock tile, Royal Guard intro speech, Siege map, level 6a trap) | todo: needs the game running (level files) |
+| 87 | Spells | Possession's own mana per second is not charged, only the creature's | done (game-fixes.md, "Possession's own mana") |
+| 86 | Game speed | The lowest and highest speeds (numpad - and +) only take effect after a load | done (game-fixes.md, "Game speed keys") |
+| 85 | Level data | Goblin's no-Lair message names a Salamander | todo; findings in game-fixes.md (Todo) |
+| 84 | Creatures | Imprison mark does nothing, and stays after the creature converts | done (game-fixes.md, "Imprison mark after a change of owner") |
+| 83 | Level data | Chickens have no shadow (a chicken from the spell does) | done (game-fixes.md, "Chickens' shadows") |
+| 82 | Graphics | Possessing a chicken being eaten shows a Knight's helmet | todo: needs the game running |
+| 81 | Graphics | Texture glitches in some animations (Fairy praying, Stone Knight slapped) | todo: needs the game running (mesh data) |
+| 80 | Traps | Traps' Obstacle settings are ignored: every trap can be walked through | done (game-fixes.md, "Traps as obstacles") |
+| 79 | Torture | The bonus for creatures of the type being tortured never applies | done (game-fixes.md, "Workshop work bonuses") |
+| 78 | Creatures | Creatures (often Vampires) stranded in the Temple pool | todo: needs the game running |
 
 ## Not ported
 

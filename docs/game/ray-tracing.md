@@ -181,7 +181,7 @@ works on any card with compute shaders, NVIDIA or AMD.
   but needs every backend's depth readable by the trace pass (with MSAA its own shader), the game's depth turned back
   into distance, normals from neighbouring pixels, and water and lava found another way.
 
-## The card's ray tracing hardware (ray_tracing_hardware) [written; not built or tested]
+## The card's ray tracing hardware (ray_tracing_hardware) [runs in game, 2026-12-23, Vulkan, RTX A4000]
 - Where: Vulkan in the 64-bit renderer process only (the drivers offer ray queries to 64-bit programs, not the 32-bit
   game; renderer-process.md, step 8). DirectX 12's DXR would need DXC (dxcompiler.dll) for shader model 6.5's inline
   ray queries, which the runtime's d3dcompiler_47 cannot compile, so DirectX 12 keeps the compute tracer. Everything

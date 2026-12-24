@@ -346,6 +346,27 @@ namespace KeeperForge2 {
 			}
 		}
 
+		// ---- Chickens' shadows (Flame issue 83). A creature turned into a chicken has a shadow; the Chicken object (type 9)
+		// has none, as its Objects.kwd record lacks flag 0x4000000, which an object takes as "cast a shadow" when it is
+		// made (0x49B1C0 sets the thing's + 0x90 bit 0 from it, the bit creatures have). Set in the type's data before
+		// every world tick like the gold above, so every chicken made from then on has one.
+		constexpr std::uint8_t ChickenObjectType = 9;
+		constexpr std::uint32_t ObjectFlagShadow = 0x4000000;
+		void GiveChickensShadows(std::uint8_t* world) {
+			using ObjectDataFn = std::uint8_t*(__fastcall*)(void* world, void* unused, std::uint32_t type);
+			auto* data = WorldMethod<ObjectDataFn>(world, Game::Offset::WorldObjectData)(world, nullptr, ChickenObjectType);
+			if (data == nullptr) return;
+			auto* flags = reinterpret_cast<std::uint32_t*>(data + Game::Offset::ObjectDataFlags);
+			if ((*flags & ObjectFlagShadow) == 0) {
+				static bool logged = false;
+				if (!logged) {
+					logged = true;
+					Logger::Debug("Creature fixes: chickens made from now on cast a shadow (first time).");
+				}
+			}
+			*flags |= ObjectFlagShadow;
+		}
+
 		// ---- Creatures stuck walking (log_level debug only; nothing is changed): a creature in a walking state that has not
 		// moved a quarter of a tile in StuckTicks world ticks is logged once, with its type, states, tile and owner, so the
 		// cause can be found (seen: creatures pushing into a Hatchery wall instead of eating).
@@ -601,6 +622,7 @@ namespace KeeperForge2 {
 		if (world == nullptr) return;
 		KeepBedlessAwake(world);
 		LetCreaturesThroughGold(world);
+		GiveChickensShadows(world);
 		WatchStuckWalkers(world);
 	}
 

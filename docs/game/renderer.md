@@ -179,7 +179,7 @@ real work tells what the game calls. In plain terms:
   same script; a VulkanShaders.h without them (placeholders whose first word is
   0) runs Vulkan without anti-aliasing and says so in the log.
 
-## Borderless window (window_mode) [unverified: written, not yet tested]
+## Borderless window (window_mode) [tested in game 2026-12-23, 3840x2160, switching away and back]
 - With `window_mode: borderless` the layer restyles the game's
   `_BullfrogLibScreen` window to a plain popup (no caption, frame or topmost
   flag) over the whole monitor it is on, and puts it back there after the game
@@ -233,7 +233,7 @@ real work tells what the game calls. In plain terms:
   turns on fillModeNonSolid, feature 13, when the card has it). Flame's third
   mode, points, has no DirectX 11 or 12 counterpart and is left out.
 
-## DPI awareness [unverified: written, not yet tested]
+## DPI awareness [tested in game 2026-12-23: a 3840x2160 window]
 - The game is not DPI-aware. On a 4K desktop at 300% scaling Windows reported
   its window and monitor as 1280x720, so the 3840x2160 frame went into a
   1280x720 swap chain and Windows stretched that up (seen in our logs) [verified].
@@ -257,7 +257,27 @@ real work tells what the game calls. In plain terms:
 - FXAA and SMAA run at Present on PresentSource::Frame only, from the frame into
   a picture of the frame's size, which is then shown instead. ReadFrame (what
   the game reads back, screenshots) is never smoothed. The game's 2D panels and
-  text are in the same picture, so they are softened slightly too.
+  text are in the same picture, so they are softened too: by ui_anti_aliasing
+  percent (default 80) [written 2026-12-21; not built or tested].
+  - [user, 2026-12-21] The world-only smoothing (the unmerged branch's
+    SmoothFrame, 2026-12-14) is not used: the player wants the panels smoothed,
+    only less.
+  - At the end of a scene that drew the world (EndScene, after ambient occlusion
+    and bloom), the layer asks the backend to keep a copy of the frame
+    (KeepWorld: CopyResource, or a same-size blit in Vulkan). At Present a last
+    pass after FXAA or SMAA (UiMixHlsl, Shaders/ui_mix.frag) compares the frame
+    with that copy: a pixel that changed since, or is next to one that did, was
+    drawn over the world (a panel, text, a menu) and gets the sharp frame mixed
+    with the smoothed one by the percentage; the rest gets all of the smoothing.
+    Pixels go through memory and back unchanged (8 bits a channel), so a world
+    read back and uploaded again still matches.
+  - The copy is never thrown away between frames: a stale one simply differs
+    everywhere, so that frame is treated as all 2D (the menus' screens, which
+    draw no world, are). It goes when the frame changes size.
+  - 100 skips the pass (as before); MSAA never smooths the panels. With the
+    renderer process the copy and the amount are commands (protocol 9). Vulkan
+    needs ui_mix.frag built (compile_vulkan_shaders.bat); without it the panels
+    are smoothed fully and the log says so.
   - FXAA is our own shader (ShaderSources.h, Runtime/Shaders/fxaa.frag): finds
     the edge direction from brightness, walks along it to both ends and reads
     across it by the distance to the nearer end. x2/x4/x8 change the contrast
@@ -283,6 +303,106 @@ real work tells what the game calls. In plain terms:
     [unverified: not yet seen in game]
 - Not done: MSAA + SMAA together, diagonal edges in SMAA (only horizontal and
   vertical outlines are followed).
+
+## CRT effect (crt_effect, default off) [written 2026-12-14; not built or tested]
+- An old tube screen's look over the whole picture: the last pass before it is shown, after the anti-aliasing (over
+  what FXAA or SMAA made, or the frame as it is), so it covers everything the game drew, its panels and text included.
+  Over the screen pictures too (PresentSource::Screen: videos, loading screens). [tested] The game shows those between
+  frames at times (every other picture as the menus start and as a level loads, seen in the log's "now showing" lines);
+  with the effect on the frame only, those flashed without it.
+- One pass at the size the picture is shown at in the window (its own picture, made again when that size changes),
+  reading the frame's picture, which is then shown in its place 1:1. [tested] At the frame's size the menus (854x480,
+  scaled up to a 4K window) had scanlines and grille columns several screen pixels wide; now the grille's columns are
+  the screen's pixels, and the lines at least 3 screen pixels apart (MakeCrtConstants). Set up through
+  Backend::SetCrtEffect (set before Init; MakeCrtConstants and CrtHlsl in Backend.h, the HLSL in ShaderSources.h,
+  Vulkan's RendererCore/Shaders/crt.frag, kept in step). DirectX 11 and 12 compile the HLSL at start; Vulkan needs
+  crt.frag built into VulkanShaders.h (compile_vulkan_shaders.bat). Until then VulkanShaders.h has an empty
+  CrtFragment, which the backend sees is not built: it logs that and shows the frame without the effect.
+- What it does: the picture bulges a little (params.y, crt_curvature / 1000: 0.04 by default; black outside the bent
+  edges); each point is blended with its neighbors to the side (the beam's spread); dark lines between scanlines, one
+  every two rows of the frame (240 on the 480-line menus, 540 at 1080 lines, at most 540; params.x), lined up so
+  alternate rows are lit and dark (params.w, crt_scanlines percent, 35 by default, how dark); each column of the frame is
+  one of an aperture grille's red, green and blue, the other two dimmed by params.z (crt_grille percent, 15); brightened
+  by about what those take away; the edges and corners darken.
+- config.yml: crt_effect (on, off), crt_scanlines, crt_grille, crt_curvature (0 to 100 each). Backend::SetCrtEffect takes
+  them as CrtSettings; the renderer process gets them in InitData.
+- The number of lines still follows the frame: the menus (480 lines) get 240 lines across the screen, as a
+  television's, and the game at 1080 or more lines 540.
+- The renderer process gets the setting in its start message (InitData::crtEffect).
+- DirectX 12: its picture has render target 7 and texture view 5 of the fixed ones (TargetCount 8, FixedViews 6), and
+  the post passes' root signature (MakePostSignature, now shared). Vulkan: its own pass (left ready to copy from), with
+  the post passes' samplers and layouts (MakePostLayout, now also made without anti-aliasing).
+- Vulkan: the anti-aliasing's picture (aaOutput) must be made with the sampled usage, as the CRT pass reads it.
+  [tested] Without it (SMAA x4, renderer process) the screen stayed black after the videos, with no error logged. Made
+  sampled since; not yet retested.
+
+## Ambient occlusion (ambient_occlusion, default off) [written 2026-12-17; tested 2026-12-18: on in every frame of the main menu and a level at 3840x2160 after the robust fit, and it looks right [user]]
+- Corners, creases and the ground under things darkened where light hardly reaches, worked out from the depth buffer
+  alone (GTAO, ground truth ambient occlusion), so it works without ray_tracing and costs far less than its traced
+  ambient occlusion (ray-tracing.md); while that one is on, this one is not laid over the world (logged once).
+- When: at the game's EndScene, after the ray tracer's light and before bloom, for a scene that drew the world (as
+  bloom); the frame is multiplied by the result (blend zero, source color), so the 2D panels and text drawn after it are
+  never darkened.
+- The distance: the depth buffer holds the game's z, not the distance. Each frame the layer keeps up to 1024 of the
+  world's solid triangles (2 a draw, so up to 512 draws) with each corner's z and 1/w, and fits 1/w = a z + b or
+  w = a z + b. [verified, 2026-12-18, main menu] 1/w = -4.32 z + 4.43, exact (0.00%).
+  [verified, 2026-12-18, a level at 3840x2160] One line through every corner was off by 28% to 148% in every frame
+  (debug counts every 10 s), so no frame got it: some solid draws use a depth rule of their own ([unverified]: the
+  keeper's hand and what it holds, drawn with a near range of their own). The fit is now robust: lines through 64 pairs
+  of corners, the one most corners follow within 1.5%, fitted again on those; used when at least 60% follow it and
+  they are within 2% (else the frame is shown without it, logged once). The corners left out are logged once (their
+  z and distance), to tell what they are. Their pixels may be shaded wrongly.
+  [verified, 2026-12-18, a level at 3840x2160] With it, every frame had it (600 of 600 each 10 s): 1/w = -4.38 z + 4.44,
+  0.00% off over the corners that follow it. Left out once: 8 of 117 corners at z 0.977 to 0.979, distance 4.6 to 4.7,
+  the farthest things drawn (not the hand, as guessed).
+  [log, 2026-12-19, another level] Up to a third of frames went without it: only 55 to 59% of corners on one line. Now
+  40% is enough, and a frame whose own corners settle no rule uses the last good one at the same screen size (the rule
+  is the camera's projection); the 10 s counts say how many frames did. [verified, 2026-12-19: every drawn frame had
+  it, 0 without, and the last good rule was never needed; it looked right] A
+  point's place in the camera's space is then ((pixel - middle) * w / focal, w), the engine's own projection (as the
+  ray tracer reads it; WidescreenCamera's focal length and the frame's middle without it). The same triangles' longest
+  sides give the scene's typical edge (their median, about a tile), the unit of the radius.
+- The passes (Backend::MakeScreenAo; AoSettings in Backend.h; AoHlsl.h for DirectX 11 and 12, RendererCore/Shaders/ao.comp
+  for Vulkan, kept in step), at half the frame's size: 1. for each pixel, its point and its normal (from the nearer
+  neighbour each way, so an edge does not bend it); 2, 3 or 4 slices through the view (low, medium, high), each searched
+  4, 6 or 8 steps both ways out to the radius on screen (at most 15% of the frame's height), denser near; the highest
+  horizon each way, faded out toward the radius, and the cosine-weighted share of the half circle above the surface it
+  leaves open (GTAO's formula); a fixed pattern per pixel turns the slices (nothing crawls). 2. A 5x5 blur that only
+  mixes pixels at nearly the same distance (2%), then strength: 1 - strength * (1 - open), gray into the texture.
+- Reading the depth: DirectX 11 makes the depth typeless (R32) with a depth view (D32) and a shader view (R32, multisampled
+  with MSAA; a card that will not gets plain depth and no such occlusion); DirectX 12 the same, its shader view made in
+  the frame's descriptors each time and the depth lent to the passes as a non-pixel shader resource; Vulkan makes the
+  depth sampled too when the card can (checked for its format and samples), read through a view of its depth alone in
+  the depth read-only layout. With MSAA the shaders read the first sample (AO_MULTISAMPLED; ao.comp built twice).
+  Vulkan needs compile_vulkan_shaders.bat run again (placeholders until then, logged). With the renderer process: a
+  command (MakeScreenAo, protocol 8), CanScreenAo in Init's reply; a pass it cannot make there leaves the texture white.
+- config.yml: ambient_occlusion (off, low, medium, high), ambient_occlusion_strength (70), ambient_occlusion_radius (50:
+  0 is a quarter of the typical edge, 100 two).
+- Log: "screen-space ambient occlusion is ready" from the backend, then (debug) the first time it is laid over the
+  world: sizes, the depth's fit and error, the projection, the typical edge and radius.
+
+## Bloom (bloom, default off) [draws in game on Vulkan, 2026-12-23; DirectX 11 and 12 not tested]
+- A soft glow around the bright parts of the 3D world (torches, lava, lit spells). Only the world: it is made and laid
+  over the frame at the game's EndScene (after the ray tracer's light, when that is on), before the game draws its 2D
+  panels and text, so those never glow. A scene glows only if it drew the world (a depth tested and written draw that is
+  not blended); the menus' 2D screens have none.
+- The backend (Backend::MakeBloom; BloomSettings in Backend.h) makes the glow at a quarter of the frame's size each way
+  with three compute passes: the bright parts (each result pixel the average of the 4x4 frame pixels under it, from four
+  linear reads; kept by how far its brightest channel is over the threshold, with a soft knee of 0.15), a Gaussian blur
+  across and one down (up to 16 result pixels each way), the last scaled by the strength into the texture. The layer
+  then draws that texture over the whole frame with linear sampling and screen blending (source one, destination one
+  minus source color: glow + frame * (1 - glow)), which brightens without going past white.
+- DirectX 11 and 12: BloomHlsl.h (cs_5_0, compiled when it is first used), the last pass writing straight into the
+  texture, turned into an RGBA picture as the ray tracer's results are; DirectX 12 has its own root signature (b0; t0 the
+  frame, u0-u2; s0 linear clamped) and the three passes' settings in the frame's upload buffer. Vulkan: one pipeline
+  from RendererCore/Shaders/bloom.comp run three times (the pass in the push constants), into a buffer copied into the
+  texture; until compile_vulkan_shaders.bat is run again VulkanShaders.h has a placeholder, and the log says bloom
+  cannot be made there. With the renderer process: a command (MakeBloom, protocol 7), CanBloom in Init's reply.
+- config.yml: bloom (on, off), bloom_strength (50), bloom_threshold (65: the brightest channel's share of white where
+  the glow starts), bloom_size (50: the blur's sigma from 1 to 6.4 result pixels), 0 to 100 each.
+- Log: "bloom is ready" from the backend, then (debug) the first time it is laid over the world, with its sizes.
+- Not done: true HDR (the frame is 8 bits a channel, so the glow comes from what is near white, not from light
+  brighter than white), and a glow made from several sizes.
 
 ## Bump mapping of water and lava (bump_mapping) [verified in the export; crash found in game, fixed, retest]
 - The game has its own environment bump mapping for water and lava, off unless its setting (video settings 0x759A78 +
@@ -375,31 +495,118 @@ real work tells what the game calls. In plain terms:
 - Watch for: textures that are pages of several pictures could bleed into each other at the smallest levels; text or
   panels drawn smaller than their texture now look smoother (they were sampled from the full picture before).
 
-## Texture upscaling (texture_upscale) [written; not built or tested]
-- The 3D world's textures made 2 (x2, the default) or 4 (x4) times as large, from the game's own pictures as they reach
-  the layer, by our own filter (RendererCore: Include/TextureUpscale.h, Source/TextureUpscale.cpp): no texture file is read or written, nothing is
-  redrawn or invented, and no third-party code or trained model is used. Off leaves every texture as the game gives it.
+## Texture upscaling (texture_upscale) [first version written; the 2026-12-16 changes not built or tested; the piece cache tested 2026-12-17]
+- The 3D world's textures made larger, from the game's own pictures as they reach the layer, by our own filter
+  (RendererCore: Include/TextureUpscale.h, Source/TextureUpscale.cpp): nothing is redrawn or invented, and no
+  third-party code or trained model is used. Off leaves every texture as the game gives it.
+- Sizes ([user, 2026-12-18], replacing the 2026-12-16 rule of at least 64 and at most 512 a side): x2, x4 (the
+  default) and x8 make every texture exactly that many times as large, an 8x8 one 16x16, 32x32 or 64x64; no factor is
+  raised or lowered for a texture's size. Only a texture with a side under 8, or one whose result would pass 4096 a
+  side, is left as it is. The game's are mostly 16 to 128 a side, so x8 makes its 128x128 pages 1024x1024 (4 MB each
+  with no mip levels): heavy on graphics memory in the game's 32-bit process, best with renderer_process.
 - Which: a texture the first time a depth-tested draw (the world) uses it; menus, panels, text and the 2D surfaces are
-  never touched. Sides under 8 or over 512 texels are left as they are, and nothing is made past 1024 (x4 falls back
-  to x2 for those). Bump maps (water, lava) are left alone. A texture the game changes more than twice after it was
+  never touched. Bump maps (water, lava) are left alone. A texture the game changes more than twice after it was
   upscaled (one it draws on or animates by rewriting) is left as it is from then on.
 - When: the picture is copied and handed to a worker thread (below the game's priority); the game's own picture is drawn
   until the sharper one is ready, then it takes its place with its mip levels made from it. Finished pictures are kept
-  by a key of their texels and how they are sampled (up to about 256 MB, oldest dropped first), so a texture made again
-  (a new level, another renderer) gets its copy at once. The game's texture coordinates are 0 to 1, so a larger
-  texture is drawn in the same place.
-- The filter: the brightness slopes around each texel (smoothed 1-2-1) say which way an edge runs and how clearly; each
-  new texel mixes the 4 by 4 texels around its place with a kernel stretched along that edge and narrowed across it
-  (round where the picture is flat), color weighted by alpha (see-through texels give no color), and is kept between
-  the darkest and lightest of its 2 by 2 nearest texels (no halos). Then a light sharpening, kept within its 3 by 3
-  neighbourhood. Alpha that is only on or off stays so (cut-outs stay crisp). Wrapped textures mix across their edges.
-- Log (debug): the first texture drawn upscaled, its size before and after.
+  in memory by a key of their texels, how they are sampled, the factor and the filter's version (up to about 256 MB,
+  oldest dropped first), so a texture made again (a new level, another renderer) gets its copy at once. The game's
+  texture coordinates are 0 to 1, so a larger texture is drawn in the same place.
+- Pages [verified, 2026-12-17, the cache's pictures]: the game packs many small textures (sprites, cut-outs, pieces of
+  wall) into shared 128x128 pictures in squares of 16, 32 and 64, packed differently each game, so a whole picture rarely
+  came back the same (a game's second run read 137 of 400 from the first cache). A picture whose sides are multiples of
+  16 (and at least 32) is therefore made in 16x16 pieces: each is upscaled with 6 texels of what is around it (fetched
+  as the picture is sampled, wrapped or clamped; the filter reaches about that far, so a large texture has no seams),
+  then cut to its own place. A piece is kept under a key of its own 16x16 texels, the factor and the filter's version,
+  so the same small texture finds its piece wherever it is packed. Its edge texels were made beside whatever was next
+  to it the first time; the range clamp keeps any difference to the outermost half texel. A piece of one texel
+  throughout (empty space, a flat color) is filled in, not kept. Other pictures are made whole, under their own key.
+- Kept on disk: every piece made goes into the pack file of its factor ([user, 2026-12-18]: one a factor, so changing
+  the setting loses nothing), KeeperForge2\cache\textures\pieces_x2.kfp, pieces_x4.kfp or pieces_x8.kfp, that only grows:
+  a header ("KFP2" and the filter version), then records of a marker ("KFPR"), key, width, height, length and the
+  CRC-32 of the bytes that follow, then the piece compressed (its BGRA as four planes, each byte the difference from
+  the one before it in its row, deflated with Windows' compression API, MSZIP: the same as a PNG's, lossless). Each
+  record is added with one write in append mode, so the game's side and the renderer process can share the file. Its
+  index is read at the first use and read on whenever a key is missing and the file has grown (the other process adds
+  to it too); a later record of the same key wins. A piece whose bytes do not match their CRC when read is made again.
+  Pieces made or read in a game are also kept in memory (64 MB). [2026-12-17] The "KFP1" form (no marker, no CRC) is
+  started again once. [user, 2026-12-17] The first forms, one file a picture (raw .kfu, then .png: 3,178 files after
+  three short games, 8 times smaller as PNG), are not read; delete them. [2026-12-18] The one pack of before, pieces.kfp,
+  held x4's pieces (the pages are 128x128, made x4 under the old rule too): at the start it is renamed pieces_x4.kfp, or
+  removed when that file is there already. The start's repair and the main menu's check go through each factor's pack.
+- Repair at the start (RepairUpscaleCache, the game's Renderer::Install, before anything has the file open): every
+  record's header is read; what is damaged (a record cut short when the game closed while writing, or garbage) is
+  skipped to the next marker, and the file is written again without it and without records of pieces made again
+  (when those take a tenth of it). The log says what it did.
+- The filter: the picture is doubled once (x2), twice (x4) or three times (x8). The edges are found once, on the picture
+  as it came: the brightness slopes around each texel, smoothed over 5 by 5 (1-4-6-4-1), say which way an edge runs and
+  how clearly; only a clear one (the slopes leaning one way by at least 0.45, fully from 0.85) steers the kernel, so
+  grain and noise, whose slopes run every way, are smoothed plainly. [user, 2026-12-17] Before, every doubling found
+  edges again in what the one before made and followed every slight leaning: grainy stone turned to worm-like streaks
+  at x4. Each doubling: each new texel mixes the 4 by 4 texels around its place with a kernel stretched along the edge
+  and narrowed across it (round where the picture is flat), color weighted by alpha (see-through texels give no color),
+  kept between the darkest and lightest of its 2 by 2 nearest texels (no halos). Then two rounds of back-projection: the
+  doubled picture shrunk again (each 2 by 2 averaged by alpha) is compared with the picture it came from, the difference
+  is spread back over it (bilinear) and added, and each texel is kept in its range again; so the larger picture gives
+  back the original when shrunk, keeping fine detail the kernel alone softens. Last, a light sharpening (0.25), kept
+  within its 3 by 3 neighbourhood. Alpha that is only on or off stays so (cut-outs stay crisp). Wrapped textures mix
+  across their edges.
+- Upscaling ahead (TexturePrepass, [user, 2026-12-17]: every texture upscaled in the main menu with a progress window)
+  [the check of the cache and its end seen in game 2026-12-23, all 5,826 textures; no damaged piece came up]: in the main menu (each frame the game draws its version text there), with
+  one of our renderers:
+  1. The cache is checked: every kept piece's bytes against its CRC on a thread of its own; a damaged one is
+     forgotten, so it is made again.
+  2. Every texture of the game's texture file whose sides are 16 to 128 and multiples of 16 (what the game reads whole
+     and packs into its 128x128 pages) is decoded with the game's own decoder on the game's thread, a few milliseconds
+     a frame, into the pages' format, and its pieces looked up with the setting's factor (x2, x4 or x8). Those with pieces
+     missing are listed.
+  3. The listed textures are decoded again as worker threads (all CPU threads but two, at most 8, below normal
+     priority) need them, and their missing pieces made and kept. A piece is keyed by its own texels only, so the
+     page's piece is the same wherever the game packs the texture (its outermost texels were made beside its own
+     other side, wrapped, instead of its page neighbours).
+  A window at the top right of the game's screen (over the game, never taking its focus; Hide closes it) shows how far
+  it is: the textures ready of all, the one being made, a bar by pieces, and the time left from the rate so far. Out
+  of the main menu it hides and the decoding pauses (the workers finish what they hold). Closing the game stops it;
+  a record half written then is cut out at the next start and the piece made again. The log has a line at the start,
+  every tenth and the end.
+  - [unverified] That the decoded texels match the pages' exactly (the same decoder and format; KeeperColors and mods
+    change some textures as they are painted, and those are made when drawn). To check: after the pass, the in-game
+    log line "pieces: R read from the cache, M made" should show few made.
+  - The game's decoder draws one rand() a call at 32 bits a pixel; the pass only runs in the main menu.
+- Mods' textures ([user, 2026-12-18]: "it would be weird having base textures be upscaled but not modded stuff").
+  - While playing they were always covered: the upscaler works on what is drawn, and a mod's texture (a loose PNG in its
+    data\EngineTextures, loaded by the game's own loader into the same pages) is drawn as the game's are. Mods painting
+    over the game's textures as they load (IModTextures) are covered the same way.
+  - The main-menu pass now does them ahead too: after the texture file's entries it reads every PNG in the mods' and Flame
+    packs' data\EngineTextures (the highest priority of each name, as the game loads it) with Windows' imaging component,
+    32 bits with alpha (full alpha for pages without it), and makes the pieces of those 16 to 128 a side in multiples of
+    16 (as the game's own). [unverified] That the game's PNG loader (libpng 1.0.2) gives the pages the same texels; those
+    that do not match are made when drawn, as before. Textures painted over by mods' code cannot be done ahead.
+  - Kept apart ([user, 2026-12-18]): mods' pieces go into modded_pieces_x2.kfp, _x4 and _x8, the game's stay in
+    pieces_x<n>.kfp. At the game's start TexturePrepass::ModSignature lists every mod folder (its DLLs and .yml files and
+    its EngineTextures, each by name, size and last write) and every Flame pack in use with textures; when it is not the
+    one in cache\textures\modded_pieces.signature, the mods' packs are removed and made again from nothing (a mod removed
+    leaves none of its pieces behind), and the new one is written. No mods: the packs and the signature are removed.
+    [user, 2026-12-21] The signature is only the names of the mods and of the Flame packs with textures, so the mods'
+    packs start again when a mod is added or removed, as asked. Until then it held when each file was written, the mods'
+    DLLs and .yml files, and (briefly) their textures' contents: reinstalling a mod, a mod writing its settings or
+    progress, or Endless Keeper writing its gold and gem pictures while the game runs (its copy ships 70-byte stand-ins)
+    threw the packs away at every start (seen in five logs; the packs themselves were whole). Pieces are found by the
+    picture they come from, so a changed texture only adds pieces; the old ones are never shown and go at the next
+    change of mods.
+  - With mods, pieces made while playing go into the mods' packs (the game's own were made in the main menu, so what is
+    new is a mod's, or a keeper color's), and pieces are looked for in both. Without mods the mods' packs are never opened.
+    The renderer process learns which from the signature file (the game writes it before starting it).
+- Log (debug): the first texture drawn upscaled, its size before and after; how many pieces the cache holds at its
+  first use; then for the first picture and every 100th: pictures so far and their time, pieces read from the cache,
+  made (and their time) and plain. A warning once if the cache cannot be opened or added to.
 - With renderer_process: on, the upscaling is done in the renderer process instead (renderer-process.md, step 5):
   the layer hands each picture over, and the game's memory holds neither the worker's pictures nor the larger textures.
-- Watch for: hitches when many new textures appear (the copy and key are made on the game's thread), memory (x4 is 16
-  times the texels), textures that look washed or oily (the filter's strength), seams on tiles that do not wrap.
+- Watch for: the first time through a level, textures turn sharp a little after they appear (the filter is slower than
+  before: three doublings for x8, each with back-projection); hitches when many new textures appear (the copy and key are
+  made on the game's thread); textures that look washed or oily (the filter's strength); seams on tiles that do not wrap.
 
-## Model smoothing (model_smoothing) [written; not built or tested]
+## Model smoothing (model_smoothing) [draws in game on Vulkan, 2026-12-23; DirectX 11 and 12 not tested]
 - More triangles for round shapes, made by our own code (RendererShaping/, ModelSmoothing.* and DrawShaper.*; in the
   renderer process when it draws, renderer-process.md step 10) from the game's triangles
   as they reach the layer; no game file or model is read or changed. low, medium (the default) or high cut each curved
@@ -416,7 +623,7 @@ real work tells what the game calls. In plain terms:
 - Tested first on every depth-written draw (2026-11-22): the terrain was curved too. Its floors are slightly uneven, so
   they bulged, and the overlays the game draws again over the same tiles (the dig selection, highlights) were cut up
   differently or not at all, and the floor showed through them in triangles. So terrain was left out after that.
-- Walls back in (wall_smoothing, on by default, with model_smoothing's detail) [written; not built or tested]: each
+- Walls back in (wall_smoothing, on by default, with model_smoothing's detail) [draws in game on Vulkan, 2026-12-23]: each
   tile's meshes (floors, walls, wall tops) are the engine's static meshes (CEngineStaticMesh [reference: Flame's
   mapping], vtable 0x66FD8C, made by the engine interface's + 0xF0 and + 0xF4 per tile from 0x43C310), added to a batch
   by 0x586150 [verified in the assembly]. ModelDetail.cpp hooks that add too, and a batch it added to is a terrain
@@ -465,7 +672,7 @@ real work tells what the game calls. In plain terms:
 - Watch for: models that are see-through for other reasons (fading, ghostly) now grow by the bulge too; a highlight
   that shows inside out (out taken the wrong way); a highlight hidden behind its wall anyway.
 
-## Fog of war (fog_smoothing) [written; not built or tested]
+## Fog of war (fog_smoothing) [draws in game on Vulkan, 2026-12-23, its positions check out]
 - What the game draws [verified in the assembly unless marked]: a tile the player has not seen is drawn as terrain 27
   (0x1B, Fog Of War; its record in Terrain.kwd names the Rock meshes, ROCK WALL and ROCK TOP), so unseen ground looks
   like solid rock. The tile drawer's 0x43C310 makes one tile's meshes; its list maker 0x43E320 asks the world's
@@ -483,8 +690,10 @@ real work tells what the game calls. In plain terms:
   Batches with flag 0x200 (gathered and drawn later from another buffer) are left alone. It also keeps how each tile was
   last drawn (fog, open, solid, lid) in a 256 by 256 grid.
 - Zoomed out, the grid is coarser (2026-11-30): model_smoothing's pieces plus one while a tile is at least 100 pixels
-  wide at 1080 lines, one fewer from 70, 2 from 40, and below 40 (2026-12-01) 1: no new points, only the corners moved
-  by the banks and lumps. The same for every draw of a frame (shared edges still match).
+  wide at 1080 lines, 2 from 40 (2026-12-21; one fewer than full from 70 before), and below 40 (2026-12-01) 1: no new
+  points, only the corners moved by the banks and lumps. The same for every draw of a frame (shared edges still match).
+- A block's point is reshaped once a draw (2026-12-21) [written; not built or tested]: neighbouring triangles share most
+  of theirs, found again by their exact position, so the result is the same.
 - Shaping (RendererShaping/, FogShaping.*; in the renderer process when it draws): each fog triangle goes back into the world with the engine's camera (as the
   ray tracer reads it), is cut into a grid (model_smoothing's pieces plus one an edge: low 3, medium 4, high 5) and
   each point is moved by where it is in the world alone, so pieces in different draws meet exactly:

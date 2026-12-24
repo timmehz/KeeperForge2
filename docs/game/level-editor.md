@@ -60,7 +60,11 @@ see level-files.md. A map with a copy in `KeeperForge2\maps` opens from there.
 - The Creatures tab is in the user's order: the 16 keeper creatures on the first row (Imp to Maiden Of The Nest), the 16
   heroes on the second (Dwarf to Prince Balder), then anything else (Jack, types added in the editor) from the third. An item
   can start a new row of the grid (`EditorPanel::Item::startsRow`); even at 4:3 a row holds 17. Written, not tested.
-- Rooms and Terrain choose what to paint. Workshop (traps then doors) and Creatures show their icons and can be chosen, but
+- The Workshop tab is in the user's order (2026-12-05): doors on the first row (Wooden Door, Barricade, Braced Door, Steel Door,
+  Magic Door, Secret Door), traps from the second (Sentry, Guard Post, Fear, Alarm, Gas, Spike, Trigger, Boulder, Freeze, Lightning,
+  Fireburst, Jack In The Box), by their names in Doors.kwd and Traps.kwd. The heroes' doors and traps, and any a mod adds, follow
+  their row's own; "Objects and action points" stays last. Tested in game.
+- Rooms and Terrain choose what to paint. Workshop and Creatures show their icons and can be chosen, but
   nothing is placed yet (stage 4).
 - The owner: left click on the top bar's heart steps keeper 1, 2, 3, 4, heroes, neutral, and round; right click goes back.
   `,` and `.` do the same. The click is taken in the mouse handler, ahead of the heart's own right click (0x416680).
@@ -226,9 +230,10 @@ Editor sessions only; a normal game keeps the hand. If any of the four hooks bel
 - After Save as the game's level name is the new one, so a test or a restart loads it. [unverified] Whether the skirmish list shows a new
   level without restarting the game, and whether it needs more than the file name in the description.
 - Thumbnail: Data\editor\maps\Thumbnails\<name>144.bmp, as the game reads them ("Maps\Thumbnails\%s144" at 0x53F7F0, from the level's wide
-  name). Made from the map's tiles, 144x144, 24 bit, the whole map in its shape on black: rock, gold, water and the rest in fixed colors,
-  owned tiles in the owner's color (red, blue, green, yellow, white for heroes). Only for the editor's own levels. [unverified: the game's
-  size and depth, as those files are not opened here]
+  name). Made from the map's tiles, 128x128, 24 bit, the whole map in its shape on black: rock, gold, water and the rest in fixed colors,
+  owned tiles in the owner's color (red, blue, green, yellow, white for heroes). Only for the editor's own levels. The game's own are
+  128x128 at 24 bits, despite the 144 in the name [verified 2026-12-19: every stock thumbnail is 49206 bytes, 54 of headers and
+  128 * 128 * 3; only the file sizes were read]. Ours were 144x144 until then; now 128x128 like them (not tested).
 - Test: saves, leaves the session (Windows' pointer off, the hand back, the game's panels back) and calls action 0x66's handler 0x513870
   (thiscall world, action; ret 4) from after a world tick. It loads the level again from the level name as a restart does [verified in code:
   it formats `%sMaps\%s.kwd` from 0x75AD57]. With the session off, the level plays with the skirmish's rules. The palette shows only "Back to

@@ -11,14 +11,14 @@ namespace KeeperForge2 {
 		MercenaryPortalOff,
 		// "keeper-dwarf-workers: on": keepers' workers are Dwarfs (Create Dwarf and the rest)
 		KeeperDwarfWorkers,
-		// "mercenary-portal-stone-knights: off"
-		StoneKnightsOff,
-		// "mercenary-portal-royals: off"
-		RoyalsOff,
 		// "create-imp-price-rises: off": Create Imp (and Create Dwarf) always costs its base price
 		CreateImpFlatPrice,
 		// "melee-bonus-damage: off": no extra melee damage by the angle of the hit (Flame's disable_bonus_damage)
 		NoMeleeBonusDamage,
+		// "slow-creatures-faster: on": creature types slower than most get half the difference added (CreatureBalance)
+		SlowCreaturesFaster,
+		// "ranged-level-damage: on": creatures' shots do more damage at higher levels, as melee does (CreatureBalance)
+		RangedLevelDamage,
 	};
 	class SessionOptions {
 		public:
@@ -34,6 +34,8 @@ namespace KeeperForge2 {
 			// The same moment, with the world being set up (world setup, 0x50C800, also runs when a saved game is loaded:
 			// the world's flags at + 0x7239 then have 0x80).
 			static void OnWorldSetup(void (*callback)(void* world));
+			// Right after the game's own world setup has run (the map, players and starting view are set up).
+			static void OnWorldReady(void (*callback)(void* world));
 			// For other session values kept in the lobby's creature list: called when this machine's values are written
 			// into the list, and when the list holds the values the game will use.
 			static void OnLobbyWrite(void (*callback)(std::uint8_t* frontEnd));

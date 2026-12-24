@@ -1,4 +1,5 @@
 #include "GameFixes.h"
+#include "ComputerKeepers.h"
 #include "Config.h"
 #include "GameAddresses.h"
 #include "HookManager.h"
@@ -8,11 +9,13 @@
 #include "RoomRegistry.h"
 #include "SessionOptions.h"
 #include <algorithm>
+#include <format>
 #include <charconv>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <iterator>
@@ -38,6 +41,28 @@ namespace KeeperForge2 {
 		}
 		void Report(const char* fix, bool installed) {
 			if (!installed) Logger::Warning(std::string("Game fixes: ") + fix + ": unexpected game code, not fixed.");
+		}
+
+		// ---- For the log (debug): the fixes still to be tested in game each say once when they first act, so a test run's
+		// log shows them working. Nothing they do changes. The assembly stubs call GameFixActed with one of these.
+		enum FixAct : int { ActBackstab, ActLeavingNoRoom, ActHeroWorker, ActTrainingCap, ActLeavingRoom, ActCount };
+		bool actLogged[ActCount] = {};
+		const char* const actText[ActCount] = {
+			"a melee hit's bonus damage was worked out from the target's facing (backstab)",
+			"a creature leaving the dungeon with no room underfoot walked on (it crashed before)",
+			"a worker whose owner has no task list was sent off as a neutral one is (hero Imps and Dwarfs crashed)",
+			"a computer player kept a creature at or above the training cap out of the Training Room",
+			"a creature leaving the dungeon passed the checked room lookup with a room under it (its Portal) and left",
+		};
+		extern "C" void __cdecl GameFixActed(int act) {
+			if (act < 0 || act >= ActCount || actLogged[act]) return;
+			actLogged[act] = true;
+			Logger::Debug(std::string("Game fixes: ") + actText[act] + " (first time).");
+		}
+		void LogOnce(bool& logged, const std::string& text) {
+			if (logged) return;
+			logged = true;
+			Logger::Debug("Game fixes: " + text + " (first time).");
 		}
 
 		// ---- Spare bytes after every block of the game's allocator (0x5B75F0, the C runtime's malloc). The pixel
@@ -270,11 +295,193 @@ namespace KeeperForge2 {
 		}
 		__declspec(naked) void BackstabAngleStub() {
 			__asm {
+				pushfd
+				pushad
+				push ActBackstab
+				call GameFixActed
+				add esp, 4
+				popad
+				popfd
 				add esp, 8
 				// The target's facing (creature + 0xF4).
 				sub ax, word ptr [esi + 0xF4]
+				// The game folds an angle above 0x3FF as 0x7FE less it, so 0x7FF, one step from facing the attacker, came out
+				// as 0xFFFF and got the most bonus. It is the mirror of 1. (Found looking into Quuz's fix of another edge in Flame.)
+				and eax, 0x7FF
+				cmp eax, 0x7FF
+				jne done
+				mov eax, 1
+			done:
 				jmp dword ptr [backstabResume]
 			}
+		}
+
+		// ---- A creature that is not a worker with a spell that has no shot (the Imp's Teleport given to another creature) crashed
+		// when it chose its spell: the shot's data was read with no check. Such a spell is now passed over there, as a spell of
+		// another shot process is.
+		std::uintptr_t spellShotResume = 0;
+		std::uintptr_t spellNext = 0;
+		__declspec(naked) void CreatureSpellShotStub() {
+			__asm {
+				test eax, eax
+				jz next
+				cmp byte ptr [eax + 0x6A], 4
+				jne next
+				jmp dword ptr [spellShotResume]
+			next:
+				jmp dword ptr [spellNext]
+			}
+		}
+
+		// ---- Leaving the dungeon with no room underfoot: a creature leaving with its "must leave" flag (creature + 0x3E6 bit
+		// 0x4000) looked up the room under it and read the room with no check, so one standing anywhere but on a room crashed
+		// (Flame issue "CState_leavingDungeon_195_45A000+59"). With no room it now carries on walking, as it does when it is not
+		// at the Portal yet.
+		std::uintptr_t tileRoomThing = 0;
+		std::uintptr_t leavingRoomResume = 0;
+		std::uintptr_t leavingNotThere = 0;
+		__declspec(naked) void LeavingRoomStub() {
+			__asm {
+				mov ecx, edi
+				call dword ptr [tileRoomThing]
+				test eax, eax
+				jz noRoom
+				pushfd
+				pushad
+				push ActLeavingRoom
+				call GameFixActed
+				add esp, 4
+				popad
+				popfd
+				jmp dword ptr [leavingRoomResume]
+			noRoom:
+				pushfd
+				pushad
+				push ActLeavingNoRoom
+				call GameFixActed
+				add esp, 4
+				popad
+				popfd
+				jmp dword ptr [leavingNotThere]
+			}
+		}
+
+		// ---- A worker whose owner has no task list: the Good player has none, and a worker's idle state only sent the neutral
+		// player's workers away from the work search, which reads the owner's list with no check. A hero worker in that state
+		// crashed (Flame issue "MyTaskStack_508200+10", in multiplayer). Any worker whose owner has no list now does what a
+		// neutral one does. Owners with a list (every keeper, and a Good player you play as) are unchanged.
+		std::uintptr_t impIdleOwnerResume = 0;
+		std::uintptr_t impIdleNoWork = 0;
+		__declspec(naked) void ImpIdleOwnerStub() {
+			__asm {
+				mov eax, dword ptr [esi + 8]
+				mov edx, dword ptr [eax + 0x2A]
+				test edx, edx
+				jz noList
+				cmp dword ptr [edx + 0x1105], 0
+				jz noList
+				mov cx, word ptr [eax + 0x28]
+				jmp dword ptr [impIdleOwnerResume]
+			noList:
+				pushfd
+				pushad
+				push ActHeroWorker
+				call GameFixActed
+				add esp, 4
+				popad
+				popfd
+				jmp dword ptr [impIdleNoWork]
+			}
+		}
+
+		// ---- Guards where a broken thing crashed and the cause is not known (Flame issues "CCreature_4D0E60+42",
+		// "CRoom_sub_4E7CD0+C", "CEffectElement_sub_446C70+2F5"): the game now passes over it and says so once in the log, so a
+		// report shows what was wrong instead of a crash.
+		using PathRulesFn = std::int32_t(__stdcall*)(std::uintptr_t creature, void* place, std::uint32_t flags);
+		PathRulesFn originalPathRules = nullptr;
+		bool ownerlessLogged = false;
+		std::int32_t __stdcall PathRulesDetour(std::uintptr_t creature, void* place, std::uint32_t flags) {
+			if (creature != 0 && Memory::Read<std::uintptr_t>(creature + Game::Offset::CreaturePlayer) != 0) return originalPathRules(creature, place, flags);
+			if (!ownerlessLogged) {
+				ownerlessLogged = true;
+				Logger::Warning("Game fixes: a path search was asked for a creature with no owner; it was turned down.");
+			}
+			return 0;
+		}
+		using RoomTurnFn = std::int32_t(__fastcall*)(std::uintptr_t room);
+		RoomTurnFn originalRoomTurn = nullptr;
+		bool typelessLogged = false;
+		std::int32_t __fastcall RoomTurnDetour(std::uintptr_t room) {
+			if (Memory::Read<std::uintptr_t>(room + Game::Offset::RoomData) != 0) return originalRoomTurn(room);
+			if (!typelessLogged) {
+				typelessLogged = true;
+				Logger::Warning("Game fixes: a room with no type data skipped its turn (room type "
+					+ std::to_string(Memory::Read<std::uint8_t>(room + 0x18)) + ").");
+			}
+			return 0;
+		}
+		// An engine thing (an effect, an object's or a creature's model) placed off the map: its tile list lookup gave null and
+		// the move wrote through it. The place is now kept inside the map's last tiles.
+		using EngineMoveFn = std::uintptr_t(__fastcall*)(std::uintptr_t thing, void* unused, const std::int32_t* position);
+		EngineMoveFn originalEngineMove = nullptr;
+		bool offMapLogged = false;
+		std::uintptr_t __fastcall EngineMoveDetour(std::uintptr_t thing, void* unused, const std::int32_t* position) {
+			const auto engine = Memory::Read<std::uintptr_t>(Game::Resolve(Game::Address::EngineWorld));
+			if (position == nullptr || engine == 0) return originalEngineMove(thing, unused, position);
+			const auto lists = engine + Game::Offset::EngineTileLists;
+			const auto width = Memory::Read<std::uint32_t>(lists + Game::Offset::EngineTileListsWidth);
+			const auto height = Memory::Read<std::uint32_t>(lists + Game::Offset::EngineTileListsHeight);
+			const auto x = static_cast<std::uint32_t>(position[0] >> 12);
+			const auto y = static_cast<std::uint32_t>(position[1] >> 12);
+			if (x < width && y < height) return originalEngineMove(thing, unused, position);
+			if (!offMapLogged) {
+				offMapLogged = true;
+				Logger::Warning("Game fixes: an engine thing was placed off the map (tile " + std::to_string(static_cast<std::int32_t>(x)) + ", "
+					+ std::to_string(static_cast<std::int32_t>(y)) + ", map " + std::to_string(width) + " x " + std::to_string(height)
+					+ "); it was kept on the map's edge.");
+			}
+			if (width == 0 || height == 0) return 0;
+			const auto clamp = [](std::int32_t value, std::uint32_t tiles) {
+				return std::clamp<std::int32_t>(value, 0, static_cast<std::int32_t>(tiles) * 4096 - 1);
+			};
+			const std::int32_t inside[3] = { clamp(position[0], width), clamp(position[1], height), position[2] };
+			return originalEngineMove(thing, unused, inside);
+		}
+
+		// ---- Always seen terrain (Flame issue "Editor - Always Revealed flag doesn't work in 1.7"): the game marks tiles of a
+		// terrain with this flag seen only in skirmish and multiplayer games with fog of war, so in campaign levels (custom ones
+		// too) and My Pet Dungeon the flag did nothing. After every world setup such tiles are now marked seen, as the game does
+		// for skirmish (the map's border rows stay as the game leaves them). Only what this machine shows changes.
+		using TerrainDataFn = const std::uint8_t*(__fastcall*)(std::uintptr_t world, void* unused, std::uint32_t terrain);
+		void MarkAlwaysSeen(void* worldPointer) {
+			const auto world = reinterpret_cast<std::uintptr_t>(worldPointer);
+			if (world == 0) return;
+			const auto map = world + Game::Offset::WorldMap;
+			const auto width = Memory::Read<std::uint32_t>(map + Game::Offset::MapWidth);
+			const auto height = Memory::Read<std::uint32_t>(map + Game::Offset::MapHeight);
+			const auto tiles = Memory::Read<std::uintptr_t>(map + Game::Offset::MapTileArray);
+			if (tiles == 0 || width < 3 || height < 3) return;
+			const auto terrainData = reinterpret_cast<TerrainDataFn>(Memory::Read<std::uintptr_t>(Memory::Read<std::uintptr_t>(world) + Game::Offset::WorldTerrainData));
+			std::int16_t alwaysSeen[256];
+			std::fill(std::begin(alwaysSeen), std::end(alwaysSeen), static_cast<std::int16_t>(-1));
+			std::size_t marked = 0;
+			for (std::uint32_t y = 1; y + 1 < height; ++y) {
+				for (std::uint32_t x = 1; x + 1 < width; ++x) {
+					const auto tile = tiles + (static_cast<std::uintptr_t>(y) * width + x) * 16;
+					const auto terrain = Memory::Read<std::uint8_t>(tile + Game::Offset::TileTerrain);
+					if (alwaysSeen[terrain] < 0) {
+						const auto* data = terrainData(world, nullptr, terrain);
+						alwaysSeen[terrain] = data != nullptr && (Memory::Read<std::uint32_t>(reinterpret_cast<std::uintptr_t>(data) + Game::Offset::TerrainFlags)
+							& Game::TerrainAlwaysSeenFlag) != 0 ? 1 : 0;
+					}
+					if (alwaysSeen[terrain] == 0) continue;
+					auto* seen = reinterpret_cast<std::uint8_t*>(tile + Game::Offset::TileSeen);
+					if ((*seen & Game::Offset::TileSeenBit) != 0) continue;
+					*seen = static_cast<std::uint8_t>(*seen | Game::Offset::TileSeenBit);
+					++marked;
+				}
+			}
+			if (marked != 0) Logger::Debug("Game fixes: " + std::to_string(marked) + " tiles of always seen terrain marked seen.");
 		}
 
 		// ---- Wooden Bridge burning: every change to a room attaches each of its tiles again, and attaching set the tile's
@@ -878,8 +1085,248 @@ namespace KeeperForge2 {
 		void __cdecl DropPenaltySet(const std::uint8_t* creature, const std::uint8_t* keeper) {
 			const std::int32_t penalty = (std::max)(KeeperCreatures(keeper) - 1, 0);
 			if (penalty > 0) dropPenalties[CreatureTag(creature)] = penalty;
+			static bool logged = false;
+			LogOnce(logged, "a computer player's pick for a threat response was a creature it could not drop; it is passed over for "
+				+ std::to_string(penalty) + " picks");
 		}
-		void ClearDropPenalties() { dropPenalties.clear(); }
+		std::uintptr_t threatPullNext = 0;
+		std::uintptr_t threatPullPicked = 0;
+		std::uintptr_t threatPullOwned = 0;
+		std::uintptr_t threatPullNotOwned = 0;
+		// ---- Computer player frozen by one response (Flame issue 99). A response slot that never ends stops every other
+		// job of the computer (Call to Arms, building, digging, attacks). The pull back half had the same pick as above
+		// (now with the same penalty); as a last guard, a slot that makes no progress for ResponseStuckTicks of the
+		// computer's ticks is closed. Counted from game state only, so every machine closes it on the same tick.
+		constexpr std::uint32_t ResponseStuckTicks = 2400;
+		struct ResponseWatch {
+			std::uint32_t flags = 0; // the slot index and count bits (0x3FC000) when last seen
+			std::int16_t threat = 0;
+			std::uint32_t ticks = 0;
+		};
+		std::unordered_map<std::uintptr_t, ResponseWatch> responseWatches;
+		using ComputerTickFn = std::uint32_t(__fastcall*)(std::uint8_t* computer);
+		ComputerTickFn originalComputerTick = nullptr;
+
+		// ---- Computer player heals its prisoners (Flame issue 95). The computer tortured its prisoners to death: it never
+		// cast Heal on them, so torture never converted anyone. Every few seconds of game time, a computer keeper that
+		// has Heal casts it on the most hurt creature in its Torture Chambers below a quarter of its health, by the creature's
+		// tag as the computer casts its creature spells (ComputerKeepers::CastHeal). The cast itself checks the target and
+		// takes the mana (and refuses without enough). Game state only, so every machine casts alike.
+		constexpr std::uint32_t HealSpell = 10;
+		constexpr std::uint32_t SpellAvailable = 3;
+		constexpr std::uint8_t TortureChamber = 12;
+		constexpr std::uint32_t PrisonerHealSeconds = 4;
+		using SpellStateFn = std::int32_t(__fastcall*)(std::uint8_t* player, void* unused, std::uint32_t spell);
+		std::int32_t CreatureMostHealth(const std::uint8_t* creature) {
+			const auto* type = *reinterpret_cast<const std::uint8_t* const*>(creature + 0x370);
+			if (type == nullptr) return 0;
+			const std::int32_t base = *reinterpret_cast<const std::uint16_t*>(type + 0x692);
+			const std::uint8_t level = creature[0x403];
+			if (level <= 1) return base;
+			const auto* settings = *reinterpret_cast<const std::uint8_t* const*>(Game::Resolve(Game::Address::GlobalSettingsPointer));
+			if (settings == nullptr) return base;
+			return *reinterpret_cast<const std::int16_t*>(settings + 0xE1 + level * 2) * base / 100;
+		}
+		// ---- Computer player attacks only once (Flame issue 100). For each enemy (by player number n) the computer has a
+		// count of new breaches it may dig (+ 0xDF + n * 0x41, a byte, set at start from + 0x4B6 >> 11 & 0xF) and up
+		// to 8 breach places it dug before (+ 0x9F + n * 0x41, 8 bytes each). The attack planner (0x4FAEF0) digs a new
+		// breach while the count lasts (one less each time), then reuses the saved places, clearing each as it is used;
+		// with both gone it never attacks that enemy again. When neither is left, and the computer is neither waiting
+		// after an attack (+ 0x4F3) nor holding a Call to Arms (flags & 0x80), the count is given back.
+		void RefillBreaches(std::uint8_t* computer) {
+			if (*reinterpret_cast<const std::uint32_t*>(computer + 0x4F3) != 0) return;
+			if ((*reinterpret_cast<const std::uint32_t*>(computer) & 0x80) != 0) return;
+			const auto count = static_cast<std::uint8_t>(*reinterpret_cast<const std::uint32_t*>(computer + 0x4B6) >> 11 & 0xF);
+			if (count == 0) return;
+			for (int enemy = 0; enemy < 16; ++enemy) {
+				std::uint8_t* slot = computer + enemy * 0x41;
+				if (slot[0xDF] != 0) continue;
+				bool saved = false;
+				for (int place = 0; place < 8 && !saved; ++place) saved = *reinterpret_cast<const std::uint16_t*>(slot + 0x9F + place * 8) != 0;
+				if (saved) continue;
+				slot[0xDF] = count;
+			}
+		}
+
+		// ---- Computer player defends its heart (Flame issue 102; new behavior). The computer only answered threats its
+		// events report (0x4F9B90, 0x4FA000), so enemies at its Dungeon Heart could go unanswered while it was busy. Now
+		// ComputerKeepers (docs/game/computer-keepers.md) watches the tiles within reach of the heart, places the Call to
+		// Arms there and drops its fighters while enemies are in them. Kept here: the room type, which the rest uses.
+		constexpr std::uint8_t DungeonHeartRoom = 5;
+
+		// The computer's own tick count (+ 4 counts ticks too, but the tick resets it), so it works whatever the tick's rate.
+		std::unordered_map<std::uintptr_t, std::uint32_t> healTicks;
+		void HealPrisoners(std::uint8_t* computer) {
+			const std::uint32_t perSecond = *reinterpret_cast<const std::uint32_t*>(Game::Resolve(Game::Address::TurnsPerSecond));
+			if (perSecond == 0) return;
+			if (++healTicks[reinterpret_cast<std::uintptr_t>(computer)] % (perSecond * PrisonerHealSeconds) != 0) return;
+			auto* keeper = *reinterpret_cast<std::uint8_t**>(computer + 0xE);
+			if (keeper == nullptr) return;
+			const std::int32_t healState = reinterpret_cast<SpellStateFn>(Game::Resolve(Game::Address::PlayerSpellState))(keeper, nullptr, HealSpell);
+			if (healState != static_cast<std::int32_t>(SpellAvailable)) {
+				static bool logged = false;
+				LogOnce(logged, "a computer player cannot heal its prisoners: its Heal spell's state is " + std::to_string(healState) + ", not "
+					+ std::to_string(SpellAvailable));
+				return;
+			}
+			auto* const* things = reinterpret_cast<std::uint8_t* const*>(Game::Resolve(Game::Address::ThingTable));
+			std::uint8_t* worst = nullptr;
+			std::int64_t worstShare = 0;
+			int rooms = 0;
+			for (std::uint16_t roomTag = *reinterpret_cast<const std::uint16_t*>(keeper + Game::Offset::PlayerFirstRoom); roomTag != 0 && rooms < 4096; ++rooms) {
+				const auto* room = things[roomTag];
+				if (room == nullptr) break;
+				if (room[Game::Offset::RoomType] == TortureChamber) {
+					int count = 0;
+					for (std::uint16_t tag = *reinterpret_cast<const std::uint16_t*>(room + 0xA); tag != 0 && count < 256; ++count) {
+						auto* creature = things[tag];
+						if (creature == nullptr) break;
+						const std::int32_t most = CreatureMostHealth(creature);
+						const std::int32_t health = *reinterpret_cast<const std::int32_t*>(creature + 0x40);
+						// Health / most, compared without division: below a quarter, and the lowest share first.
+						if (most > 0 && health > 0 && health * 4 < most) {
+							const std::int64_t share = static_cast<std::int64_t>(health) * 1000000 / most;
+							if (worst == nullptr || share < worstShare) {
+								worst = creature;
+								worstShare = share;
+							}
+						}
+						tag = *reinterpret_cast<const std::uint16_t*>(creature + 0x238);
+					}
+				}
+				roomTag = *reinterpret_cast<const std::uint16_t*>(room + Game::Offset::RoomNextOwned);
+			}
+			if (worst == nullptr) return;
+			// Heal is a spell cast on a creature: the computer's own creature spells (0x50361D) and the player's action
+			// (0x513340) ask 0x4BBA40 and cast with 0x4BBF90 by the creature's tag. The cast at a place (CastKeeperSpell)
+			// this used before was refused every time in tests (2026-12-16).
+			std::uint32_t turnsLeft = 0;
+			const auto result = ComputerKeepers::CastHeal(keeper, worst, &turnsLeft);
+			// For the log, once each: the first wait for Heal's recharge (not a refusal: the next try is 4 seconds later), the
+			// first refusal with its reason (too little mana, or the game's own target rules in 0x4BBA40 / 0x4BBF90) and the
+			// first cast that worked.
+			using Heal = ComputerKeepers::HealResult;
+			static bool rechargeLogged = false;
+			static bool manaLogged = false;
+			static bool refusedLogged = false;
+			static bool castLogged = false;
+			const std::string mana = std::to_string(*reinterpret_cast<const std::int32_t*>(keeper + 0x82));
+			if (result == Heal::Cast) LogOnce(castLogged, "a computer player healed a prisoner in its Torture Chamber");
+			else if (result == Heal::Recharging) LogOnce(rechargeLogged, "a computer player waits for Heal to recharge before healing a prisoner ("
+				+ std::to_string(turnsLeft) + " game turns left)");
+			else if (result == Heal::TooLittleMana) LogOnce(manaLogged, "a computer player has too little mana to Heal a prisoner (mana " + mana + ")");
+			else if (result == Heal::Refused) LogOnce(refusedLogged, "a computer player tried to Heal a prisoner in its Torture Chamber; the game's target "
+				"rules refused it (mana " + mana + ", Heal ready; creature type " + std::to_string(worst[Game::Offset::CreatureType]) + ")");
+		}
+
+		// ---- Captured rooms sold for gold (Flame issue 97). A capturable room tile (room data + 0x17B & 0x10) that changes
+		// owner is taken from the old owner's room (0x4C5DB0, no refund) and added to the new owner's (0x4C5C30, calls at
+		// 0x452D38 and 0x5195D7); the computer never sells anything. Those calls now come here, which notes the tile for
+		// its new owner (oldest first), and a computer keeper with less than SellBelowGold gold (player + 0x7E) sells one
+		// noted tile a second the way the Sell action does (0x512890: world rooms' before and after around the player's
+		// removal with a refund). A tile no longer the keeper's is refused by the removal (world + 0x384) and the next is
+		// tried. Portals, Dungeon Hearts and Hero Portals are never noted. The notes are not saved with the game.
+		constexpr std::int32_t SellBelowGold = 1000;
+		constexpr std::uint8_t PortalRoom = 3;
+		constexpr std::uint8_t HeroPortalRoom = 25;
+		std::unordered_map<std::uint8_t, std::vector<std::uint32_t>> capturedTiles;
+		std::unordered_map<std::uintptr_t, std::uint32_t> sellTicks;
+		using AddRoomTileFn = std::int32_t(__fastcall*)(std::uint8_t* player, void* unused, std::int32_t x, std::int32_t y, std::uint32_t type,
+			std::uint32_t turn, std::uint32_t a5, std::uint32_t a6, std::uint32_t a7);
+		using RemoveRoomTileFn = std::int32_t(__fastcall*)(std::uint8_t* player, void* unused, std::int32_t x, std::int32_t y, std::int32_t refund);
+		using RoomsAroundFn = void(__fastcall*)(std::uint8_t* rooms, void* unused, std::int32_t x0, std::int32_t y0, std::int32_t x1, std::int32_t y1);
+		std::int32_t __fastcall CapturedRoomTile(std::uint8_t* player, void* unused, std::int32_t x, std::int32_t y, std::uint32_t type,
+			std::uint32_t turn, std::uint32_t a5, std::uint32_t a6, std::uint32_t a7) {
+			const std::int32_t result = reinterpret_cast<AddRoomTileFn>(Game::Resolve(Game::Address::PlayerAddRoomTile))(player, unused, x, y, type, turn, a5, a6, a7);
+			if (player != nullptr && type != PortalRoom && type != DungeonHeartRoom && type != HeroPortalRoom && x >= 0 && y >= 0) {
+				auto& tiles = capturedTiles[player[0x10FC]];
+				const std::uint32_t packed = (static_cast<std::uint32_t>(x) << 16) | (static_cast<std::uint32_t>(y) & 0xFFFF);
+				if (std::find(tiles.begin(), tiles.end(), packed) == tiles.end()) tiles.push_back(packed);
+				static bool logged = false;
+				LogOnce(logged, "a room tile changed owner and was noted for selling (player " + std::to_string(player[0x10FC]) + ", room type "
+					+ std::to_string(type) + ")");
+			}
+			return result;
+		}
+		void SellCapturedRooms(std::uint8_t* computer, std::uint8_t* keeper) {
+			const std::uint32_t perSecond = *reinterpret_cast<const std::uint32_t*>(Game::Resolve(Game::Address::TurnsPerSecond));
+			if (perSecond == 0 || ++sellTicks[reinterpret_cast<std::uintptr_t>(computer)] % perSecond != 0) return;
+			const auto found = capturedTiles.find(keeper[0x10FC]);
+			if (found == capturedTiles.end() || found->second.empty()) return;
+			if (const std::int32_t gold = *reinterpret_cast<const std::int32_t*>(keeper + 0x7E); gold >= SellBelowGold) {
+				static bool logged = false;
+				LogOnce(logged, "a computer player has captured room tiles but " + std::to_string(gold) + " gold, so it keeps them");
+				return;
+			}
+			auto* world = *reinterpret_cast<std::uint8_t**>(Game::Resolve(Game::Address::WorldPointer));
+			if (world == nullptr) return;
+			auto* rooms = world + 0x9BE;
+			const auto before = reinterpret_cast<RoomsAroundFn>(Game::Resolve(Game::Address::RoomsBeforeRemoveTile));
+			const auto after = reinterpret_cast<RoomsAroundFn>(Game::Resolve(Game::Address::RoomsAfterRemoveTile));
+			const auto remove = reinterpret_cast<RemoveRoomTileFn>(Game::Resolve(Game::Address::PlayerRemoveRoomTile));
+			auto& tiles = found->second;
+			while (!tiles.empty()) {
+				const std::uint32_t packed = tiles.front();
+				tiles.erase(tiles.begin());
+				const auto x = static_cast<std::int32_t>(packed >> 16);
+				const auto y = static_cast<std::int32_t>(packed & 0xFFFF);
+				before(rooms, nullptr, x, y, x, y);
+				const std::int32_t sold = remove(keeper, nullptr, x, y, 1);
+				after(rooms, nullptr, x, y, x, y);
+				if (sold != 0) {
+					Logger::Debug("Game fixes: a computer player sold a captured room tile for gold.");
+					return;
+				}
+			}
+		}
+
+		std::uint32_t TickWithWatch(std::uint8_t* computer);
+		std::uint32_t __fastcall ComputerTickDetour(std::uint8_t* computer) {
+			// The tick does nothing for a keeper whose state (+ 0x19A) is 1 or 3; neither does this.
+			auto* keeper = *reinterpret_cast<std::uint8_t* const*>(computer + 0xE);
+			const bool running = keeper != nullptr && *reinterpret_cast<const std::int32_t*>(keeper + 0x19A) != 1
+				&& *reinterpret_cast<const std::int32_t*>(keeper + 0x19A) != 3;
+			if (running) {
+				HealPrisoners(computer);
+				RefillBreaches(computer);
+				ComputerKeepers::BeforeTick(computer, keeper);
+				SellCapturedRooms(computer, keeper);
+			}
+			const std::uint32_t result = TickWithWatch(computer);
+			if (running) ComputerKeepers::AfterTick(computer, keeper);
+			return result;
+		}
+		std::uint32_t TickWithWatch(std::uint8_t* computer) {
+			auto& flags = *reinterpret_cast<std::uint32_t*>(computer);
+			const std::uint32_t count = flags >> 18 & 0xF;
+			if (count == 0) {
+				responseWatches.erase(reinterpret_cast<std::uintptr_t>(computer));
+				return originalComputerTick(computer);
+			}
+			const std::uint32_t slot = flags >> 14 & 0xF;
+			auto* threat = slot < 3 ? reinterpret_cast<std::int16_t*>(computer + 0x5A + slot * 8) : nullptr;
+			auto& watch = responseWatches[reinterpret_cast<std::uintptr_t>(computer)];
+			const std::uint32_t seen = flags & 0x3FC000;
+			const std::int16_t threatNow = threat ? *threat : 0;
+			if (watch.ticks == 0 || watch.flags != seen || watch.threat != threatNow) {
+				watch = { seen, threatNow, 1 };
+			} else if (++watch.ticks > ResponseStuckTicks) {
+				// Closed as the game closes one: threat 0, the next slot, one fewer open.
+				if (threat) *threat = 0;
+				flags = (flags & ~0x3FC000u) | ((slot + 1) % 3) << 14 | (count - 1) << 18;
+				responseWatches.erase(reinterpret_cast<std::uintptr_t>(computer));
+				Logger::Debug("Game fixes: a computer player's threat response made no progress, closed.");
+			}
+			return originalComputerTick(computer);
+		}
+		void ClearDropPenalties() {
+			dropPenalties.clear();
+			responseWatches.clear();
+			healTicks.clear();
+			capturedTiles.clear();
+			ComputerKeepers::Clear();
+			sellTicks.clear();
+		}
 		// At 0x4FE504: EAX the creature's type data, EBX the creature, ESI the computer player.
 		__declspec(naked) void ThreatPickStub() {
 			__asm {
@@ -915,6 +1362,573 @@ namespace KeeperForge2 {
 				add esp, 8
 				popad
 				jmp dword ptr [threatPickNotOwned]
+			}
+		}
+		// At 0x4FE1B4 (pulling back): EDI the creature, ESI the computer player.
+		__declspec(naked) void ThreatPullStub() {
+			__asm {
+				cmp dword ptr [edi + 0x25E], 0x4C
+				je skip_creature
+				pushad
+				mov ecx, dword ptr [esi + 0xE]
+				push ecx
+				push edi
+				call DropPenaltySkip
+				add esp, 8
+				mov dword ptr [dropPenaltySkip], eax
+				popad
+				cmp dword ptr [dropPenaltySkip], 0
+				jne skip_creature
+				jmp dword ptr [threatPullPicked]
+			skip_creature:
+				jmp dword ptr [threatPullNext]
+			}
+		}
+		// At 0x4FE1F1: EAX whether the creature (EDI) is the keeper's.
+		__declspec(naked) void ThreatPullOwnedStub() {
+			__asm {
+				test eax, eax
+				jz not_owned
+				jmp dword ptr [threatPullOwned]
+			not_owned:
+				pushad
+				mov ecx, dword ptr [esi + 0xE]
+				push ecx
+				push edi
+				call DropPenaltySet
+				add esp, 8
+				popad
+				jmp dword ptr [threatPullNotOwned]
+			}
+		}
+
+		// ---- Possession's own mana (Flame issue 87). The mana spent each second while possessing counted only the
+		// creature's own cost, never the Possession spell's (its mana per second in KeeperSpells, spell data + 0x5C).
+		constexpr std::uint32_t PossessionSpell = 2;
+		using ManaDrainFn = std::int32_t(__fastcall*)(std::uint8_t* player);
+		ManaDrainFn originalManaDrain = nullptr;
+		using SpellDataFn = std::uint8_t*(__fastcall*)(void* world, void* unused, std::uint32_t spell);
+		std::int32_t __fastcall ManaDrainDetour(std::uint8_t* player) {
+			std::int32_t drain = originalManaDrain(player);
+			// The game's own test for a possessed creature: a tag in use, the creature not in the hand (+ 0x12), and
+			// possession's mana switched on for the level (flags byte bit 0).
+			const std::uint16_t tag = *reinterpret_cast<const std::uint16_t*>(player + Game::Offset::PlayerPossessed);
+			if (tag == 0 || reinterpret_cast<const std::uint8_t*>(Game::Resolve(Game::Address::ThingInUse))[tag] == 0) return drain;
+			const auto* creature = reinterpret_cast<std::uint8_t* const*>(Game::Resolve(Game::Address::ThingTable))[tag];
+			if (creature == nullptr || *reinterpret_cast<const std::int32_t*>(creature + 0x12) != 0) return drain;
+			if ((*reinterpret_cast<const std::uint8_t*>(Game::Resolve(Game::Address::LevelEndingFlags)) & 1) == 0) return drain;
+			auto* world = *reinterpret_cast<std::uint8_t**>(Game::Resolve(Game::Address::WorldPointer));
+			if (world == nullptr) return drain;
+			const auto* vtable = *reinterpret_cast<const std::uintptr_t* const*>(world);
+			const auto* spell = reinterpret_cast<SpellDataFn>(vtable[Game::Offset::WorldGetSpellData / sizeof(std::uintptr_t)])(world, nullptr, PossessionSpell);
+			if (spell != nullptr) {
+				const std::uint16_t own = *reinterpret_cast<const std::uint16_t*>(spell + 0x5C);
+				static bool logged = false;
+				LogOnce(logged, "possessing took Possession's own mana too (" + std::to_string(own) + " on top of the creature's " + std::to_string(drain) + ")");
+				drain += own;
+			}
+			return drain;
+		}
+
+		// ---- Computer player training (Flame issue 101). Creatures it cannot send to the Combat Pit went to the Training
+		// Room at any level, though no creature trains at or above the room's cap; they stood there doing nothing.
+		std::uintptr_t trainToPit = 0;
+		std::uintptr_t trainToRoom = 0;
+		std::uintptr_t trainNext = 0;
+		std::uintptr_t trainingLevelCap = 0;
+		// At 0x4FF709, the flags of "cmp eax (level), edx (the computer's pit level)": below it, the pit.
+		__declspec(naked) void ComputerTrainStub() {
+			__asm {
+				jb to_pit
+				push eax
+				mov eax, dword ptr [trainingLevelCap]
+				cmp bl, byte ptr [eax]
+				pop eax
+				jb to_room
+				pushfd
+				pushad
+				push ActTrainingCap
+				call GameFixActed
+				add esp, 4
+				popad
+				popfd
+				jmp dword ptr [trainNext]
+			to_room:
+				jmp dword ptr [trainToRoom]
+			to_pit:
+				jmp dword ptr [trainToPit]
+			}
+		}
+
+		// The other half of issue 101: a creature that complained of no work was dropped into the room of the first job
+		// it likes, a Library with nothing left to research or a Workshop with nothing ordered too. Such a room now counts
+		// as missing, so the next liked job is tried (as for a room the keeper does not have).
+		constexpr std::uint8_t LibraryRoom = 6;
+		constexpr std::uint8_t TrainingRoom = 7;
+		constexpr std::uint8_t WorkshopRoom = 10;
+		using FirstRoomFn = std::int32_t(__fastcall*)(std::uint8_t* player, void* unused, std::uint32_t type, void** room);
+		std::int32_t __stdcall ComputerWorkRoom(std::uint8_t* player, std::uint32_t type, void** room, const std::uint8_t* creature) {
+			const auto room_type = static_cast<std::uint8_t>(type);
+			const bool noWork = (room_type == LibraryRoom && *reinterpret_cast<const std::int32_t*>(player + 0x213) == 0)
+				|| (room_type == WorkshopRoom && player[0xA1C] == 0)
+				|| (room_type == TrainingRoom && creature != nullptr
+					&& creature[0x403] >= *reinterpret_cast<const std::uint8_t*>(Game::Resolve(Game::Address::TrainingLevelCap)));
+			if (noWork) {
+				static bool logged = false;
+				LogOnce(logged, "a computer player did not drop a creature into a room with no work for it (room type " + std::to_string(room_type) + ")");
+				return 0;
+			}
+			return reinterpret_cast<FirstRoomFn>(Game::Resolve(Game::Address::PlayerFirstRoomOfType))(player, nullptr, type, room);
+		}
+		// Called in place of 0x4C6460 at 0x4F9948: ECX the keeper, [esp + 4] the room type, [esp + 8] the room out, ESI the
+		// creature. Returns as the game's (ret 8).
+		__declspec(naked) void ComputerWorkRoomStub() {
+			__asm {
+				mov eax, dword ptr [esp + 8]
+				mov edx, dword ptr [esp + 4]
+				push esi
+				push eax
+				push edx
+				push ecx
+				call ComputerWorkRoom
+				ret 8
+			}
+		}
+
+		// ---- Computer player rebuilds rooms it lost (Flame issue 98). Its planner builds a room type again only when it has
+		// none of it; one left over tile of a room sold, claimed or broken was enough to stop that. A type whose rooms
+		// hold fewer than LostRoomTiles tiles in all now counts as none there.
+		constexpr std::uint32_t LostRoomTiles = 4;
+		std::int32_t __fastcall NextRoomHas(std::uint8_t* player, void* unused, std::uint32_t type, void** room) {
+			auto* const* things = reinterpret_cast<std::uint8_t* const*>(Game::Resolve(Game::Address::ThingTable));
+			std::uint32_t tiles = 0;
+			int rooms = 0;
+			for (std::uint16_t tag = *reinterpret_cast<const std::uint16_t*>(player + Game::Offset::PlayerFirstRoom); tag != 0 && rooms < 4096; ++rooms) {
+				const auto* r = things[tag];
+				if (r == nullptr) break;
+				if (r[Game::Offset::RoomType] == static_cast<std::uint8_t>(type)) tiles += *reinterpret_cast<const std::uint16_t*>(r + Game::Offset::RoomSize);
+				tag = *reinterpret_cast<const std::uint16_t*>(r + Game::Offset::RoomNextOwned);
+			}
+			// For the log: the first few checks, to see the planner asking (not yet seen acting in a test).
+			static int checksLogged = 0;
+			if (checksLogged < 12) {
+				++checksLogged;
+				Logger::Debug("Game fixes: a computer player's planner asked whether it has room type " + std::to_string(type & 0xFF) + " (" + std::to_string(tiles)
+					+ " tiles of it).");
+			}
+			if (tiles > 0 && tiles < LostRoomTiles) {
+				static bool logged = false;
+				LogOnce(logged, "a computer player counted a room type with only " + std::to_string(tiles) + " tiles left as lost, to build again (type "
+					+ std::to_string(type & 0xFF) + ")");
+				return 0;
+			}
+			return reinterpret_cast<FirstRoomFn>(Game::Resolve(Game::Address::PlayerFirstRoomOfType))(player, unused, type, room);
+		}
+
+		// The planner's first loop (available types, the call at 0x4F940C): while ComputerKeepers wants a Torture Chamber for
+		// prisoners kept for torture, every other type counts as had, so the Torture Chamber is the one chosen.
+		std::int32_t __fastcall NextRoomHasAvailable(std::uint8_t* player, void* unused, std::uint32_t type, void** room) {
+			if (ComputerKeepers::PassOverForTortureChamber(player, type)) return 1;
+			return NextRoomHas(player, unused, type, room);
+		}
+
+		// ---- Computer player digs to neutral rooms (Flame issue 96; new behavior). With nothing left to build, the
+		// computer digs to the nearest neutral Portal or Hero Portal; other neutral rooms it only took when one was the
+		// very type it meant to build next. Now, with no Portal to go for, the nearest other neutral room within its
+		// "neutral room range from heart" (+ 0x4E0, tiles; 0 leaves this off) is given to the planner as if it were one,
+		// and the planner's own tests (build area, range from its rooms) and dig follow. A room the planner has been
+		// sent to NeutralRoomTries times without taking it is left for NeutralRoomRestTurns game turns.
+		constexpr int NeutralRoomTries = 3;
+		constexpr std::uint32_t NeutralRoomRestTurns = 2400;
+		struct NeutralTarget {
+			std::uint16_t room = 0;
+			int tries = 0;
+			std::uint32_t restUntil = 0;
+		};
+		std::unordered_map<std::uintptr_t, std::vector<NeutralTarget>> neutralTargets;
+		using NearestRoomFn = std::int32_t(__fastcall*)(std::uint8_t* player, void* unused, std::uint32_t type, std::int32_t* position, std::uint8_t** room, std::int32_t flag);
+		bool NeutralRoomWanted(std::uint8_t type) {
+			// Rooms a keeper can claim and use: not its heart, Portals (handled already), bridges or hero gates.
+			return type >= 1 && type <= 16 && type != 3 && type != 5 && type != 8;
+		}
+		std::int32_t __stdcall NeutralRoomFind(std::uint8_t* neutral, std::uint32_t type, std::int32_t* position, std::uint8_t** room, std::int32_t flag, std::uint8_t* computer) {
+			const auto nearest = reinterpret_cast<NearestRoomFn>(Game::Resolve(Game::Address::NearestRoomOfType));
+			// For the log: the build planner's state when it changes (up to 12 times). Its "has it" check (NextRoomHas) runs
+			// only while bit 0x10 of the computer's flags is clear, and only for room types whose state is 3.
+			if (computer != nullptr) {
+				static int stateLogs = 0;
+				static std::string lastState;
+				auto* const player = *reinterpret_cast<std::uint8_t**>(computer + 0xE);
+				if (stateLogs < 12 && player != nullptr) {
+					using RoomStateFn = std::int32_t(__fastcall*)(std::uint8_t* player, void* unused, std::uint32_t type);
+					const auto roomState = reinterpret_cast<RoomStateFn>(Game::Resolve(Game::Address::PlayerRoomAvailability));
+					std::string states;
+					for (std::uint32_t t = 1; t <= 16; ++t) states += std::to_string(roomState(player, nullptr, t));
+					const std::string state = "player " + std::to_string(player[0x10FC]) + ": planner busy " + std::to_string((*reinterpret_cast<const std::uint32_t*>(computer) >> 4) & 1)
+						+ ", building type " + std::to_string(computer[0x99]) + ", room states 1-16 " + states
+						// Its behavior flags: bit 15 (0x8000) lets it answer a creature's "no work" complaint (0x4FA445, case 0x11).
+						+ ", behavior flags 0x" + std::format("{:08X}", *reinterpret_cast<const std::uint32_t*>(computer + 0x4B6));
+					if (state != lastState) {
+						lastState = state;
+						++stateLogs;
+						Logger::Debug("Game fixes: computer build planner, " + state + ".");
+					}
+				}
+			}
+			const std::int32_t found = nearest(neutral, nullptr, type, position, room, flag);
+			if (found != 0 || neutral == nullptr || computer == nullptr || position == nullptr || room == nullptr) return found;
+			const std::int32_t range = computer[0x4E0];
+			if (range == 0) {
+				static bool logged = false;
+				LogOnce(logged, "a computer player's neutral room range is 0, so it does not look for neutral rooms");
+				return found;
+			}
+			auto* world = *reinterpret_cast<void**>(Game::Resolve(Game::Address::WorldPointer));
+			if (world == nullptr) return found;
+			using TurnFn = std::uint32_t(__fastcall*)(void* world);
+			const std::uint32_t now = reinterpret_cast<TurnFn>(Game::Resolve(Game::Address::WorldGameTurn))(world);
+			auto& targets = neutralTargets[reinterpret_cast<std::uintptr_t>(computer)];
+			auto* const* things = reinterpret_cast<std::uint8_t* const*>(Game::Resolve(Game::Address::ThingTable));
+			std::uint8_t* best = nullptr;
+			std::int64_t bestDistance = 0;
+			int rooms = 0;
+			for (std::uint16_t tag = *reinterpret_cast<const std::uint16_t*>(neutral + Game::Offset::PlayerFirstRoom); tag != 0 && rooms < 4096; ++rooms) {
+				auto* r = things[tag];
+				if (r == nullptr) break;
+				if (NeutralRoomWanted(r[Game::Offset::RoomType])) {
+					bool resting = false;
+					for (const auto& target : targets) resting = resting || (target.room == tag && now < target.restUntil);
+					const std::int64_t dx = static_cast<std::int64_t>(r[0x2D]) - (position[0] >> 12);
+					const std::int64_t dy = static_cast<std::int64_t>(r[0x2E]) - (position[1] >> 12);
+					const std::int64_t distance = dx * dx + dy * dy;
+					if (!resting && distance <= static_cast<std::int64_t>(range) * range && (best == nullptr || distance < bestDistance)) {
+						best = r;
+						bestDistance = distance;
+					}
+				}
+				tag = *reinterpret_cast<const std::uint16_t*>(r + Game::Offset::RoomNextOwned);
+			}
+			if (best == nullptr) return 0;
+			const std::uint16_t bestTag = *reinterpret_cast<const std::uint16_t*>(best + 4);
+			NeutralTarget* entry = nullptr;
+			for (auto& target : targets) if (target.room == bestTag) entry = &target;
+			if (entry == nullptr) entry = &targets.emplace_back(NeutralTarget{ bestTag, 0, 0 });
+			if (++entry->tries > NeutralRoomTries) {
+				entry->tries = 0;
+				entry->restUntil = now + NeutralRoomRestTurns;
+				return 0;
+			}
+			*room = best;
+			static bool logged = false;
+			LogOnce(logged, "a computer player was given a neutral room to dig to (type " + std::to_string(best[Game::Offset::RoomType]) + ", range "
+				+ std::to_string(range) + " tiles)");
+			return 1;
+		}
+		// At 0x4FCC12, in place of "call 0x4C61C0": ECX the neutral player, its four stack arguments, ESI the computer.
+		__declspec(naked) void NeutralRoomStub() {
+			__asm {
+				push esi
+				push dword ptr [esp + 0x14]
+				push dword ptr [esp + 0x14]
+				push dword ptr [esp + 0x14]
+				push dword ptr [esp + 0x14]
+				push ecx
+				call NeutralRoomFind
+				ret 0x10
+			}
+		}
+
+		// ---- Imprison mark after a change of owner (Flame issue 84). A keeper's "fetch this body first" mark stayed on a
+		// creature that became its own (Turncoat, a hero joining), with its Imprison icon. Cleared for the new owner.
+		using SetOwnerFn = void(__fastcall*)(std::uint8_t* creature, void* unused, std::uint32_t ownerTag);
+		SetOwnerFn originalSetOwner = nullptr;
+		void __fastcall SetOwnerDetour(std::uint8_t* creature, void* unused, std::uint32_t ownerTag) {
+			originalSetOwner(creature, unused, ownerTag);
+			const std::uint16_t tag = static_cast<std::uint16_t>(ownerTag);
+			if (tag == 0 || reinterpret_cast<const std::uint8_t*>(Game::Resolve(Game::Address::ThingInUse))[tag] == 0) return;
+			const auto* owner = reinterpret_cast<std::uint8_t* const*>(Game::Resolve(Game::Address::ThingTable))[tag];
+			if (owner == nullptr) return;
+			const std::uint8_t number = owner[0x10FC];
+			if (number == 0 || number > 16) return;
+			auto& marks = *reinterpret_cast<std::uint16_t*>(creature + 0x3F7);
+			if ((marks & (1u << (number - 1))) != 0) {
+				static bool logged = false;
+				LogOnce(logged, "the Imprison mark was taken off a creature that joined the keeper who marked it");
+			}
+			marks &= static_cast<std::uint16_t>(~(1u << (number - 1)));
+		}
+
+		// ---- Workshop work bonuses (Flame issue 79). Research adds, once a second, a bonus for a creature whose type is
+		// being tortured (and two others: the keeper's + 0x20D flag, a creature slapped a moment ago); the Workshop's
+		// work works the same bonuses out and then drops them. They are added here as research adds them.
+		using ManufactureWorkFn = std::int32_t(__fastcall*)(std::uint8_t* player, void* unused, std::int32_t amount, std::uint8_t* creature);
+		ManufactureWorkFn originalManufactureWork = nullptr;
+		using TypeTorturedFn = std::int32_t(__fastcall*)(std::uint8_t* creature, void* unused, std::uint32_t ownerTag);
+		using GameTurnFn = std::uint32_t(__fastcall*)(void* world);
+		std::int32_t __fastcall ManufactureWorkDetour(std::uint8_t* player, void* unused, std::int32_t amount, std::uint8_t* creature) {
+			if (amount <= 0 || creature == nullptr) return originalManufactureWork(player, unused, amount, creature);
+			auto* world = *reinterpret_cast<void**>(Game::Resolve(Game::Address::WorldPointer));
+			const std::uint32_t perSecond = *reinterpret_cast<const std::uint32_t*>(Game::Resolve(Game::Address::TurnsPerSecond));
+			if (world == nullptr || perSecond == 0) return originalManufactureWork(player, unused, amount, creature);
+			const auto turnOf = reinterpret_cast<GameTurnFn>(Game::Resolve(Game::Address::WorldGameTurn));
+			if (turnOf(world) % perSecond != 0) return originalManufactureWork(player, unused, amount, creature);
+			const std::uint32_t work = static_cast<std::uint32_t>(amount);
+			const std::uint32_t torture = *reinterpret_cast<const std::uint32_t*>(Game::Resolve(Game::Address::WorkBonusTorture));
+			const std::uint32_t slap = *reinterpret_cast<const std::uint32_t*>(Game::Resolve(Game::Address::WorkBonusSlap));
+			std::uint32_t bonus = 0;
+			// The same sums as research (0x4C2E1A to 0x4C2ED0), 32 bit unsigned like the game's.
+			if (*reinterpret_cast<const std::uint16_t*>(player + 0x20D) != 0) bonus = perSecond * (torture >> 16) * perSecond * work / 100;
+			const auto tortured = reinterpret_cast<TypeTorturedFn>(Game::Resolve(Game::Address::CreatureTypeTortured));
+			if (tortured(creature, nullptr, *reinterpret_cast<const std::uint16_t*>(creature + 0x28)) != 0)
+				bonus += (perSecond + (torture & 0xFFFF)) * perSecond * work / 100;
+			const std::uint32_t slapped = *reinterpret_cast<const std::uint32_t*>(creature + 0x4BB);
+			if (slapped != 0 && turnOf(world) - slapped < perSecond * (slap >> 16))
+				bonus += perSecond * (slap & 0xFFFF) * perSecond * work / 100;
+			if (bonus != 0) {
+				static bool logged = false;
+				LogOnce(logged, "the Workshop got research's work bonus (" + std::to_string(bonus) + " on top of " + std::to_string(work) + ")");
+			}
+			// The Workshop keeps its work in a 16 bit count, so the sum stays within one.
+			const std::uint32_t total = (std::min)(work + bonus, 0x7FFFu);
+			return originalManufactureWork(player, unused, static_cast<std::int32_t>(total), creature);
+		}
+
+		// ---- Computer player gold (docs/game/game-fixes.md, "Computer player gold"). The gold search keeps the four
+		// gold areas nearest the computer's rooms, but the computer only ever uses the first (+ 0x9A is never moved
+		// on), so a nearest area it cannot reach (beyond water or lava with no bridge, outside its build area, behind
+		// an enemy, a gem seam walled in) was tried again and again while all other gold was left. A dig to gold whose
+		// plan ends short of its target now puts that area aside for GoldSetAsideTurns game turns, so the next
+		// nearest comes first. With all known gold set aside the computer sees none, and the game's own
+		// "no gold" step (0x4FD590: Create Gold, when it has it) runs. Game state only (the computer's own fields and
+		// the game turn), cleared at each level start, so every machine decides the same.
+		struct GoldSetAside {
+			std::uint32_t place = 0; // x | y << 16, the area's place as the gold search gives it
+			std::uint32_t untilTurn = 0;
+		};
+		// About two minutes at the game's usual 20 turns a second; a fixed count, so it is the same on every machine.
+		constexpr std::uint32_t GoldSetAsideTurns = 2400;
+		constexpr std::size_t GoldSetAsideMost = 16;
+		constexpr std::size_t GoldAreaCount = 4;
+		constexpr std::uintptr_t GoldAreas = 0x2E;
+		constexpr std::uintptr_t GoldAreaSize = 8;
+		constexpr std::uintptr_t ComputerFlags = 0;
+		constexpr std::uintptr_t ComputerWorld = 0xA;
+		constexpr std::uintptr_t DigTarget = 0x72;
+		constexpr std::uintptr_t DigAt = 0x76;
+		std::unordered_map<std::uintptr_t, std::vector<GoldSetAside>> goldSetAside;
+		void ClearGoldSetAside() { goldSetAside.clear(); }
+		std::uint32_t ComputerGameTurn(const std::uint8_t* computer) {
+			void* world = nullptr;
+			std::memcpy(&world, computer + ComputerWorld, sizeof(world));
+			return reinterpret_cast<std::uint32_t(__fastcall*)(void*)>(Game::Resolve(Game::Address::WorldGameTurn))(world);
+		}
+
+		// A gold area whose place is not itself gold (a gem seam, whose tiles are impenetrable, or an odd shape): the game
+		// takes the nearest tile to the area's middle that is not impenetrable, which can be on the far side of the seam
+		// or more than the six rings the gold tagging (state 6) reaches, so the Imps were never sent to it. Its place is now
+		// the tile beside the area (not impenetrable, inside the computer's build area) nearest to the computer's rooms,
+		// an open tile before a solid one, never a wall of its own (which the dig would tag and dig out).
+		constexpr std::uintptr_t ComputerPlayer = 0xE;
+		constexpr std::uintptr_t BuildArea = 0x12; // min x, min y, max x, max y (32 bit each)
+		constexpr std::uintptr_t RoomPlace = 0x27; // x | y << 16
+		constexpr std::uintptr_t TerrainGold = 0x185;
+		constexpr std::int32_t GoldSeedRings = 8;
+		constexpr std::size_t GoldSeamMost = 512;
+		void AimGoldArea(std::uint8_t* computer, std::uint8_t* area) {
+			const auto world = Memory::Read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(computer) + ComputerWorld);
+			const auto player = Memory::Read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(computer) + ComputerPlayer);
+			if (world == 0 || player == 0) return;
+			const auto map = world + Game::Offset::WorldMap;
+			const auto width = static_cast<std::int32_t>(Memory::Read<std::uint32_t>(map + Game::Offset::MapWidth));
+			const auto height = static_cast<std::int32_t>(Memory::Read<std::uint32_t>(map + Game::Offset::MapHeight));
+			const auto tiles = Memory::Read<std::uintptr_t>(map + Game::Offset::MapTileArray);
+			if (tiles == 0 || width <= 0 || height <= 0) return;
+			const auto terrainData = reinterpret_cast<TerrainDataFn>(Memory::Read<std::uintptr_t>(Memory::Read<std::uintptr_t>(world) + Game::Offset::WorldTerrainData));
+			const auto terrainAt = [&](std::int32_t x, std::int32_t y) -> const std::uint8_t* {
+				const auto terrain = Memory::Read<std::uint8_t>(tiles + (static_cast<std::uintptr_t>(y) * width + x) * 16 + Game::Offset::TileTerrain);
+				return terrainData(world, nullptr, terrain);
+			};
+			const auto onMap = [&](std::int32_t x, std::int32_t y) { return x >= 0 && y >= 0 && x < width && y < height; };
+			const auto goldAt = [&](std::int32_t x, std::int32_t y) {
+				const auto* data = terrainAt(x, y);
+				return data != nullptr && Memory::Read<std::uint16_t>(reinterpret_cast<std::uintptr_t>(data) + TerrainGold) != 0;
+			};
+			std::uint16_t placeX = 0;
+			std::uint16_t placeY = 0;
+			std::memcpy(&placeX, area, sizeof(placeX));
+			std::memcpy(&placeY, area + 2, sizeof(placeY));
+			if (!onMap(placeX, placeY) || goldAt(placeX, placeY)) return;
+			// The area's nearest gold tile to its place, ring by ring in a fixed order.
+			std::int32_t seedX = -1;
+			std::int32_t seedY = -1;
+			for (std::int32_t ring = 1; ring <= GoldSeedRings && seedX < 0; ++ring) {
+				for (std::int32_t dy = -ring; dy <= ring && seedX < 0; ++dy) {
+					for (std::int32_t dx = -ring; dx <= ring; ++dx) {
+						if ((std::max)(std::abs(dx), std::abs(dy)) != ring) continue;
+						const std::int32_t x = placeX + dx;
+						const std::int32_t y = placeY + dy;
+						if (onMap(x, y) && goldAt(x, y)) {
+							seedX = x;
+							seedY = y;
+							break;
+						}
+					}
+				}
+			}
+			if (seedX < 0) return;
+			std::int32_t minX = 0, minY = 0, maxX = 0, maxY = 0;
+			std::memcpy(&minX, computer + BuildArea, 4);
+			std::memcpy(&minY, computer + BuildArea + 4, 4);
+			std::memcpy(&maxX, computer + BuildArea + 8, 4);
+			std::memcpy(&maxY, computer + BuildArea + 12, 4);
+			std::vector<std::uint32_t> rooms;
+			for (auto tag = Memory::Read<std::uint16_t>(player + Game::Offset::PlayerFirstRoom); tag != 0 && rooms.size() < 512;) {
+				const auto room = Memory::Read<std::uintptr_t>(Game::Resolve(Game::Address::ThingTable) + tag * sizeof(std::uint32_t));
+				if (room == 0) break;
+				rooms.push_back(Memory::Read<std::uint32_t>(room + RoomPlace));
+				tag = Memory::Read<std::uint16_t>(room + Game::Offset::RoomNextOwned);
+			}
+			if (rooms.empty()) return;
+			const auto playerTag = Memory::Read<std::uint16_t>(player + 4);
+			// The seam: touching gold tiles from the seed (4 ways, in a fixed order).
+			constexpr std::int32_t Ways[4][2] = { { 0, -1 }, { 1, 0 }, { 0, 1 }, { -1, 0 } };
+			std::vector<std::uint8_t> seen(static_cast<std::size_t>(width) * height, 0);
+			std::vector<std::uint32_t> seam{ static_cast<std::uint32_t>(seedX) | static_cast<std::uint32_t>(seedY) << 16 };
+			seen[static_cast<std::size_t>(seedY) * width + seedX] = 1;
+			std::int64_t bestDistance = INT64_MAX;
+			std::uint32_t best = 0;
+			for (std::size_t i = 0; i < seam.size(); ++i) {
+				const std::int32_t sx = seam[i] & 0xFFFF;
+				const std::int32_t sy = seam[i] >> 16;
+				for (const auto& way : Ways) {
+					const std::int32_t x = sx + way[0];
+					const std::int32_t y = sy + way[1];
+					if (!onMap(x, y) || seen[static_cast<std::size_t>(y) * width + x] != 0) continue;
+					seen[static_cast<std::size_t>(y) * width + x] = 1;
+					if (goldAt(x, y)) {
+						if (seam.size() < GoldSeamMost) seam.push_back(static_cast<std::uint32_t>(x) | static_cast<std::uint32_t>(y) << 16);
+						continue;
+					}
+					const auto* data = terrainAt(x, y);
+					if (data == nullptr) continue;
+					const auto flags = Memory::Read<std::uint8_t>(reinterpret_cast<std::uintptr_t>(data) + Game::Offset::TerrainFlags);
+					if ((flags & 2) != 0 || x < minX || x > maxX || y < minY || y > maxY) continue;
+					const bool solid = (flags & 1) != 0;
+					const auto owner = Memory::Read<std::uint16_t>(tiles + (static_cast<std::uintptr_t>(y) * width + x) * 16 + Game::Offset::TileOwner) & 0xFFF;
+					if (solid && owner == (playerTag & 0xFFF)) continue;
+					// Open tiles first: a solid tile's distance counts after every open one.
+					std::int64_t nearest = INT64_MAX / 4;
+					for (const std::uint32_t place : rooms) {
+						const std::int64_t rx = x - static_cast<std::int32_t>(place & 0xFFFF);
+						const std::int64_t ry = y - static_cast<std::int32_t>(place >> 16);
+						nearest = (std::min)(nearest, rx * rx + ry * ry);
+					}
+					if (solid) nearest += INT64_MAX / 2;
+					if (nearest < bestDistance) {
+						bestDistance = nearest;
+						best = static_cast<std::uint32_t>(x) | static_cast<std::uint32_t>(y) << 16;
+					}
+				}
+			}
+			if (bestDistance != INT64_MAX) std::memcpy(area, &best, sizeof(best));
+		}
+
+		using GoldSearchFn = void(__fastcall*)(std::uint8_t* computer);
+		GoldSearchFn originalGoldSearch = nullptr;
+		void __fastcall GoldSearchDetour(std::uint8_t* computer) {
+			originalGoldSearch(computer);
+			for (std::size_t i = 0; i < GoldAreaCount; ++i) {
+				std::uint8_t* area = computer + GoldAreas + i * GoldAreaSize;
+				std::int32_t gold = 0;
+				std::memcpy(&gold, area + 4, sizeof(gold));
+				if (gold != 0) AimGoldArea(computer, area);
+			}
+			const auto found = goldSetAside.find(reinterpret_cast<std::uintptr_t>(computer));
+			if (found == goldSetAside.end() || found->second.empty()) return;
+			// Over, or from a later turn than this one (a saved game loaded): tried again.
+			const std::uint32_t turn = ComputerGameTurn(computer);
+			std::erase_if(found->second, [turn](const GoldSetAside& entry) { return turn >= entry.untilTurn || entry.untilTurn - turn > GoldSetAsideTurns; });
+			std::uint8_t* areas = computer + GoldAreas;
+			std::uint8_t kept[GoldAreaCount * GoldAreaSize] = {};
+			std::size_t keptCount = 0;
+			for (std::size_t i = 0; i < GoldAreaCount; ++i) {
+				const std::uint8_t* area = areas + i * GoldAreaSize;
+				std::uint32_t place = 0;
+				std::int32_t gold = 0;
+				std::memcpy(&place, area, sizeof(place));
+				std::memcpy(&gold, area + 4, sizeof(gold));
+				if (gold == 0) continue;
+				const auto aside = std::find_if(found->second.begin(), found->second.end(), [place](const GoldSetAside& entry) { return entry.place == place; });
+				if (aside != found->second.end()) continue;
+				std::memcpy(kept + keptCount * GoldAreaSize, area, GoldAreaSize);
+				++keptCount;
+			}
+			std::memcpy(areas, kept, sizeof(kept));
+		}
+
+		using DigPlanFn = std::uint32_t(__fastcall*)(std::uint8_t* computer, void* unused, std::uint32_t budget);
+		DigPlanFn originalDigPlan = nullptr;
+		std::uint32_t __fastcall DigPlanDetour(std::uint8_t* computer, void* unused, std::uint32_t budget) {
+			std::uint32_t flags = 0;
+			std::memcpy(&flags, computer + ComputerFlags, sizeof(flags));
+			// State 7, sub state 6: the dig to gold that state 5 started.
+			const bool goldDig = ((flags >> 22) & 0xF) == 7 && ((flags >> 26) & 0xF) == 6;
+			std::uint32_t target = 0;
+			std::memcpy(&target, computer + DigTarget, sizeof(target));
+			const std::uint32_t result = originalDigPlan(computer, unused, budget);
+			if (!goldDig) return result;
+			std::memcpy(&flags, computer + ComputerFlags, sizeof(flags));
+			const std::uint32_t state = (flags >> 22) & 0xF;
+			if (state == 7) return result; // still planning
+			std::uint32_t at = 0;
+			std::memcpy(&at, computer + DigAt, sizeof(at));
+			if (state == 6 && at == target) return result; // the plan reached the gold
+			auto& aside = goldSetAside[reinterpret_cast<std::uintptr_t>(computer)];
+			if (std::ranges::any_of(aside, [target](const GoldSetAside& entry) { return entry.place == target; })) return result;
+			if (aside.size() >= GoldSetAsideMost) aside.erase(aside.begin());
+			aside.push_back({ target, ComputerGameTurn(computer) + GoldSetAsideTurns });
+			return result;
+		}
+
+		// At 0x4FC9AE (the room planner, too poor for its next room): ESI the computer player, EBX 0. With no gold known
+		// it rescans and returns as the planner does when it may not dig for gold, leaving state 0, so the tick's own
+		// "no gold" step can run; otherwise the game's copy of the area into the dig target goes on.
+		std::uintptr_t poorDigResume = 0;
+		std::uintptr_t plannerReturn = 0;
+		std::uintptr_t goldSearch = 0;
+		__declspec(naked) void PoorDigStub() {
+			__asm {
+				xor eax, eax
+				mov ecx, esi
+				mov al, byte ptr [esi + 0x9A]
+				cmp dword ptr [esi + eax*8 + 0x32], 0
+				je no_gold
+				jmp dword ptr [poorDigResume]
+			no_gold:
+				mov ecx, esi
+				call dword ptr [goldSearch]
+				jmp dword ptr [plannerReturn]
+			}
+		}
+
+		// ---- Computer player's room on a gem seam. Its room place search took every tile that can be dug as good, but a
+		// gem tile (terrain flags 8 and 2: taggable, impenetrable) is mined for ever and never becomes floor, so the
+		// build waited on it for good and the computer did nothing else. Such a tile now refuses the place.
+		// At 0x501589: ECX the tile's terrain data.
+		std::uintptr_t roomTileOtherTests = 0;
+		std::uintptr_t roomTileGood = 0;
+		std::uintptr_t roomTileBad = 0;
+		__declspec(naked) void RoomTileStub() {
+			__asm {
+				test byte ptr [ecx + 0x17B], 8
+				jz not_diggable
+				test byte ptr [ecx + 0x17B], 2
+				jnz never_dug
+				jmp dword ptr [roomTileGood]
+			never_dug:
+				jmp dword ptr [roomTileBad]
+			not_diggable:
+				jmp dword ptr [roomTileOtherTests]
 			}
 		}
 
@@ -991,7 +2005,8 @@ namespace KeeperForge2 {
 			va_start(arguments, format);
 			std::vsnprintf(text, sizeof(text), format, arguments);
 			va_end(arguments);
-			if (std::strstr(text, "Sync") != nullptr) {
+			// "Gone Out Of Sync", "Out Of Sync", and "Need To Resync", which is all a machine the others differ from may log.
+			if (std::strstr(text, "Sync") != nullptr || std::strstr(text, "Resync") != nullptr) {
 				std::string line(text);
 				while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
 				Logger::Warning("Game: " + line);
@@ -1412,14 +2427,219 @@ namespace KeeperForge2 {
 			&& Memory::Matches(threatPickOwnedTest, { 0x85, 0xC0, 0x0F, 0x84, 0xC8, 0x03, 0x00, 0x00 })
 			&& Memory::WriteJump(threatPickOwnedTest, reinterpret_cast<const void*>(&ThreatPickOwnedStub), 8)
 			&& Memory::WriteJump(threatPickLast, reinterpret_cast<const void*>(&ThreatPickStub), 9);
-		if (threatPick) SessionOptions::OnLevelStart(&ClearDropPenalties);
 		Report("computer player stuck on one creature", threatPick);
+		// The same in the pull back half (Flame issue 99): "cmp dword [edi+0x25E], 0x4C; jnz +0x15" and
+		// "test eax, eax; jz 0x4FE2E7".
+		threatPullNext = Game::Resolve(Game::Address::ThreatPullNext);
+		threatPullPicked = Game::Resolve(Game::Address::ThreatPullPicked);
+		threatPullOwned = Game::Resolve(Game::Address::ThreatPullOwned);
+		threatPullNotOwned = Game::Resolve(Game::Address::ThreatPullNotOwned);
+		const auto threatPullLast = Game::Resolve(Game::Address::ThreatPullLastTest);
+		const auto threatPullOwnedTest = Game::Resolve(Game::Address::ThreatPullOwnedTest);
+		const bool threatPull = Memory::Matches(threatPullLast, { 0x83, 0xBF, 0x5E, 0x02, 0x00, 0x00, 0x4C, 0x75, 0x15 })
+			&& Memory::Matches(threatPullOwnedTest, { 0x85, 0xC0, 0x0F, 0x84, 0xEE, 0x00, 0x00, 0x00 })
+			&& Memory::WriteJump(threatPullOwnedTest, reinterpret_cast<const void*>(&ThreatPullOwnedStub), 8)
+			&& Memory::WriteJump(threatPullLast, reinterpret_cast<const void*>(&ThreatPullStub), 9);
+		Report("computer player stuck pulling back one creature", threatPull);
+		// "mov eax, fs:[0]; push -1; push 0x64D148; push eax".
+		const bool responseWatch = Hook(Game::Resolve(Game::Address::ComputerPlayerTick),
+			{ 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00, 0x6A, 0xFF, 0x68 },
+			reinterpret_cast<void*>(&ComputerTickDetour), reinterpret_cast<void**>(&originalComputerTick));
+		Report("computer player frozen by one threat response", responseWatch);
+		// Heart defense, knocked out enemies and prisoners (ComputerKeepers): its parts run from the tick hook above.
+		if (responseWatch) ComputerKeepers::Install();
+		else Logger::Warning("Game fixes: computer keepers' heart defense and prisoner handling are off (the computer's tick is not hooked).");
+		// Computer player training: "jc 0x4FF86B".
+		{
+			trainToPit = Game::Resolve(Game::Address::ComputerTrainToPit);
+			trainToRoom = Game::Resolve(Game::Address::ComputerTrainToRoom);
+			trainNext = Game::Resolve(Game::Address::ComputerTrainNext);
+			trainingLevelCap = Game::Resolve(Game::Address::TrainingLevelCap);
+			const auto test = Game::Resolve(Game::Address::ComputerTrainPitTest);
+			Report("computer player training past the cap", Memory::Matches(test, { 0x0F, 0x82, 0x5C, 0x01, 0x00, 0x00 })
+				&& Memory::WriteJump(test, reinterpret_cast<const void*>(&ComputerTrainStub), 6));
+		}
+		// Wall repair task never removed (Flame issue 91): "cmp byte [esp+0x1C], 6" becomes "..., 0x10".
+		{
+			const auto test = Game::Resolve(Game::Address::RepairTaskKindTest);
+			const bool repair = Memory::Matches(test, { 0x80, 0x7C, 0x24, 0x1C, 0x06 });
+			if (repair) Memory::Patch(test + 4, { 0x10 });
+			Report("wall repair task left behind", repair);
+		}
+		// Computer player work rooms: "call 0x4C6460" (E8 rel32) at 0x4F9948 now calls ours.
+		{
+			const auto call = Game::Resolve(Game::Address::ComputerWorkRoomCall);
+			const auto target = Game::Resolve(Game::Address::PlayerFirstRoomOfType);
+			const auto rel = static_cast<std::uint32_t>(target - (call + 5));
+			const bool matches = Memory::Matches(call, { 0xE8, static_cast<std::uint8_t>(rel), static_cast<std::uint8_t>(rel >> 8),
+				static_cast<std::uint8_t>(rel >> 16), static_cast<std::uint8_t>(rel >> 24) });
+			if (matches) {
+				const auto ours = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&ComputerWorkRoomStub) - (call + 5));
+				Memory::Patch(call, { 0xE8, static_cast<std::uint8_t>(ours), static_cast<std::uint8_t>(ours >> 8),
+					static_cast<std::uint8_t>(ours >> 16), static_cast<std::uint8_t>(ours >> 24) });
+			}
+			Report("computer player dropping creatures into rooms with no work", matches);
+		}
+		// Computer player rebuilds lost rooms: both "call 0x4C6460" in 0x4F93B0 call ours (same convention, fastcall-shaped).
+		{
+			const auto target = Game::Resolve(Game::Address::PlayerFirstRoomOfType);
+			bool all = true;
+			for (const auto address : { Game::Address::NextRoomHasCall, Game::Address::NextRoomHasCall2 }) {
+				const auto call = Game::Resolve(address);
+				const auto rel = static_cast<std::uint32_t>(target - (call + 5));
+				all = all && Memory::Matches(call, { 0xE8, static_cast<std::uint8_t>(rel), static_cast<std::uint8_t>(rel >> 8),
+					static_cast<std::uint8_t>(rel >> 16), static_cast<std::uint8_t>(rel >> 24) });
+			}
+			if (all) {
+				for (const auto address : { Game::Address::NextRoomHasCall, Game::Address::NextRoomHasCall2 }) {
+					const auto call = Game::Resolve(address);
+					const auto detour = address == Game::Address::NextRoomHasCall ? reinterpret_cast<std::uintptr_t>(&NextRoomHasAvailable)
+						: reinterpret_cast<std::uintptr_t>(&NextRoomHas);
+					const auto ours = static_cast<std::uint32_t>(detour - (call + 5));
+					Memory::Patch(call, { 0xE8, static_cast<std::uint8_t>(ours), static_cast<std::uint8_t>(ours >> 8),
+						static_cast<std::uint8_t>(ours >> 16), static_cast<std::uint8_t>(ours >> 24) });
+				}
+			}
+			Report("computer player rebuilding lost rooms", all);
+		}
+		// Computer player digs to neutral rooms: "call 0x4C61C0" at 0x4FCC12 (the Hero Portal lookup) calls our stub.
+		{
+			const auto call = Game::Resolve(Game::Address::NeutralHeroPortalCall);
+			const auto rel = static_cast<std::uint32_t>(Game::Resolve(Game::Address::NearestRoomOfType) - (call + 5));
+			const bool matches = Memory::Matches(call - 4, { 0x6A, 0x19, 0x8B, 0xCB, 0xE8, static_cast<std::uint8_t>(rel), static_cast<std::uint8_t>(rel >> 8),
+				static_cast<std::uint8_t>(rel >> 16), static_cast<std::uint8_t>(rel >> 24) });
+			if (matches) {
+				const auto ours = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&NeutralRoomStub) - (call + 5));
+				Memory::Patch(call, { 0xE8, static_cast<std::uint8_t>(ours), static_cast<std::uint8_t>(ours >> 8),
+					static_cast<std::uint8_t>(ours >> 16), static_cast<std::uint8_t>(ours >> 24) });
+				SessionOptions::OnLevelStart([] { neutralTargets.clear(); });
+			}
+			Report("computer player digging to neutral rooms", matches);
+		}
+		// Captured rooms sold for gold: both "call 0x4C5C30" of a captured room tile call ours (same convention).
+		{
+			const auto target = Game::Resolve(Game::Address::PlayerAddRoomTile);
+			bool all = true;
+			for (const auto address : { Game::Address::CaptureAddTileCall, Game::Address::CaptureAddTileCall2 }) {
+				const auto call = Game::Resolve(address);
+				const auto rel = static_cast<std::uint32_t>(target - (call + 5));
+				all = all && Memory::Matches(call, { 0xE8, static_cast<std::uint8_t>(rel), static_cast<std::uint8_t>(rel >> 8),
+					static_cast<std::uint8_t>(rel >> 16), static_cast<std::uint8_t>(rel >> 24) });
+			}
+			if (all) {
+				for (const auto address : { Game::Address::CaptureAddTileCall, Game::Address::CaptureAddTileCall2 }) {
+					const auto call = Game::Resolve(address);
+					const auto ours = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&CapturedRoomTile) - (call + 5));
+					Memory::Patch(call, { 0xE8, static_cast<std::uint8_t>(ours), static_cast<std::uint8_t>(ours >> 8),
+						static_cast<std::uint8_t>(ours >> 16), static_cast<std::uint8_t>(ours >> 24) });
+				}
+			}
+			Report("computer player selling captured rooms", all);
+		}
+		// Traps as obstacles (Flame issue 80): "test al, al; jz" (the possession test) at 0x4D1447 loses its jump, so a
+		// trap with trap flag 0x10000 is steered around whether or not anyone possesses.
+		{
+			const auto test = Game::Resolve(Game::Address::TrapObstaclePossessTest);
+			const bool traps = Memory::Matches(test, { 0x84, 0xC0, 0x74, 0x6B });
+			if (traps) Memory::Patch(test + 2, { 0x90, 0x90 });
+			Report("traps' obstacle setting", traps);
+		}
+		// Imprison mark: "sub esp, 0xC; push ebx; mov ebx, [esp + 0x14]".
+		Report("imprison mark after a change of owner", Hook(Game::Resolve(Game::Address::CreatureSetOwner), { 0x83, 0xEC, 0x0C, 0x53, 0x8B, 0x5C, 0x24, 0x14 },
+			reinterpret_cast<void*>(&SetOwnerDetour), reinterpret_cast<void**>(&originalSetOwner)));
+		// Workshop work bonuses: "sub esp, 0x14; push ebx; push ebp; push esi; mov esi, ecx".
+		Report("workshop work bonuses", Hook(Game::Resolve(Game::Address::PlayerManufactureWork), { 0x83, 0xEC, 0x14, 0x53, 0x55, 0x56, 0x8B, 0xF1 },
+			reinterpret_cast<void*>(&ManufactureWorkDetour), reinterpret_cast<void**>(&originalManufactureWork)));
+		// Game speed (Flame issue 86): the speed keys reach 2 to 16 as the options and level start do, not 4 to 15 only.
+		// "cmp eax, 4; jc +0x33; cmp eax, 0xF; ja +0x2E" in both actions becomes "cmp eax, 2; ...; cmp eax, 0x10; ...".
+		{
+			const std::vector<std::uint8_t> range = { 0x83, 0xF8, 0x04, 0x72, 0x33, 0x83, 0xF8, 0x0F, 0x77, 0x2E };
+			const auto step = Game::Resolve(Game::Address::SpeedStepRange);
+			const auto set = Game::Resolve(Game::Address::SpeedSetRange);
+			const bool speed = Memory::Matches(step, range) && Memory::Matches(set, range);
+			if (speed) {
+				for (const auto at : { step, set }) {
+					Memory::Patch(at + 2, { 0x02 });
+					Memory::Patch(at + 7, { 0x10 });
+				}
+			}
+			Report("game speed keys' range", speed);
+		}
+		// Possession's own mana: "push ecx; push ebx; push ebp; push esi; push edi; mov edi, ecx".
+		Report("possession's own mana cost", Hook(Game::Resolve(Game::Address::PlayerManaDrain), { 0x51, 0x53, 0x55, 0x56, 0x57, 0x8B, 0xF9 },
+			reinterpret_cast<void*>(&ManaDrainDetour), reinterpret_cast<void**>(&originalManaDrain)));
+		if (threatPick || threatPull || responseWatch) SessionOptions::OnLevelStart(&ClearDropPenalties);
+
+		// Computer player gold. The planner's copy of the area into the dig target, its epilogue, and the gold search's
+		// "sub esp, 0x6C; push ebx; push ebp; push esi; push edi; mov ebp, ecx".
+		const auto poorDig = Game::Resolve(Game::Address::ComputerPoorDigToGold);
+		poorDigResume = Game::Resolve(Game::Address::ComputerPoorDigResume);
+		plannerReturn = Game::Resolve(Game::Address::ComputerPlannerReturn);
+		goldSearch = Game::Resolve(Game::Address::ComputerGoldSearch);
+		Report("computer player digging for gold it does not know of", Memory::Matches(poorDig, { 0x33, 0xC0, 0x8B, 0xCE, 0x8A, 0x86, 0x9A, 0x00, 0x00, 0x00, 0x66, 0x8B, 0x54, 0xC6, 0x2E })
+			&& Memory::Matches(plannerReturn, { 0x5F, 0x5E, 0x5B, 0x8B, 0xE5, 0x5D, 0xC3 })
+			&& Memory::Matches(goldSearch, { 0x83, 0xEC, 0x6C, 0x53, 0x55, 0x56, 0x57, 0x8B, 0xE9 })
+			&& Memory::WriteJump(poorDig, reinterpret_cast<const void*>(&PoorDigStub), 10));
+		// The dig plan's call in the tick: "push ecx; mov ecx, esi; call 0x4FDC50" (rel32 -0x35DB); the plan's SEH prologue.
+		const auto digPlanCall = Game::Resolve(Game::Address::ComputerDigPlanCall);
+		const auto digPlan = Game::Resolve(Game::Address::ComputerDigPlan);
+		const bool goldAside = Memory::Matches(digPlanCall - 3, { 0x51, 0x8B, 0xCE, 0xE8, 0x25, 0xCA, 0xFF, 0xFF })
+			&& Memory::Matches(digPlan, { 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00, 0x6A, 0xFF, 0x68, 0xE8, 0xD0, 0x64, 0x00 })
+			&& Hook(goldSearch, { 0x83, 0xEC, 0x6C, 0x53, 0x55, 0x56, 0x57, 0x8B, 0xE9 },
+				reinterpret_cast<void*>(&GoldSearchDetour), reinterpret_cast<void**>(&originalGoldSearch))
+			&& (originalDigPlan = reinterpret_cast<DigPlanFn>(digPlan), Memory::WriteCall(digPlanCall, reinterpret_cast<const void*>(&DigPlanDetour)));
+		if (goldAside) SessionOptions::OnLevelStart(&ClearGoldSetAside);
+		Report("computer player trying one unreachable gold area forever", goldAside);
+		// The room place search's tile test, "test byte [ecx + 0x17B], 8; jnz +0x29", then "mov dl, [ecx + 0x1CB]"; the
+		// refused place "mov [esp + 0x28], ebx".
+		const auto roomTile = Game::Resolve(Game::Address::ComputerRoomTileDiggable);
+		roomTileOtherTests = Game::Resolve(Game::Address::ComputerRoomTileOtherTests);
+		roomTileGood = Game::Resolve(Game::Address::ComputerRoomTileGood);
+		roomTileBad = Game::Resolve(Game::Address::ComputerRoomTileBad);
+		Report("computer player building a room on a gem seam", Memory::Matches(roomTile, { 0xF6, 0x81, 0x7B, 0x01, 0x00, 0x00, 0x08, 0x75, 0x29 })
+			&& Memory::Matches(roomTileOtherTests, { 0x8A, 0x91, 0xCB, 0x01, 0x00, 0x00 })
+			&& Memory::Matches(roomTileBad, { 0x89, 0x5C, 0x24, 0x28 })
+			&& Memory::WriteJump(roomTile, reinterpret_cast<const void*>(&RoomTileStub), 9));
 
 		// Backstab: "and eax, 0xFFFF; add esp, 8; and eax, 0x7FF" after the angle call.
 		const auto backstab = Game::Resolve(Game::Address::BackstabAngle);
 		backstabResume = Game::Resolve(Game::Address::BackstabAngleResume);
 		Report("backstab angle (target's facing)", Memory::Matches(backstab, { 0x25, 0xFF, 0xFF, 0x00, 0x00, 0x83, 0xC4, 0x08, 0x25, 0xFF, 0x07, 0x00, 0x00 })
 			&& Memory::WriteJump(backstab, reinterpret_cast<const void*>(&BackstabAngleStub), 8));
+		// A spell with no shot on a creature that is not a worker: "cmp byte [eax + 0x6A], 4; jnz 0x45CE43" after the shot lookup.
+		const auto spellShot = Game::Resolve(Game::Address::CreatureSpellShotTest);
+		spellShotResume = Game::Resolve(Game::Address::CreatureSpellShotResume);
+		spellNext = Game::Resolve(Game::Address::CreatureSpellNext);
+		Report("creature spell with no shot (Imp's Teleport on others)", Memory::Matches(spellShot, { 0x80, 0x78, 0x6A, 0x04, 0x0F, 0x85, 0xF1, 0xEC, 0xFF, 0xFF })
+			&& Memory::WriteJump(spellShot, reinterpret_cast<const void*>(&CreatureSpellShotStub), 10));
+		// Leaving with no room underfoot: "mov ecx, edi; call 0x4559B0" (rel32 -0x469D), then "mov [esp+0x14], ebx".
+		const auto leavingLookup = Game::Resolve(Game::Address::LeavingRoomLookup);
+		tileRoomThing = Game::Resolve(Game::Address::TileRoomThing);
+		leavingRoomResume = Game::Resolve(Game::Address::LeavingRoomResume);
+		leavingNotThere = Game::Resolve(Game::Address::LeavingNotThere);
+		Report("creature leaving with no room underfoot", Memory::Matches(leavingLookup, { 0x8B, 0xCF, 0xE8, 0x63, 0xB9, 0xFF, 0xFF, 0x89, 0x5C, 0x24, 0x14 })
+			&& Memory::Matches(leavingNotThere, { 0x5F, 0x5E, 0x33, 0xC0, 0x5B, 0x83, 0xC4, 0x14, 0xC3 })
+			&& Memory::WriteJump(leavingLookup, reinterpret_cast<const void*>(&LeavingRoomStub), 7));
+		// Worker with no task list: "mov eax, [esi+8]; mov cx, [eax+0x28]; cmp cx, [0x6F2548]; jnz +0x11", and the neutral
+		// branch "push 0; push 0xC; mov ecx, esi".
+		const auto impIdle = Game::Resolve(Game::Address::ImpIdleOwnerTest);
+		impIdleOwnerResume = Game::Resolve(Game::Address::ImpIdleOwnerResume);
+		impIdleNoWork = Game::Resolve(Game::Address::ImpIdleNoWork);
+		Report("worker whose owner has no task list", Memory::Matches(impIdle, { 0x8B, 0x46, 0x08, 0x66, 0x8B, 0x48, 0x28, 0x66, 0x3B, 0x0D, 0x48, 0x25, 0x6F, 0x00, 0x75, 0x11 })
+			&& Memory::Matches(impIdleNoWork, { 0x6A, 0x00, 0x6A, 0x0C, 0x8B, 0xCE })
+			&& Memory::WriteJump(impIdle, reinterpret_cast<const void*>(&ImpIdleOwnerStub), 7));
+		// Guards: "mov ecx, [esp+0xC]; mov eax, [esp+4]; and ecx, 0xFFFF" (path rules), "sub esp, 0x10; push ebx; push esi;
+		// mov esi, ecx; push edi; mov al, [esi+0x18]" (room turn).
+		Report("path search for a creature with no owner", Hook(Game::Resolve(Game::Address::CreaturePathRules),
+			{ 0x8B, 0x4C, 0x24, 0x0C, 0x8B, 0x44, 0x24, 0x04, 0x81, 0xE1, 0xFF, 0xFF, 0x00, 0x00 },
+			reinterpret_cast<void*>(&PathRulesDetour), reinterpret_cast<void**>(&originalPathRules)));
+		Report("room with no type data", Hook(Game::Resolve(Game::Address::RoomTurn), { 0x83, 0xEC, 0x10, 0x53, 0x56, 0x8B, 0xF1, 0x57, 0x8A, 0x46, 0x18 },
+			reinterpret_cast<void*>(&RoomTurnDetour), reinterpret_cast<void**>(&originalRoomTurn)));
+		// "sub esp, 0xC; push ebx; push ebp; push esi; mov esi, ecx; push edi"
+		Report("engine thing placed off the map", Hook(Game::Resolve(Game::Address::EngineThingMove),
+			{ 0x83, 0xEC, 0x0C, 0x53, 0x55, 0x56, 0x8B, 0xF1, 0x57 },
+			reinterpret_cast<void*>(&EngineMoveDetour), reinterpret_cast<void**>(&originalEngineMove)));
+		SessionOptions::OnWorldReady(&MarkAlwaysSeen);
 		// melee-bonus-damage off (Flame's disable_bonus_damage): the bonus test's jle becomes jmp, set at each level start
 		// from the session's value.
 		meleeBonusJump = Game::Resolve(Game::Address::MeleeBonusTest) + 3;

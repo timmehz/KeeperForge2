@@ -181,32 +181,44 @@ namespace KeeperForge2 {
 	}
 	bool ConfigFile::Has(const std::string& key) const { return values.contains(key); }
 
-	bool ConfigFile::Set(const std::string& key, const std::string& value) {
+	bool ConfigFile::Set(const std::string& key, const std::string& value) { return SetMany({ { key, value } }); }
+
+	bool ConfigFile::SetMany(const std::vector<std::pair<std::string, std::string>>& changes) {
 		if (path.empty()) { return false; }
+		if (changes.empty()) { return true; }
+		// Read again first: the game or the launcher may have changed other values since.
 		const auto lines = SplitLines(ReadText(path).value_or(std::string{}));
 		std::string updated;
-		bool found = false;
+		std::vector<bool> done(changes.size(), false);
 		for (const auto& line : lines) {
 			const std::string content = Trim(StripComment(line));
 			const auto colon = content.find(':');
+			bool replaced = false;
 			// Header lines start with '#', so they never match a key.
-			if (!found && colon != std::string::npos && Trim(std::string_view(content).substr(0, colon)) == key) {
-				// Keep what came before the key (indentation) and any comment after the value.
-				const auto keyStart = line.find(key);
-				const auto stripped = StripComment(line);
-				const std::string comment = line.substr(stripped.size());
-				updated += line.substr(0, keyStart) + key + ": " + value + (comment.empty() ? "" : " " + Trim(comment)) + "\n";
-				found = true;
-				continue;
+			if (colon != std::string::npos) {
+				const std::string key = Trim(std::string_view(content).substr(0, colon));
+				for (std::size_t i = 0; i < changes.size(); ++i) {
+					if (done[i] || changes[i].first != key) { continue; }
+					// Keep what came before the key (indentation) and any comment after the value.
+					const auto keyStart = line.find(key);
+					const auto stripped = StripComment(line);
+					const std::string comment = line.substr(stripped.size());
+					updated += line.substr(0, keyStart) + key + ": " + changes[i].second + (comment.empty() ? "" : " " + Trim(comment)) + "\n";
+					done[i] = true;
+					replaced = true;
+					break;
+				}
 			}
-			updated += line + "\n";
+			if (!replaced) { updated += line + "\n"; }
 		}
-		if (!found) { updated += key + ": " + value + "\n"; }
+		for (std::size_t i = 0; i < changes.size(); ++i) {
+			if (!done[i]) { updated += changes[i].first + ": " + changes[i].second + "\n"; }
+		}
 		std::ofstream output(path, std::ios::binary | std::ios::trunc);
 		if (!output.is_open()) { return false; }
 		output << updated;
 		if (!output) { return false; }
-		values[key] = value;
+		for (const auto& [key, value] : changes) { values[key] = Unquote(value); }
 		return true;
 	}
 

@@ -2,8 +2,8 @@
 
 Every room is a room type, a byte id. In our code they are
 `Game::Room::<Name>` in Runtime/Include/GameAddresses.h, named as in the game
-with "_" for a space (`Training_Room`, `Combat_Pit`). The
-`mercenary-portal-*-room-ids` settings in config.yml use these ids.
+with "_" for a space (`Training_Room`, `Combat_Pit`). The Mercenary Portal's
+hero rooms use these ids.
 
 ## Ids
 The list and its order are the user's [verified by the user]. Lair 2 is also

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 namespace KeeperForge2 {
 	// What a claimed Mercenary Portal brings in:
 	// - heroes, each once the player has the rooms config.yml sets for it (Stone Knights can be turned off);
@@ -11,5 +12,9 @@ namespace KeeperForge2 {
 	class MercenaryPortal {
 		public:
 			static void Install();
+			// [user, 2026-12-23] A creature just made (GoodPlayer's creature maker hook): keepers' Dwarfs (workers with
+			// keeper-dwarf-workers, from the start, Create Dwarf or Receive Dwarfs) get the alternate mercenary look with
+			// mercenary-portal-look: alternate.
+			static void OnCreatureMade(std::uint8_t* creature);
 	};
 }

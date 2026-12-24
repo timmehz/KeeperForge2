@@ -57,6 +57,12 @@ needs. Written 2026-12-02, tested in game 2026-12-03.
 - ModMeshes hooks it: after a piece whose mesh a mod asked about, it makes the mesh the mod names for that tile the same way,
   with the same color and tint. A mesh's number comes from its name with 0x57EF30, which adds a new name; the file is read
   when it is first drawn. A name with no file is never handed over.
+- The list of mesh names is at *(0x766A6C), 0xC bytes a name, and how many it holds at 0x766A60 [verified in the assembly].
+  A tile mesh's number is kept and used again while the list still has that name at that number, so a frame does not search
+  for each tile's.
+- 0x57EF30 (cdecl (name, load now, 1, kind)): for a name it does not know it adds an entry and, with "load now" set, reads the
+  file at once (0x57D270); otherwise the file is read when first drawn [verified in the export]. IModMeshes::Preload uses "load
+  now" so a mod's frames do not stutter (Tycoon's rides; not tested yet).
 - A tile the player has not seen is drawn with other meshes, so nothing is drawn on it.
 - Rock is different: its sides ("ROCK WALL", one piece for each that shows, turned) and its top ("ROCK TOP") are also what unseen
   tiles are drawn with [verified: Terrain.kwd, 0x43E320, 0x43E860]. `ReplaceTile` (the mesh in place of the game's, turned as it

@@ -39,7 +39,31 @@ namespace KeeperForge2 {
 			return kind == 0 ? thing : nullptr;
 		}
 
+		// Held creatures (Hold), by tag and the creature it was given to, as a tag is given again once its creature is gone.
+		struct Held {
+			std::uint16_t tag = 0;
+			const std::uint8_t* creature = nullptr;
+		};
+		std::vector<Held> held;
+		constexpr std::uint32_t PossessedFlag = 0x80;
+		bool Possessed(const std::uint8_t* creature) { return (creature[Game::Offset::CreatureFlags] & PossessedFlag) != 0; }
+		bool HeldThing(const std::uint8_t* creature) {
+			return std::ranges::find(held, creature, &Held::creature) != held.end() && !Possessed(creature);
+		}
+		using ThinkFn = std::int32_t(__fastcall*)(std::uint8_t* block);
+		ThinkFn originalThink = nullptr;
+		// A held creature does nothing of its own: as a suspended one (the think's own early return), but with its animation going on.
+		std::int32_t __fastcall ThinkDetour(std::uint8_t* block) {
+			if (!held.empty()) {
+				const std::uint8_t* creature = nullptr;
+				std::memcpy(&creature, block + Game::Offset::StateBlockCreature, sizeof(creature));
+				if (HeldThing(creature)) return 1;
+			}
+			return originalThink(block);
+		}
+
 		std::int32_t __fastcall SkipsWalkingDetour(std::uint8_t* creature) {
+			if (!held.empty() && HeldThing(creature)) return 1;
 			if (!gliding.empty() && std::ranges::find(gliding, TagOf(creature)) != gliding.end()) return 1;
 			return originalSkipsWalking(creature);
 		}
@@ -102,5 +126,42 @@ namespace KeeperForge2 {
 	void CreatureSlide::Forget() {
 		gliding.clear();
 		glidedLast.clear();
+		held.clear();
+	}
+
+	bool CreatureSlide::Hold(std::uint8_t* creature) {
+		static const bool thinkHooked = [] {
+			// sub esp, 0x14; push ebx; push ebp; push esi; mov esi, ecx; xor ebp, ebp; push edi
+			const bool hooked = Hook(Game::Address::CreatureThink, { 0x83, 0xEC, 0x14, 0x53, 0x55, 0x56, 0x8B, 0xF1, 0x33, 0xED, 0x57 },
+				reinterpret_cast<void*>(&ThinkDetour), reinterpret_cast<void**>(&originalThink));
+			if (!hooked) Logger::Warning("Creature hold: unexpected game code; creatures cannot be held.");
+			return hooked;
+		}();
+		if (creature == nullptr || !thinkHooked || !Ready() || Possessed(creature)) return false;
+		const auto tag = TagOf(creature);
+		std::erase_if(held, [tag](const Held& entry) { return entry.tag == tag; });
+		// What it was doing stops: idle (as the game's own state change, which also ends a walk), and no speed left to carry it.
+		const auto setState = Game::Resolve(Game::Address::StateBlockSetState);
+		// sub esp, 0x10; push ebx; push ebp; push esi; mov esi, ecx; push edi (CombatPitLog's hook takes the first 6 bytes)
+		static const bool stateUsable = Memory::Matches(setState + 6, { 0x8B, 0xF1, 0x57 });
+		constexpr std::int32_t StateIdle = 1;
+		using SetStateFn = std::int32_t(__fastcall*)(std::uint8_t* block, void* unused, std::int32_t state, std::int32_t* refused);
+		if (stateUsable) reinterpret_cast<SetStateFn>(setState)(creature + Game::Offset::CreatureStateBlock, nullptr, StateIdle, nullptr);
+		SetSpeed(creature, 0, 0);
+		held.push_back({ tag, creature });
+		return true;
+	}
+
+	void CreatureSlide::Release(std::uint16_t tag) {
+		std::erase_if(held, [tag](const Held& entry) { return entry.tag == tag; });
+	}
+
+	bool CreatureSlide::IsHeld(std::uint16_t tag) {
+		const auto found = std::ranges::find(held, tag, &Held::tag);
+		return found != held.end() && CreatureOfTag(tag) == found->creature && !Possessed(found->creature);
+	}
+
+	void CreatureSlide::PruneHeld() {
+		std::erase_if(held, [](const Held& entry) { return CreatureOfTag(entry.tag) != entry.creature || Possessed(entry.creature); });
 	}
 }

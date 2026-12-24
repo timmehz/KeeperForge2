@@ -25,14 +25,16 @@ namespace KeeperForge2 {
 		// In the order of SessionOption. The flags go in free bytes of the lobby's creature list: the first row's byte + 2
 		// (0x40 there is ModCheck's), and for newer options row 6's byte + 4 (hero rows use bytes 2 and 3, room_limit row
 		// 5's byte 4, ModCheck rows 1 to 4, co-op rows 0 to 2).
+		// [user, 2026-12-17] 0x08 and 0x10 were mercenary-portal-stone-knights and mercenary-portal-royals, now gone (to be the
+		// level editor's); their bits are left unused.
 		constexpr std::array<OptionInfo, 7> Options = { {
 			{ "mercenary-portal-spawns", "normal", "mercenary", "off", 0x01 },
 			{ "mercenary-portal-spawns", "off", "mercenary", "normal", 0x02 },
 			{ "keeper-dwarf-workers", "on", "off", nullptr, 0x04 },
-			{ "mercenary-portal-stone-knights", "off", "on", nullptr, 0x08 },
-			{ "mercenary-portal-royals", "off", "on", nullptr, 0x10 },
 			{ "create-imp-price-rises", "off", "on", nullptr, 0x20 },
 			{ "melee-bonus-damage", "off", "on", nullptr, 0x01, 1 },
+			{ "slow-creatures-faster", "on", "off", nullptr, 0x02, 1 },
+			{ "ranged-level-damage", "on", "off", nullptr, 0x04, 1 },
 		} };
 		// Set whenever a flags byte was written, as a list that was never written holds zeros.
 		constexpr std::uint8_t WrittenFlag = 0x80;
@@ -45,6 +47,7 @@ namespace KeeperForge2 {
 		bool sessionKnown = false;
 		std::vector<void (*)()> levelStartCallbacks;
 		std::vector<void (*)(void*)> worldSetupCallbacks;
+		std::vector<void (*)(void*)> worldReadyCallbacks;
 		std::vector<void (*)(std::uint8_t*)> lobbyWriteCallbacks;
 		std::vector<void (*)(const std::uint8_t*)> lobbyReadCallbacks;
 
@@ -115,7 +118,9 @@ namespace KeeperForge2 {
 			Logger::Info(text + (multiplayer ? (sessionKnown ? " (the host's)." : " (the host's were not received; this machine's).") : "."));
 			for (const auto callback : worldSetupCallbacks) { callback(world); }
 			for (const auto callback : levelStartCallbacks) { callback(); }
-			return originalWorldSetup(world);
+			const auto result = originalWorldSetup(world);
+			for (const auto callback : worldReadyCallbacks) { callback(world); }
+			return result;
 		}
 
 		bool Hook(std::uintptr_t target, void* detour, void** original) {
@@ -140,6 +145,7 @@ namespace KeeperForge2 {
 	bool SessionOptions::UsesSessionValues() { return installed && Multiplayer() && sessionKnown; }
 	void SessionOptions::OnLevelStart(void (*callback)()) { levelStartCallbacks.push_back(callback); }
 	void SessionOptions::OnWorldSetup(void (*callback)(void* world)) { worldSetupCallbacks.push_back(callback); }
+	void SessionOptions::OnWorldReady(void (*callback)(void* world)) { worldReadyCallbacks.push_back(callback); }
 	void SessionOptions::OnLobbyWrite(void (*callback)(std::uint8_t* frontEnd)) { lobbyWriteCallbacks.push_back(callback); }
 	void SessionOptions::OnLobbyRead(void (*callback)(const std::uint8_t* frontEnd)) { lobbyReadCallbacks.push_back(callback); }
 

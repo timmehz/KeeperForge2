@@ -10,12 +10,15 @@ value is used, otherwise this machine's config.yml.
 | MercenaryPortalNormal | `mercenary-portal-spawns: normal` (default mercenary) | 0x01 |
 | MercenaryPortalOff | `mercenary-portal-spawns: off` | 0x02 |
 | KeeperDwarfWorkers | `keeper-dwarf-workers: on` (default off) | 0x04 |
-| StoneKnightsOff | `mercenary-portal-stone-knights: off` (default on) | 0x08 |
-| RoyalsOff | `mercenary-portal-royals: off` (default on) | 0x10 |
+| (unused, 2026-12-17) | was `mercenary-portal-stone-knights: off` | 0x08 |
+| (unused, 2026-12-17) | was `mercenary-portal-royals: off` | 0x10 |
 | CreateImpFlatPrice | `create-imp-price-rises: off` (default on) | 0x20 |
 | NoMeleeBonusDamage | `melee-bonus-damage: off` (default on; Flame's disable_bonus_damage) | 0x01 of the second byte |
+| SlowCreaturesFaster | `slow-creatures-faster: on` (default on; [creature-balance.md](creature-balance.md)) | 0x02 of the second byte |
+| RangedLevelDamage | `ranged-level-damage: on` (default on; [creature-balance.md](creature-balance.md)) | 0x04 of the second byte |
 
-The rooms for each hero (`mercenary-portal-*-room-ids`) are session values too. See
+The rooms for each hero are session values too (the defaults for now; config.yml no longer sets them, the
+level editor is to). See
 [mercenary-portal.md](mercenary-portal.md). So is `room_limit` (96 to 252, a number of its own, see
 [game-fixes.md](game-fixes.md), "Room limit").
 

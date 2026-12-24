@@ -1,10 +1,12 @@
 #include "MercenaryPortal.h"
-#include "Config.h"
 #include "CreatureFixes.h"
 #include "GameAddresses.h"
 #include "HookManager.h"
+#include "Config.h"
 #include "Logger.h"
 #include "Memory.h"
+#include "StringUtils.h"
+#include "ModPictures.h"
 #include "RoomRegistry.h"
 #include "SessionOptions.h"
 #include <algorithm>
@@ -24,36 +26,35 @@ namespace KeeperForge2 {
 		template<typename T> T Load(const std::uint8_t* at) { T value{}; std::memcpy(&value, at, sizeof(T)); return value; }
 		template<typename T> void Store(std::uint8_t* at, T value) { std::memcpy(at, &value, sizeof(T)); }
 
-		// Who the portal brings, and the rooms each needs (any size) by default: config.yml can change them. Creature and
-		// room type ids: see docs/game/mercenary-portal.md.
+		// Who the portal brings, and the rooms each needs (any size). [user, 2026-12-17] No longer set in config.yml: the
+		// rooms are to be set per level in the level editor (not done yet), so these are used for now. Creature and room
+		// type ids: see docs/game/mercenary-portal.md.
 		using Rooms = std::array<std::uint8_t, 2>; // 0 = none
 		struct PortalCreature {
 			const char* name;
 			std::uint8_t type;
 			bool royal;
-			const char* roomsKey;
 			Rooms defaultRooms;
 		};
 		using namespace Game;
-		constexpr const char* RoyalRoomsKey = "mercenary-portal-royal-room-ids";
 		constexpr PortalCreature PortalCreatures[] = {
-			{ "Wizard", Creature::Wizard, false, "mercenary-portal-wizard-room-ids", { Room::Library, 0 } },
-			{ "Guard", Creature::Guard, false, "mercenary-portal-guard-room-ids", { Room::Training_Room, 0 } },
-			{ "Giant", Creature::Giant, false, "mercenary-portal-giant-room-ids", { Room::Work_Shop, 0 } },
-			{ "Thief", Creature::Thief, false, "mercenary-portal-thief-room-ids", { Room::Casino, 0 } },
-			{ "Knight", Creature::Knight, false, "mercenary-portal-knight-room-ids", { Room::Combat_Pit, 0 } },
-			{ "Elven Archer", Creature::Elven_Archer, false, "mercenary-portal-elven-archer-room-ids", { Room::Guard_Room, 0 } },
-			{ "Monk", Creature::Monk, false, "mercenary-portal-monk-room-ids", { Room::Graveyard, 0 } },
-			{ "Fairy", Creature::Fairy, false, "mercenary-portal-fairy-room-ids", { Room::Temple, 0 } },
-			{ "Royal Guard", Creature::Royal_Guard, false, "mercenary-portal-royal-guard-room-ids", { Room::Torture_Chamber, Room::Training_Room } },
-			{ "Stone Knight", Creature::Stone_Knight, false, "mercenary-portal-stone-knight-room-ids", { Room::Torture_Chamber, Room::Combat_Pit } },
+			{ "Wizard", Creature::Wizard, false, { Room::Library, 0 } },
+			{ "Guard", Creature::Guard, false, { Room::Training_Room, 0 } },
+			{ "Giant", Creature::Giant, false, { Room::Work_Shop, 0 } },
+			{ "Thief", Creature::Thief, false, { Room::Casino, 0 } },
+			{ "Knight", Creature::Knight, false, { Room::Combat_Pit, 0 } },
+			{ "Elven Archer", Creature::Elven_Archer, false, { Room::Guard_Room, 0 } },
+			{ "Monk", Creature::Monk, false, { Room::Graveyard, 0 } },
+			{ "Fairy", Creature::Fairy, false, { Room::Temple, 0 } },
+			{ "Royal Guard", Creature::Royal_Guard, false, { Room::Torture_Chamber, Room::Training_Room } },
+			{ "Stone Knight", Creature::Stone_Knight, false, { Room::Torture_Chamber, Room::Combat_Pit } },
 			// One of these per keeper per game. By default the first room is the Lair, which gives each the same weight,
 			// so the game's pick among them is even.
-			{ "Lord of the Land", Creature::Lord_Of_The_Land, true, RoyalRoomsKey, { Room::Lair, Room::Hatchery } },
-			{ "King Reginald", Creature::King_Reginald, true, RoyalRoomsKey, { Room::Lair, Room::Hatchery } },
-			{ "Prince Tristran", Creature::Prince_Tristran, true, RoyalRoomsKey, { Room::Lair, Room::Hatchery } },
-			{ "Prince Felix", Creature::Prince_Felix, true, RoyalRoomsKey, { Room::Lair, Room::Hatchery } },
-			{ "Prince Balder", Creature::Prince_Balder, true, RoyalRoomsKey, { Room::Lair, Room::Hatchery } },
+			{ "Lord of the Land", Creature::Lord_Of_The_Land, true, { Room::Lair, Room::Hatchery } },
+			{ "King Reginald", Creature::King_Reginald, true, { Room::Lair, Room::Hatchery } },
+			{ "Prince Tristran", Creature::Prince_Tristran, true, { Room::Lair, Room::Hatchery } },
+			{ "Prince Felix", Creature::Prince_Felix, true, { Room::Lair, Room::Hatchery } },
+			{ "Prince Balder", Creature::Prince_Balder, true, { Room::Lair, Room::Hatchery } },
 		};
 		constexpr std::size_t PortalCreatureCount = std::size(PortalCreatures);
 		bool IsRoyal(std::uint8_t type) {
@@ -63,7 +64,8 @@ namespace KeeperForge2 {
 			return false;
 		}
 
-		// The rooms by config.yml, and the ones the host sent.
+		// The rooms this machine uses (the defaults above), and the ones the host sent (the same unless the host's
+		// KeeperForge2 differs; kept in the lobby so a level's own rooms can travel the same way later).
 		std::array<Rooms, PortalCreatureCount> localRooms{};
 		std::array<Rooms, PortalCreatureCount> sessionRooms{};
 		const Rooms& RoomsOf(const PortalCreature& creature) {
@@ -82,43 +84,8 @@ namespace KeeperForge2 {
 			{ Room::Combat_Pit, "Combat Pit" }, { Room::Temple, "Temple" }, { Room::Hero_Gate_Final, "Hero Gate [Final]" },
 			{ Room::Hero_Gate_2x2, "Hero Gate [2x2]" }, { Room::Hero_Gate_3x1, "Hero Gate [3x1]" }, { Room::Hero_Portal, "Hero Portal" },
 		};
-		// "6" or "12 + 16". False if it is not one or two known room ids.
-		bool ParseRooms(const std::string& text, Rooms& rooms) {
-			rooms = {};
-			std::size_t count = 0;
-			std::string number;
-			const auto addNumber = [&] {
-				if (number.empty() || number.size() > 3 || count == rooms.size()) return false;
-				const int id = std::stoi(number);
-				number.clear();
-				for (const auto& known : KnownRooms) {
-					if (known.id == id) {
-						rooms[count++] = known.id;
-						return true;
-					}
-				}
-				return false;
-			};
-			for (const char c : text) {
-				if (c == '+') {
-					if (!addNumber()) return false;
-				}
-				else if (std::isdigit(static_cast<unsigned char>(c))) { number += c; }
-				else if (c != ' ' && c != '\t') { return false; }
-			}
-			return addNumber();
-		}
 		void LoadRooms() {
-			for (std::size_t i = 0; i < PortalCreatureCount; ++i) {
-				const auto& creature = PortalCreatures[i];
-				const std::string text = Config::GetString(creature.roomsKey, "");
-				if (ParseRooms(text, localRooms[i])) continue;
-				localRooms[i] = creature.defaultRooms;
-				// The royals share a key: once is enough.
-				if (i == 0 || std::string_view(creature.roomsKey) != PortalCreatures[i - 1].roomsKey) {
-					Logger::Warning(std::string("Mercenary Portal: ") + creature.roomsKey + " '" + text + "' in config.yml is not one or two known room ids, using the default.");
-				}
-			}
+			for (std::size_t i = 0; i < PortalCreatureCount; ++i) localRooms[i] = PortalCreatures[i].defaultRooms;
 			sessionRooms = localRooms;
 		}
 
@@ -152,8 +119,7 @@ namespace KeeperForge2 {
 			if (!portal.active) return GameMercenary(data) ? 1 : 0;
 			const auto found = portal.creatures.find(data);
 			if (found != portal.creatures.end()) {
-				if (found->second->royal) return portal.royalAllowed ? 1 : 0;
-				return found->second->type == Creature::Stone_Knight && SessionOptions::Get(SessionOption::StoneKnightsOff) ? 0 : 1;
+				return found->second->royal ? (portal.royalAllowed ? 1 : 0) : 1;
 			}
 			return !SessionOptions::Get(SessionOption::MercenaryPortalNormal) && GameMercenary(data) ? 1 : 0;
 		}
@@ -202,7 +168,32 @@ namespace KeeperForge2 {
 		}
 
 		// Making a creature a mercenary also draws it with the mercenary textures (texture bank 1). These types have
-		// none, so they came out white: they keep the mercenary mark but are drawn with their normal textures.
+		// none, so they came out white: they keep the mercenary mark but are drawn with their normal textures. The Dwarf's
+		// "unique_" textures are blank, but the texture file has an unused mercenary look of it (Mercenary_DWARFback and
+		// Mercenary_DWARFfrnt), used for its bank 1 since 2026-12-23 (dwarfLook) with mercenary-portal-look: alternate.
+		bool dwarfLook = false;
+		// [user, 2026-12-23] The texture file's unused mercenary looks (Mercenary_<name>), found by thesoles, used in place of the
+		// game's own (unique_<name>) with mercenary-portal-look: alternate. The Guard and Knight have only a front: their back
+		// stays the game's. The names are the heroes' mesh textures [verified: their PoseFrame meshes].
+		constexpr std::string_view AlternateLooks[] = {
+			"ArcherBack", "ArcherFront", "DWARFback", "DWARFfrnt", "fairyBack", "fairyfrnt", "GiantBack", "GiantFrnt", "GuardBack", "GuardFrnt",
+			"KnightBack", "KnightFrnt", "MonkBack", "Monkfront", "RoyGuardBack", "RoyGuardFrnt", "THIEFback", "THIEFfront", "WizBack", "Wizfront",
+		};
+		void UseAlternateLooks() {
+			// [user, 2026-12-23] Only with mercenary-portal-spawns: mercenary too (the launcher hides the look otherwise); with
+			// normal or off every hero and Dwarf keeps the game's own look.
+			if (StringUtils::ToLower(Config::GetString("mercenary-portal-look", "normal")) != "alternate"
+				|| StringUtils::ToLower(Config::GetString("mercenary-portal-spawns", "mercenary")) != "mercenary") return;
+			for (const auto name : AlternateLooks) {
+				const std::string own(name);
+				if (!ModPictures::UseForBank(own.c_str(), ("Mercenary_" + own).c_str())) {
+					Logger::Warning("Mercenary Portal: unexpected texture code, mercenaries keep the game's own look.");
+					return;
+				}
+			}
+			dwarfLook = true;
+			Logger::Info("Mercenary Portal: mercenary heroes have the alternate look.");
+		}
 		bool HasMercenaryTextures(std::uint8_t type) {
 			switch (type) {
 				case Creature::King_Reginald:
@@ -211,10 +202,36 @@ namespace KeeperForge2 {
 				case Creature::Prince_Felix:
 				case Creature::Prince_Tristran:
 				case Creature::Stone_Knight:
-				case Creature::Dwarf:
 					return false;
+				case Creature::Dwarf:
+					return dwarfLook;
 				default:
 					return true;
+			}
+		}
+		// [user, 2026-12-23] With the alternate look, a keeper's Dwarfs (its workers with keeper-dwarf-workers, or any it has)
+		// are drawn with the mercenary Dwarf's textures too; the heroes' own Dwarfs stay as they are. Only the look: texture
+		// bank 1, nothing the game plays by.
+		bool KeeperDwarf(const std::uint8_t* creature) {
+			// The level's own setting too (the host's in multiplayer): with normal or off the keepers' Dwarfs look as usual.
+			if (!dwarfLook || creature == nullptr || creature[Offset::CreatureType] != Creature::Dwarf
+				|| SessionOptions::Get(SessionOption::MercenaryPortalNormal) || SessionOptions::Get(SessionOption::MercenaryPortalOff)) return false;
+			const auto owner = static_cast<std::uint16_t>(Load<std::uint16_t>(creature + Offset::CreatureOwner) & TagMask);
+			return owner != 0 && owner != (Memory::Read<std::uint16_t>(Resolve(Address::GoodPlayerTag)) & TagMask)
+				&& owner != (Memory::Read<std::uint16_t>(Resolve(Address::NeutralPlayerTag)) & TagMask);
+		}
+		void DressKeeperDwarf(std::uint8_t* creature) {
+			if (KeeperDwarf(creature)) creature[Offset::CreatureTextureBank] = 1;
+		}
+		// At each level start and saved game load: the keepers' Dwarfs already there.
+		void DressKeeperDwarfs(void*) {
+			if (!dwarfLook) return;
+			const auto* inUse = reinterpret_cast<const std::uint8_t*>(Resolve(Address::ThingInUse));
+			auto* const* things = reinterpret_cast<std::uint8_t* const*>(Resolve(Address::ThingTable));
+			const auto creatureVtable = Resolve(Address::CreatureVtable);
+			for (std::uint32_t tag = 1; tag <= TagMask; ++tag) {
+				auto* thing = inUse[tag] != 0 ? things[tag] : nullptr;
+				if (thing != nullptr && Load<std::uintptr_t>(thing) == creatureVtable) DressKeeperDwarf(thing);
 			}
 		}
 		using SetMercenaryFn = void(__fastcall*)(std::uint8_t* creature, void* unused, std::int32_t on);
@@ -222,12 +239,14 @@ namespace KeeperForge2 {
 		void __fastcall SetMercenaryDetour(std::uint8_t* creature, void* unused, std::int32_t on) {
 			originalSetMercenary(creature, unused, on);
 			if (on != 0 && !HasMercenaryTextures(creature[Offset::CreatureType])) creature[Offset::CreatureTextureBank] = 0;
+			DressKeeperDwarf(creature);
 		}
 
 		// The Hand of Evil draws a creature it holds with a texture bank of its own, set the same way when it is picked
 		// up: mercenaries without mercenary textures keep the normal ones there too.
 		constexpr std::uint32_t MercenaryStateFlag = 0x200;
 		std::int32_t __cdecl HandUsesMercenaryTextures(const std::uint8_t* creature) {
+			if (KeeperDwarf(creature)) return 1;
 			return (Load<std::uint32_t>(creature + Offset::CreatureStateFlags) & MercenaryStateFlag) != 0 && HasMercenaryTextures(creature[Offset::CreatureType]) ? 1 : 0;
 		}
 		std::uintptr_t handNormal = 0;
@@ -274,13 +293,11 @@ namespace KeeperForge2 {
 		void LogStatus(const std::uint8_t* player, bool royalAllowed) {
 			const auto number = player[Offset::PlayerNumber];
 			const auto inPool = reinterpret_cast<InPoolFn>(Resolve(Address::CreaturePoolHas));
-			const bool stoneKnightsOff = SessionOptions::Get(SessionOption::StoneKnightsOff);
 			std::string notListed;
 			std::string waiting;
 			std::string ready;
 			for (const auto& creature : PortalCreatures) {
 				if (creature.royal && !royalAllowed) continue;
-				if (creature.type == Creature::Stone_Knight && stoneKnightsOff) continue;
 				const std::string name = std::string(creature.name) + " (" + std::to_string(creature.type) + ")";
 				// Royals do not use the pool.
 				if (!creature.royal && inPool(player + Offset::PlayerCreaturePool, nullptr, creature.type) == 0) {
@@ -297,7 +314,7 @@ namespace KeeperForge2 {
 			const std::string status = "ready: " + (ready.empty() ? std::string("none") : ready)
 				+ "; waiting for rooms: " + (waiting.empty() ? std::string("none") : waiting)
 				+ "; none left in the creature list (lobby/map number, minus those alive): " + (notListed.empty() ? std::string("none") : notListed)
-				+ "; royal: " + (SessionOptions::Get(SessionOption::RoyalsOff) ? "off" : royalAllowed ? "not had yet" : "already had");
+				+ "; royal: " + (royalAllowed ? "not had yet" : "already had");
 			if (status == lastStatus[number]) return;
 			lastStatus[number] = status;
 			Logger::Debug("Mercenary Portal (player " + std::to_string(number) + "): " + status + ".");
@@ -312,7 +329,8 @@ namespace KeeperForge2 {
 
 		// ---- The lobby's creature list (skirmish and multiplayer setup): each row sets how many of a creature type each
 		// keeper may get; at level start it becomes every keeper's creature pool. The game lists only creatures that come
-		// through the keeper Portal, so the heroes are added, starting at HeroLobbyDefault each. For heroes the number is
+		// through the keeper Portal, so the heroes are added, at the game's own 0 ([user, 2026-12-17]: how many is the player's,
+		// in the lobby, or the level's; they used to start at 16). For heroes the number is
 		// how many may be alive at a time (see the portal below); the royals are not listed (one per keeper per game).
 		//
 		// A joining player ignores the host's message unless the lists are the same size, so a setting cannot simply leave
@@ -335,7 +353,7 @@ namespace KeeperForge2 {
 		}
 		std::uint32_t RowsToShow(const std::uint8_t* types, std::uint32_t rows) {
 			if (!rowsCanBeHidden) return rows;
-			const int highestClass = SessionOptions::GetLocal(SessionOption::MercenaryPortalOff) ? 0 : SessionOptions::GetLocal(SessionOption::StoneKnightsOff) ? 1 : 2;
+			const int highestClass = SessionOptions::GetLocal(SessionOption::MercenaryPortalOff) ? 0 : 2;
 			std::uint32_t shown = 0;
 			for (std::uint32_t i = 0; i < rows; ++i) {
 				if (RowClass(types[i]) <= highestClass) ++shown;
@@ -433,7 +451,7 @@ namespace KeeperForge2 {
 			return result;
 		}
 		// The game's settings make the lobby's list (count entries of { type, count, ... }), all zero: always with room for
-		// every row, then only the rows this machine's settings show are counted. Our heroes start at HeroLobbyDefault.
+		// every row, then only the rows this machine's settings show are counted. The heroes keep the game's 0.
 		using MakeCreatureListFn = void(__fastcall*)(void* gameConfig, void* unused, std::uint8_t** frontEndList, std::uint32_t count);
 		MakeCreatureListFn originalMakeCreatureList = nullptr;
 		void __fastcall MakeCreatureListDetour(void* gameConfig, void* unused, std::uint8_t** frontEndList, std::uint32_t count) {
@@ -448,36 +466,7 @@ namespace KeeperForge2 {
 			auto* frontEnd = reinterpret_cast<std::uint8_t*>(frontEndList) - Offset::LobbyCreatureList;
 			const auto* types = *reinterpret_cast<const std::uint8_t* const*>(frontEnd + Offset::LobbyCreatureTypes);
 			if (types == nullptr) return;
-			for (std::uint32_t i = 0; i < rows; ++i) {
-				if (IsListedHero(types[i])) (*frontEndList)[i * CreatureListEntrySize + 1] = HeroLobbyDefault;
-			}
 			SetShownRows(frontEnd, RowsToShow(types, rows));
-		}
-
-		// Choosing a map sets the lobby list's numbers from the level files (0x53F150, thiscall (front end; map name,
-		// flag) ret 8): with flag 0 every row is set to 0 (0x5488A0) and GlobalVariables.kwd is read, otherwise the map's
-		// own file; their creature pool entries set the rows of their types (0x53F600, 0x548E70). The Stone Knight is no
-		// keeper creature, so neither file gives it any and its row stayed at 0: none could ever come through the portal.
-		// Afterwards, a Stone Knight row left at 0 gets the heroes' starting number, while Stone Knights are on.
-		using LevelPoolLoadFn = std::int32_t(__fastcall*)(std::uint8_t* frontEnd, void* unused, const char* mapName, std::int32_t flag);
-		LevelPoolLoadFn originalLevelPoolLoad = nullptr;
-		std::int32_t __fastcall LevelPoolLoadDetour(std::uint8_t* frontEnd, void* unused, const char* mapName, std::int32_t flag) {
-			const auto result = originalLevelPoolLoad(frontEnd, unused, mapName, flag);
-			if (frontEnd == nullptr || SessionOptions::GetLocal(SessionOption::StoneKnightsOff)) return result;
-			auto* rows = *reinterpret_cast<std::uint8_t* const*>(frontEnd + Offset::LobbyCreatureList);
-			const auto* types = *reinterpret_cast<const std::uint8_t* const*>(frontEnd + Offset::LobbyCreatureTypes);
-			if (rows == nullptr || types == nullptr) return result;
-			const auto count = (std::max)(Load<std::uint32_t>(frontEnd + Offset::LobbyCreatureCount), allRows);
-			for (std::uint32_t row = 0; row < count; ++row) {
-				if (types[row] != Creature::Stone_Knight) continue;
-				auto& number = rows[row * CreatureListEntrySize + 1];
-				if (number == 0) {
-					number = HeroLobbyDefault;
-					Logger::Debug("Mercenary Portal: the level files give the Stone Knight none; its lobby row is set to "
-						+ std::to_string(HeroLobbyDefault) + ".");
-				}
-			}
-			return result;
 		}
 
 		// ---- The player's creature pool, as the portal reads it: count + 0xC, entries + 0x10 of { type, int number }.
@@ -544,7 +533,7 @@ namespace KeeperForge2 {
 				const auto owned = static_cast<std::int32_t>(OwnedOfType(player, creature.type));
 				Store<std::int32_t>(entry + 1, limit > owned ? limit - owned : 0);
 			}
-			const bool royalAllowed = !royalGiven[number] && !SessionOptions::Get(SessionOption::RoyalsOff);
+			const bool royalAllowed = !royalGiven[number];
 			LogStatus(player, royalAllowed);
 			portal.active = true;
 			portal.royalAllowed = royalAllowed;
@@ -602,6 +591,8 @@ namespace KeeperForge2 {
 		}
 	}
 
+	void MercenaryPortal::OnCreatureMade(std::uint8_t* creature) { DressKeeperDwarf(creature); }
+
 	void MercenaryPortal::Install() {
 		LoadRooms();
 		const auto tick = Resolve(Address::PortalAttraction);
@@ -634,10 +625,12 @@ namespace KeeperForge2 {
 			|| !Memory::WriteJump(mercenaryFlagSite, reinterpret_cast<const void*>(&MercenaryFlagStub), 6)) {
 			Logger::Warning("Mercenary Portal: unexpected arrival code, heroes always arrive as mercenaries.");
 		}
+		UseAlternateLooks();
+		SessionOptions::OnWorldReady(&DressKeeperDwarfs);
 		const auto setMercenary = Resolve(Address::SetCreatureMercenary);
 		if (!Memory::Matches(setMercenary, { 0x8B, 0x44, 0x24, 0x04, 0x56, 0x8B, 0xB1, 0xEA, 0x03, 0x00, 0x00 })
 			|| !Hook(setMercenary, reinterpret_cast<void*>(&SetMercenaryDetour), reinterpret_cast<void**>(&originalSetMercenary))) {
-			Logger::Warning("Mercenary Portal: unexpected mercenary code, royals, Stone Knights and Dwarfs may be drawn white as mercenaries.");
+			Logger::Warning("Mercenary Portal: unexpected mercenary code, royals and Stone Knights may be drawn white as mercenaries.");
 		}
 		// EAX, ECX and EDX are loaded again after the test, so the stub may use them.
 		const auto handTest = Resolve(Address::HandMercenaryTest);
@@ -647,7 +640,7 @@ namespace KeeperForge2 {
 			|| !Memory::Matches(handNormal, { 0xC6, 0x87, 0x64, 0x10, 0x00, 0x00, 0x00, 0xEB, 0x07 })
 			|| !Memory::Matches(handMercenary, { 0xC6, 0x87, 0x64, 0x10, 0x00, 0x00, 0x01 })
 			|| !Memory::WriteJump(handTest, reinterpret_cast<const void*>(&HandMercenaryStub), 11)) {
-			Logger::Warning("Mercenary Portal: unexpected hand code, royals, Stone Knights and Dwarfs may be drawn white in the hand as mercenaries.");
+			Logger::Warning("Mercenary Portal: unexpected hand code, royals and Stone Knights may be drawn white in the hand as mercenaries.");
 		}
 		const auto poolHas = Resolve(Address::CreaturePoolHas);
 		if (!Memory::Matches(poolHas, { 0x8B, 0x54, 0x24, 0x04, 0x56, 0x8B, 0x71, 0x0C })
@@ -662,7 +655,7 @@ namespace KeeperForge2 {
 			Logger::Warning("Mercenary Portal: unexpected lobby code, the heroes are not in the lobby's creature list.");
 		}
 		else if (!Hook(makeList, reinterpret_cast<void*>(&MakeCreatureListDetour), reinterpret_cast<void**>(&originalMakeCreatureList))) {
-			Logger::Warning("Mercenary Portal: could not hook the lobby's creature list, the heroes start at 0 there.");
+			Logger::Warning("Mercenary Portal: could not hook the lobby's creature list, the heroes stay in it even when turned off.");
 		}
 		else {
 			// "cmp eax, edx; jnz" to the rejected path.
@@ -675,11 +668,6 @@ namespace KeeperForge2 {
 				Logger::Warning("Mercenary Portal: unexpected lobby message code, the heroes stay in the lobby's creature list even when turned off.");
 			}
 		}
-		const auto levelPoolLoad = Resolve(Address::LevelPoolLoad);
-		if (!Memory::Matches(levelPoolLoad, { 0x6A, 0xFF, 0x68, 0x4B, 0xDE, 0x64, 0x00, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00 })
-			|| !Hook(levelPoolLoad, reinterpret_cast<void*>(&LevelPoolLoadDetour), reinterpret_cast<void**>(&originalLevelPoolLoad))) {
-			Logger::Warning("Mercenary Portal: unexpected map setup code, Stone Knights keep the level files' number (usually none).");
-		}
 		SessionOptions::OnLobbyWrite(&WriteRoomsToList);
 		SessionOptions::OnLobbyRead(&ReadRoomsFromList);
 		SessionOptions::OnLevelStart(&OnLevelStart);
@@ -687,8 +675,6 @@ namespace KeeperForge2 {
 			Logger::Info("Mercenary Portal: off, the game's own rules (in multiplayer the host's setting is used).");
 			return;
 		}
-		Logger::Info(std::string("Mercenary Portal: heroes by room; Stone Knights ") + (SessionOptions::Get(SessionOption::StoneKnightsOff) ? "off" : "on")
-			+ "; one royal per keeper " + (SessionOptions::Get(SessionOption::RoyalsOff) ? "off" : "on")
-			+ "; the game's own mercenaries " + (SessionOptions::Get(SessionOption::MercenaryPortalNormal) ? "off" : "on") + " (in multiplayer the host's settings are used).");
+		Logger::Info(std::string("Mercenary Portal: heroes by room; one royal per keeper; the game's own mercenaries ") + (SessionOptions::Get(SessionOption::MercenaryPortalNormal) ? "off" : "on") + " (in multiplayer the host's settings are used).");
 	}
 }

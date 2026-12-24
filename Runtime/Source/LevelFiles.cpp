@@ -1231,9 +1231,9 @@ namespace KeeperForge2::LevelFiles {
 	}
 
 	bool WriteThumbnail(const MapData& map, const std::wstring& name, std::string& error) {
-		// The game's own are <name>144.bmp in Data\editor\maps\Thumbnails, read at 0x53F7F0. 144 pixels a side, 24 bits.
-		// [unverified: their size and depth, as the game's own could not be opened here]
-		constexpr std::int32_t Side = 144;
+		// The game's own are <name>144.bmp in Data\editor\maps\Thumbnails, read at 0x53F7F0: 128 pixels a side, 24 bits, despite the
+		// name (every stock one is 49206 bytes: 54 of headers and 128 * 128 * 3).
+		constexpr std::int32_t Side = 128;
 		struct Color { std::uint8_t r, g, b; };
 		const auto ownerColor = [](std::uint8_t owner) -> Color {
 			switch (owner) {

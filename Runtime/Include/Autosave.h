@@ -8,5 +8,7 @@ namespace KeeperForge2 {
 	class Autosave {
 		public:
 			static void Install();
+			// autosave and autosave_keep read again from config.yml (ConfigReload).
+			static void Reload();
 	};
 }

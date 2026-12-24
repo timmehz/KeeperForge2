@@ -1,0 +1,76 @@
+#version 450
+// Bloom (see BloomSettings in Backend.h and docs/game/renderer.md), kept in step with BloomHlsl in
+// RendererCore/Source/BloomHlsl.h. One shader for the three passes, picked by settings.pass: 0 the bright parts of the
+// frame, 1 a Gaussian blur across, 2 a Gaussian blur down that writes the texture's pixels (BGRA) for the copy into it.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D frame;
+layout(std430, binding = 1) buffer Bright { vec4 bright[]; };
+layout(std430, binding = 2) buffer Blurred { vec4 blurred[]; };
+layout(std430, binding = 3) writeonly buffer Result { uint result[]; };
+
+// BloomSettings in Backend.h (48 bytes).
+layout(push_constant) uniform Settings {
+	uvec2 size;
+	vec2 frameSize;
+	float threshold;
+	float knee;
+	float strength;
+	float radius;
+	uint pass;
+} settings;
+
+const int MostReach = 16;
+
+float Weight(int offset, float sigma) {
+	return exp(-float(offset * offset) / (2.0 * sigma * sigma));
+}
+
+void main() {
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 size = ivec2(settings.size);
+	if (pixel.x >= size.x || pixel.y >= size.y) return;
+	int index = pixel.y * size.x + pixel.x;
+	if (settings.pass == 0u) {
+		// The 4x4 frame pixels under this result pixel (four linear reads), kept by how far the brightest channel is over
+		// the threshold, softly around it (the knee).
+		vec2 cell = 1.0 / vec2(size);
+		vec2 middle = (vec2(pixel) + 0.5) * cell;
+		vec2 quarter = cell * 0.25;
+		vec3 color = textureLod(frame, middle + vec2(-quarter.x, -quarter.y), 0.0).rgb;
+		color += textureLod(frame, middle + vec2(quarter.x, -quarter.y), 0.0).rgb;
+		color += textureLod(frame, middle + vec2(-quarter.x, quarter.y), 0.0).rgb;
+		color += textureLod(frame, middle + vec2(quarter.x, quarter.y), 0.0).rgb;
+		color *= 0.25;
+		float brightest = max(color.r, max(color.g, color.b));
+		float knee = max(settings.knee, 1e-4);
+		float soft = clamp(brightest - settings.threshold + knee, 0.0, 2.0 * knee);
+		soft = soft * soft / (4.0 * knee);
+		float share = max(soft, brightest - settings.threshold) / max(brightest, 1e-4);
+		bright[index] = vec4(color * clamp(share, 0.0, 1.0), 1.0);
+		return;
+	}
+	float sigma = max(settings.radius, 0.5);
+	int reach = min(int(ceil(sigma * 2.5)), MostReach);
+	vec3 sum = vec3(0.0);
+	float weights = 0.0;
+	if (settings.pass == 1u) {
+		for (int offset = -reach; offset <= reach; ++offset) {
+			int x = clamp(pixel.x + offset, 0, size.x - 1);
+			float weight = Weight(offset, sigma);
+			sum += bright[pixel.y * size.x + x].rgb * weight;
+			weights += weight;
+		}
+		blurred[index] = vec4(sum / weights, 1.0);
+		return;
+	}
+	for (int offset = -reach; offset <= reach; ++offset) {
+		int y = clamp(pixel.y + offset, 0, size.y - 1);
+		float weight = Weight(offset, sigma);
+		sum += blurred[y * size.x + pixel.x].rgb * weight;
+		weights += weight;
+	}
+	uvec3 bytes = uvec3(clamp(sum / weights * settings.strength, 0.0, 1.0) * 255.0 + 0.5);
+	// BGRA in memory: blue in the low byte.
+	result[index] = 0xFF000000u | (bytes.r << 16) | (bytes.g << 8) | bytes.b;
+}

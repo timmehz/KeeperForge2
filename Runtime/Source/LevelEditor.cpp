@@ -29,6 +29,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <span>
 #include <string_view>
 #include <unordered_set>
 #include <utility>
@@ -2672,6 +2673,29 @@ namespace KeeperForge2 {
 			}
 			return ordered;
 		}
+		// The Workshop tab's order, the user's: doors on the first row, traps from the next, each by its name in Doors.kwd and
+		// Traps.kwd. Any other (the heroes' doors and traps, those mods add) comes after its row's own, in the list's order.
+		std::vector<EditorPanel::Item> InNameOrder(std::vector<EditorPanel::Item> items, std::span<const std::string_view> names, bool startsRow) {
+			std::vector<EditorPanel::Item> ordered;
+			std::vector<bool> taken(items.size(), false);
+			for (const auto name : names) {
+				for (std::size_t i = 0; i < items.size(); ++i) {
+					// Some names in the files end in a space.
+					std::string_view own = items[i].name;
+					while (!own.empty() && own.back() == ' ') own.remove_suffix(1);
+					if (taken[i] || own != name) continue;
+					taken[i] = true;
+					ordered.push_back(items[i]);
+					break;
+				}
+			}
+			for (std::size_t i = 0; i < items.size(); ++i) if (!taken[i]) ordered.push_back(items[i]);
+			if (!ordered.empty()) ordered.front().startsRow = startsRow;
+			return ordered;
+		}
+		constexpr std::array<std::string_view, 6> WorkshopDoorOrder{ "Wooden Door", "Barricade", "Braced Door", "Steel Door", "Magic Door", "Secret Door" };
+		constexpr std::array<std::string_view, 12> WorkshopTrapOrder{ "Sentry Trap", "Guard Post", "Fear Trap", "Alarm Trap", "Gas Trap", "Spike Trap",
+			"Trigger Trap", "Boulder Trap", "Freeze Trap", "Lightning Trap", "Fireburst Trap", "Jack In The Box" };
 		// The Creatures tab and the editor's creature names, from the level's creature list (its own names and added types), or
 		// the shared Creatures.kwd when that could not be read.
 		void SetCreatureItems() {
@@ -2783,7 +2807,9 @@ namespace KeeperForge2 {
 			}
 			// The trap list's Magic Door is the door's own workings. Doors.kwd has the one to place.
 			workshop.erase(std::remove_if(workshop.begin(), workshop.end(), [](const EditorPanel::Item& item) { return item.name == "Magic Door"; }), workshop.end());
-			workshop.insert(workshop.end(), doors.begin(), doors.end());
+			doors = InNameOrder(std::move(doors), WorkshopDoorOrder, false);
+			workshop = InNameOrder(std::move(workshop), WorkshopTrapOrder, true);
+			workshop.insert(workshop.begin(), doors.begin(), doors.end());
 			constexpr std::uint32_t PageMark = 0xFF305030u;
 			workshop.push_back({ "Objects and action points (click)", L"", -1, ObjectsPageItem, PageMark });
 			EditorPanel::SetItems(EditorPanel::Tab::Workshop, std::move(workshop));
@@ -4637,7 +4663,7 @@ namespace KeeperForge2 {
 		bool HeroWithMercenaryTextures(std::uint8_t type) {
 			using namespace Game::Creature;
 			switch (type) {
-				case Wizard: case Guard: case Giant: case Thief: case Knight: case Elven_Archer: case Monk: case Fairy: case Royal_Guard:
+				case Wizard: case Guard: case Giant: case Thief: case Knight: case Elven_Archer: case Monk: case Fairy: case Royal_Guard: case Dwarf:
 					return true;
 				default:
 					return false;

@@ -11,16 +11,20 @@
 #include "ModTextures.h"
 #include "Autosave.h"
 #include "BackgroundRunning.h"
-#include "Bans.h"
 #include "CameraControls.h"
+#include "MenuCamera.h"
+#include "WorkerPanel.h"
+#include "ConfigReload.h"
 #include "ConsoleCommands.h"
 #include "CoopCampaign.h"
 #include "CustomCampaign.h"
 #include "DebugHeap.h"
 #include "KeeperColors.h"
+#include "ComputerAllies.h"
 #include "CpuThreads.h"
 #include "CrashHandler.h"
 #include "CreatureCountInput.h"
+#include "CreatureBalance.h"
 #include "CreatureFixes.h"
 #include "PossessionActions.h"
 #include "SoundLog.h"
@@ -38,18 +42,16 @@
 #include "MemoryWatch.h"
 #include "MercenaryPortal.h"
 #include "ModelDetail.h"
-#include "ModerationCommands.h"
-#include "Notices.h"
 #include "MenuVersionText.h"
 #include "PacketLog.h"
 #include "PanelKeys.h"
 #include "PerformanceStats.h"
-#include "PlayerRanks.h"
 #include "Renderer.h"
 #include "Screenshots.h"
 #include "SessionOptions.h"
 #include "SkirmishSwapKeeper.h"
 #include "SteamMultiplayer.h"
+#include "TexturePrepass.h"
 #include "Widescreen.h"
 #include "WindowsMouse.h"
 
@@ -70,6 +72,7 @@ namespace KeeperForge2 {
         // The game runs fullscreen, where a message box hides behind it and the game never closes.
         Logger::SetErrorBox(false);
         Logger::Info("KeeperForge2 Runtime initialized.");
+        const ULONGLONG startedAt = GetTickCount64();
         CrashHandler::Install();
         if (!HookManager::Initialize()) { Logger::Error("HookManager initialization failed."); }
         Logger::Debug("HookManager initialized.");
@@ -98,6 +101,8 @@ namespace KeeperForge2 {
         MercenaryPortal::Install();
         // Has a level start callback (the middle click camera reset), so before CoopCampaign.
         CameraControls::Install();
+        MenuCamera::Install();
+        WorkerPanel::Install();
         // After Renderer (it needs to know our renderer will watch the window), before the game sets up its mouse.
         WindowsMouse::Install();
         // Mods' level start events (ModApi.h), before CoopCampaign's.
@@ -111,19 +116,16 @@ namespace KeeperForge2 {
         ModTextures::Install();
         // After SkirmishSwapKeeper and CoopCampaign: its button joins theirs on the skirmish screen.
         KeeperColors::Install();
+        ComputerAllies::Install();
         GuiTextCache::Install();
         CreatureFixes::Install();
+        CreatureBalance::Install();
         PossessionActions::Install();
         GameFixes::Install();
         ModelDetail::Install();
         SoundLog::Install();
         CombatPitLog::Install();
         PanelKeys::Install();
-        // Before Steam starts, so no rank message is missed.
-        PlayerRanks::Install();
-        Notices::Install();
-        ModerationCommands::Install();
-        Bans::Install();
         SteamMultiplayer::Install();
         // After Steam: off when Steam multiplayer is on.
         LanAddress::Install();
@@ -131,8 +133,11 @@ namespace KeeperForge2 {
         PacketLog::Install();
         CreatorName::Install();
         PerformanceStats::Install();
+        ConfigReload::Install();
+        TexturePrepass::Install();
         ConsoleCommands::Install();
         if (!ModManager::Initialize()) { Logger::Error("ModManager initialization failed."); }
+        Logger::Info("Runtime: features and mods set up in " + std::to_string(GetTickCount64() - startedAt) + " ms.");
         return true;
     }
     void Shutdown() {

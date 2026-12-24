@@ -125,6 +125,7 @@ Here are some you might want to change:
 | `renderer` | Which graphics engine to use | `vulkan`, `dx11` or `dx12` |
 | `window_mode` | How the game's window looks | `borderless`, `windowed` or `fullscreen` |
 | `anti_aliasing` | Smooths jagged edges | `smaa x4`, `fxaa x2` or `off` |
+| `ui_anti_aliasing` | How much of it the panels and text get, in percent | `80`; from `0` to `100` |
 | `frame_rate` | Frames per second | `60`, `144` or `vsync` |
 | `field_of_view` | How much of the dungeon you can see | `100` is normal |
 | `wasd_camera` | Move the camera with W, A, S and D | `on` or `off` |
@@ -140,6 +141,8 @@ Here are some you might want to change:
 | `texture_upscale` | Sharper textures up close | `x2`, `x4` or `off` |
 | `room_limit` | How many rooms each keeper can have | `100`; from `96` to `252` |
 | `melee-bonus-damage` | Extra damage for hits from behind | `on` or `off` |
+| `slow-creatures-faster` | Slower creatures move a bit faster | `on` or `off` |
+| `ranged-level-damage` | Ranged spells hit harder as creatures level up | `on` or `off` |
 | `autosave` | Minutes between autosaves | `5` or `off` |
 | `windows_mouse` | The mouse from Windows | `on` or `off` |
 
@@ -193,7 +196,7 @@ Mods can now:
 - Change a creature's spells and special abilities, and give it up to 100 spells.
 - Change how the game looks: its textures, models, panel pictures and texts.
 
-Rooms, creatures, spells and effects can be made with no code, in a `content.yml`. See [docs/api/mods.md](docs/api/mods.md) for how it all works. The tools are still growing, so things may change between versions.
+Rooms, creatures, spells and effects can be made with no code, in a `content.yml`. See [docs/api/mods.md](docs/api/mods.md) for how it all works. For examples to copy, see **[KeeperForge2_Mods](https://github.com/timmehz/KeeperForge2_Mods)**: a new room, Christmas decorations, ice and a trap, and a spell made with no code, all with their source code. The tools are still growing, so things may change between versions.
 
 ---
 

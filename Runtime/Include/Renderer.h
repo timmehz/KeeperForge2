@@ -12,6 +12,9 @@ namespace KeeperForge2 {
 			static void BeforeDllsStart();
 			// Before the game makes its DirectDraw (it does at its first screen setup).
 			static void Install();
+			// The settings it takes while the game runs, read again from config.yml (ConfigReload): ambient_occlusion and
+			// bloom with their strengths, highlight_bulge, and ray_tracing's parts (ray_tracing itself at the next start).
+			static void ApplyLiveSettings();
 			// True when one of our renderers draws the game.
 			static bool IsActive();
 			// True once Install has pointed the game at our DirectDraw, before the game has made it (IsActive turns true
@@ -44,6 +47,17 @@ namespace KeeperForge2 {
 			// Asked each time a game frame is shown: fills up to max bars and returns how many (0 for none).
 			using OverlayFn = std::size_t(*)(OverlayBar* bars, std::size_t max);
 			static void SetOverlay(OverlayFn overlay);
+			// Solid boxes drawn over each finished frame (our renderers only), in the game's screen pixels (0xAARRGGBB): the
+			// lines WorkerPanel took off the creature panel's pictures. Asked each time a frame is shown; returns how many.
+			struct OverlayRect {
+				float left;
+				float top;
+				float right;
+				float bottom;
+				std::uint32_t color;
+			};
+			using OverlayRectsFn = std::size_t(*)(OverlayRect* rects, std::size_t max);
+			static void SetOverlayRects(OverlayRectsFn rects);
 			// A point in the window's client area to the same point on the game's screen, whatever draws the game.
 			static void WindowPointToScreen(void* window, std::int32_t screenWidth, std::int32_t screenHeight, std::int32_t& x, std::int32_t& y);
 	};

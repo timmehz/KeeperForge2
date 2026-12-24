@@ -98,6 +98,8 @@ namespace KeeperForge2 {
 			std::uint32_t color = 0;
 			std::uint32_t opened = 0;
 			std::uint32_t defaultColor = 0;
+			// "Game's color" was the last change.
+			bool atDefault = false;
 			std::function<void(std::uint32_t)> changed;
 			std::function<void(std::uint32_t, bool)> closed;
 			// While the code itself sets the numbers, their change notices are not the player's typing.
@@ -285,6 +287,7 @@ namespace KeeperForge2 {
 		}
 		// The color is now this: the other parts follow, the window is drawn again, and the owner is told.
 		void Changed(int from) {
+			state.atDefault = false;
 			SetFields(from);
 			InvalidateRect(state.window, nullptr, FALSE);
 			if (state.changed) state.changed(state.color);
@@ -389,7 +392,10 @@ namespace KeeperForge2 {
 					const int code = HIWORD(wParam);
 					if (id == IDOK && code == BN_CLICKED) Finish(true);
 					else if (id == IDCANCEL && code == BN_CLICKED) Finish(false);
-					else if (id == IdDefault && code == BN_CLICKED) SetFromRgb(state.defaultColor, 0);
+					else if (id == IdDefault && code == BN_CLICKED) {
+						SetFromRgb(state.defaultColor, 0);
+						state.atDefault = true;
+					}
 					else if (code == EN_CHANGE && !state.settingFields) {
 						if (id == IdHex) HexTyped();
 						else if (id >= IdRed && id <= IdBlue) NumbersTyped(id);
@@ -518,6 +524,7 @@ namespace KeeperForge2 {
 
 	bool ColorPicker::IsOpen() { return state.window != nullptr; }
 	void ColorPicker::Close() { Finish(false); }
+	bool ColorPicker::ClosedOnDefault() { return state.atDefault; }
 
 	bool ColorPicker::Open(const std::wstring& title, std::uint32_t color, std::uint32_t defaultColor, std::function<void(std::uint32_t)> changed,
 		std::function<void(std::uint32_t, bool)> closed) {

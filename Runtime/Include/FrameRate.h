@@ -10,6 +10,10 @@ namespace KeeperForge2 {
 	class FrameRate {
 		public:
 			static void Initialize();
+			// frame_rate read again from config.yml (ConfigReload): a new number of frames a second takes effect at once.
+			// Between vsync and a number only at the next start (patch.dll's wait is turned off at the start). Returns
+			// false when the new value waits for the next start.
+			static bool Reload();
 			// Whether the per-frame present hook is in place (it is even with frame_rate: vsync).
 			static bool IsPresentHooked();
 			// Called every frame right before it is shown, when everything for it has been drawn.

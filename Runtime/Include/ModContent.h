@@ -69,6 +69,11 @@ namespace KeeperForge2 {
 			// A spell in place of the special ability: the key chooses it, from any page. It is one of the type's spells too, so
 			// the creature uses it by itself. One it has already keeps its level.
 			virtual bool SetSpecialPower(std::uint8_t creatureType, std::uint8_t number, CreaturePower power) = 0;
+			// A creature of `creatureType` that reaches `atLevel` (1 to 10) becomes a creature of `intoType`, at the same place,
+			// level, owner and share of health (docs/game/creature-transform.md). Either may be one of the game's types or one
+			// added. False, with a warning, when a type is missing or 0, the type has a rule already, or it would lead back to
+			// itself. Added after the others, so mods built before it still work.
+			virtual bool SetTransformation(std::uint8_t creatureType, std::uint8_t atLevel, std::uint8_t intoType) = 0;
 		protected:
 			~ICreatureRegistry() = default;
 	};

@@ -121,8 +121,8 @@ scratch (GameFixes.cpp, CreatureFixes.cpp). Status per fix:
   0x4FE0B0 adds or subtracts one creature's threat at a time as 16 bit, which
   cannot wrap from a clamped value. [unverified: the level multipliers' values,
   i.e. how big an army must be]
-- **Backstab and North/South combat** [verified code] (one bug; written, not
-  tested in game) A melee hit's bonus damage is worked out at
+- **Backstab and North/South combat** [verified code] (one bug; tested in
+  game 2026-12-15, by the log) A melee hit's bonus damage is worked out at
   0x4990C4..0x49913F (in the creature's deal-damage function at 0x498E30, a
   vtable entry, not decompiled in our export; ESI the target creature, EDI
   the attacker). The angle comes from 0x65FB54 (cdecl (dx, dy), 0..0x7FF)
@@ -139,6 +139,16 @@ scratch (GameFixes.cpp, CreatureFixes.cpp). Status per fix:
   angle is 0 when the target faces the attacker and 0x400 from straight
   behind; the game's fold and bonus then run as before.
   [reference: Flame backstab_fix]
+  - The fold's edges [verified in the assembly]: straight behind (0x400) folds
+    to 0x3FE, so it gets the full +51%. But 0x7FF, one step from facing the
+    attacker, folds to -1, which is 0xFFFF as a word and 0x3FF after the mask:
+    the full +51% from the front. The stub now turns 0x7FF into 1 (its mirror).
+    [not tested in game]
+  - A later, unpublished Flame change (from Quuz, 2026-12-05) folds with 0x800
+    less the angle instead, which makes straight behind 0x400, and 0x400 masked
+    to 0x3FF is 0: no bonus. Its fix turns 0x400 into 0x3FF. We keep the game's
+    fold, where straight behind never reaches 0x400, so that fix is not needed
+    here. [reference]
 - **No melee bonus (melee-bonus-damage: off)** [verified code; applied
   in game (log), the damage not compared]
   At 0x499122 "cmp eax, 0xF; jle +0x18" skips the bonus (EDX already holds
@@ -210,8 +220,8 @@ scratch (GameFixes.cpp, CreatureFixes.cpp). Status per fix:
   turn on a Hatchery tile of its owner and ends it off one is put back where
   it was (0x4B5560), its speed across set to 0 and its heading (+ 0xF4) turned
   half round. Chickens already outside are left alone. Our own find.
-- **Videos frozen after switching away** [verified code] (written, not tested
-  in game) While a video plays, PlayMovie (0x53BCD0) adds 0x53C2E0 to the game's
+- **Videos frozen after switching away** [verified code] (seen acting in
+  game 2026-12-23) While a video plays, PlayMovie (0x53BCD0) adds 0x53C2E0 to the game's
   focus handlers (list at 0x757D71). 0x558C70 calls them on WM_ACTIVATE,
   WM_ACTIVATEAPP and WM_NCACTIVATE, with event 0 when focus comes (low word of
   wParam not 0) and 1 when it goes; 2 is a screen mode change. The video's
@@ -493,6 +503,80 @@ scratch (GameFixes.cpp, CreatureFixes.cpp). Status per fix:
   each level start (SessionOptions' level start, from the world's set-up)
   [unverified: whether that also runs when a saved game is loaded].
   [reference: Flame blocking_response_to_threat_fix]
+- **Computer player gold** [verified code] (tested in game 2026-12-15: it went for reachable gold)
+  From a Flame issue report (the computer ignores gold, stops doing anything
+  when it finds none, and trips over gem seams); not a Flame fix. How the
+  computer finds gold:
+  - The gold search (0x501C10) flood fills every group of touching tiles whose
+    terrain has a gold value (terrain data + 0x185; Gems have 3000 in
+    Terrain.kwd, so a gem seam is a gold area too, one that never runs out).
+    An area's place is the nearest tile to its middle that is not
+    impenetrable (a spiral search), its total is the sum of its tiles' gold
+    values, and only the four areas nearest to the computer's rooms (player +
+    0x36, room place + 0x27) are kept, nearest first, at computer player +
+    0x2E (8 bytes each: x, y, total). [verified in the assembly]
+  - + 0x9A is the area in use, but it is only ever set to 0, so only the
+    nearest area is ever tried. The other three are never used. [verified:
+    every write in the export]
+  - Two places start a dig to gold: the room planner (0x4FC690) when the next
+    room costs more than the keeper has, and the tick's "low on gold" step
+    (0x4FD590). Each copies the area's place into the dig target (+ 0x72,
+    + 0x74), rescans and goes to state 5 (0x4FD660: start at the nearest
+    room), which runs state 7 (0x4FDC50: plan the dig, tagging tiles on the
+    way, round impenetrable tiles and gems; bridges over water and lava when
+    it has them), then state 6 (0x4FD750: tag gold tiles in a spiral round
+    the end). A target outside the computer's build area (+ 0x12 .. + 0x1E,
+    the whole map less its edge in skirmish) sends it back to state 4.
+    [verified in the assembly]
+  - Only 0x4FD590 tests that the area holds gold. With none known, it rescans
+    and casts keeper spell 13 (Create Gold, in KeeperSpells.kwd) near its
+    heart when it has it. The planner does not test, so with no gold known it
+    dug toward the empty area's place (0, 0), off the build area, came back,
+    and did it again, and the Create Gold step never ran while it was too
+    poor for its next room. [verified in the assembly]
+  - Fixed: the planner's copy (0x4FC9AE) now goes to a stub that rescans and
+    returns, leaving state 0, when the area holds no gold, so the tick's own
+    "no gold" step can run.
+  - Fixed: a dig to gold (state 7 with sub state 6) whose plan ends anywhere
+    but at its target (state 4, or state 6 with + 0x76 not the target: no
+    bridge, no way round, a breach into an enemy, outside the build area)
+    puts that area's place aside for 2400 game turns (about two minutes; a
+    fixed count, the same on every machine). The gold search's result (hooked) leaves those areas out, so the next
+    nearest comes first; with all of them set aside the computer sees no
+    gold. The dig plan is reached through its one call (0x501226). Kept by
+    computer player in our own table, cleared at each level start.
+  - Gem seams as gold: a seam's tiles are impenetrable, so its place (the
+    nearest tile to its middle that is not impenetrable) is not on the seam.
+    It can be on the far side, or more than the rings state 6 tags round the
+    plan's end, so the plan "reached" it and no gem was ever tagged; the
+    computer then went back to the same place for good. [verified in the
+    assembly: the place search, state 6's ring limit of 6] Fixed: after each
+    gold search, an area whose place has no gold is given a new place: the
+    seam is found from its nearest gold tile (up to 8 rings from the place)
+    and flood filled, and the place becomes the tile touching it that is not
+    impenetrable, inside the build area, not a solid tile of the computer's
+    own (its walls, which the dig would dig out), open tiles before solid
+    ones, nearest to the computer's rooms. Every step in a fixed order, so
+    every machine picks alike. A reachable gem seam that is nearest still
+    stays the computer's gold source (it never runs out), as the game means.
+  - Rooms on a gem seam [verified in the assembly]: state 1 (0x4FCE70) looks
+    for a room's place with 0x5012A0: a walk out from a room (+ 0x76) in one
+    of four ways past open and room tiles, refused where it stops on a solid
+    tile that cannot be dug (terrain flag 1 without 8); a corridor of up to
+    + 0x4B2 >> 2 & 0xF tiles, tested the same way; then the room's square.
+    A square tile is good when it can be dug (flag 8), when terrain data
+    + 0x1CB bit 1 is set, or when it is the keeper's own with nothing on it.
+    State 2 (0x4FD030) tags the square for digging and plans the corridor
+    with state 7 (sub state 2), which goes round impenetrable tiles. State 3
+    (0x4FD2B0) builds the room tile by tile and stays on a tile until it can
+    build there, tagging it again while it can be dug. Gems are flag 8 and 2
+    (Terrain.kwd: 0x1100000B), so a gem in the square was taken as "to be
+    dug", the Imps mined it for ever, and state 3 never moved on: the
+    computer stopped building. Only Gems, Fog Of War (27) and Claim Scan (38)
+    have both flags. Fixed: at 0x501589 a tile with flags 8 and 2 refuses the
+    place, so the search tries the next way or gives up as it does for rock.
+    A gem where the walk or corridor ends is still taken: the corridor's dig
+    plan goes round it, and its Imps mine it (gold, not a stop).
 - **King and Stone Knight show nothing in the hand** [verified: stock
   Creatures.kwd; code] (written, not tested in game; our own find) In the
   stock creature list, animation 11 (In Hand, record + 0x20 + 0x54 * 11) is
@@ -513,8 +597,256 @@ scratch (GameFixes.cpp, CreatureFixes.cpp). Status per fix:
   Escape, Enter or a left click ends it; after a skip it waits (at most 1 s)
   for the key to be let go, so the click does not land on the main menu.
   [reference: Flame skippable_title_screen]
+- **Spell with no shot on a creature that is not a worker** [verified code, tested in game]
+  (tested 2026-12-10: Goblins with Imp Teleport fought, no crash) Reported with a Flame crash report (a test
+  level giving a creature the Imp's Teleport): the crash was at 0x45E148, in
+  a creature choosing a spell to cast (0x45CB00). Workers skip that function
+  (creature data + 0x686 flag 1), so only other creatures reach it. For a
+  spell of one kind (spell data + 0x27 with 2, not 1) it looks up the spell's
+  shot (spell + 0x44) with the world's getShotTypeData (vtable + 0x1B0, name
+  [reference: Flame's mapping]) and reads its + 0x6A with no null check; a
+  spell with no shot gives null. Changed: the test jumps to a stub that passes
+  over such a spell (on to the next, 0x45CE43), as it does a spell of another
+  shot process. The other uses of that lookup are keeper spells. Flame
+  (build 260228) does not fix it.
+- **Creature leaving with no room underfoot** [verified code, not tested in game]
+  From a Flame crash report (0x45A059). Leaving the dungeon (state handler
+  0x45A000) checks whether the creature stands on its owner's Portal
+  (0x4539B0) or has the "must leave" flag (creature + 0x3E6 bit 0x4000), then
+  takes the room under it (0x4559B0: the room thing of the tile's room tag,
+  null for none) and reads it with no check. With the flag set and no room
+  under the creature it crashed. Changed: with no room the handler returns 0,
+  its own "not at the Portal yet" result, and the creature walks on. The log
+  says so once for each case (a room found, none found). In a test (2026-12-16) every creature of
+  an unpaid keeper left through its Portal with no crash; the no-room case never came up.
+- **Worker whose owner has no task list** [verified code, not tested in game]
+  From a Flame crash report in multiplayer (0x508210, both machines at once).
+  A worker's idle state (0x463DF0) sends a neutral player's worker to state
+  0xC and returns; every other owner goes on to the work search, whose
+  functions (0x464A80 to 0x46D3C0) read the owner's task list (player +
+  0x1105) with no check. Player init skips that list for the Good and neutral
+  players (PlayerInitTaskSkip), so a hero worker in that state crashed.
+  Changed: an owner with no task list takes the neutral branch. A Good player
+  you play as (SkirmishSwapKeeper) has a list and is unchanged.
+- **Guards for broken things** [verified code, not tested in game] From
+  Flame crash reports whose cause could not be found from the log; each now
+  passes over the broken thing and logs it once (a warning), so a report
+  shows what was wrong:
+  - Path search rules (0x4D0E60, stdcall (creature, place, flags)) read the
+    creature's owner (+ 0x2A) with no check; seen null from the computer
+    player's 0x4FE9C0 (crash at 0x4D0EA2). A creature with no owner is
+    turned down (0).
+  - A room's turn (0x4E4B00) reaches 0x4E7CD0, which reads the room's type
+    data (room + 0x19) with no check (crash at 0x4E7CDC). A room with none
+    skips its turn.
+  - EngineThingMove (0x446C70) looks up the new tile's list of engine things
+    (engine world 0x6DA458 + 0x326, 0x4435E0, null outside the grid at + 8,
+    + 0xC) and writes through it with no check (crash at 0x446F65, twice,
+    once loading an autosave). A place off the map is moved to the map's
+    edge.
+- **Always seen terrain** [verified code, not tested in game] From a Flame
+  issue (the editor's Always Revealed flag does nothing in 1.7). Terrain flag
+  0x200 (terrain data + 0x17B) is read in one place: at world setup
+  (0x50C800), only for skirmish and multiplayer (play mode 2 or 3) with fog
+  of war, 0x451FD0 marks such tiles seen (tile + 8 bit 0x2000), apart from the
+  map's border rows; with fog off 0x451EF0 shows all. Campaign levels (custom
+  ones too) and My Pet Dungeon never mark them. No stock terrain has the flag
+  (Terrain.kwd). Changed: after every world setup (SessionOptions::
+  OnWorldReady) tiles of such terrain, border rows left out, are marked seen.
+  What this machine shows only. That 0x200 is the bit the editor's Always
+  Revealed box writes is [unverified]; it is the only reveal-at-start bit the
+  game reads.
+- **Computer player frozen by one threat response** [verified code] (written,
+  not tested in game; Flame issue 99) The computer's tick (0x500C20) runs only
+  the threat response (0x4FE0B0) while a response slot is open (flags
+  & 0x3C0000, the count; slot at flags >> 14 & 0xF): Call to Arms removal,
+  building, digging and attacks all wait. The response's pull back half (slot
+  threat below 0) picks the first own creature near the place that passes its
+  tests (0x4FE1B4), then lifts it only if 0x48E6A0 says it is the keeper's
+  (0x4FE1F1); otherwise the threat is unchanged and the next pass picks the
+  same creature, so the slot never ends. The same mistake as the drop half
+  ("Computer player stuck on one creature"). Fixed with the same penalty. As
+  a last guard, a slot whose index, count and threat do not change for 2400
+  of the computer's ticks is closed as the game closes one (threat 0, next
+  slot, one fewer). The Call to Arms itself has a timer (+ 0x4EF from
+  + 0x4E9, "remove Call to Arms after"; 240 by default) and ends when it runs
+  out or when fewer enemies (+ 0x4EB) or own creatures (+ 0x4ED) are near
+  (0x4FEFC0) [verified code]; it only stayed because the tick never reached
+  that test. [unverified: that unconscious creatures are what the reporter
+  saw as corpses]
+- **Possession's own mana** [verified code] (tested in game 2026-12-16, by the log;
+  Flame issue 87) A keeper's mana spent each second (0x4C17A0, fastcall
+  (player)) adds Imps, traps, the possessed creature's own cost (type data
+  + 0x764, by level), Call to Arms (spell 3's + 0x5C) and the Horned Reaper
+  (spell 5's), but never the Possession spell's own (spell 2's + 0x5C). Added
+  after the original. Spell ids from KeeperSpells.kwd + 0xEE: 1 Sight Of
+  Evil, 2 Possession, 3 Call To Arms, 4 Create Imp, 5 Summon Horny, 10 Heal,
+  13 Create Gold [verified: kwd and the code's own uses of 3 and 5].
+- **Game speed keys** [verified code] (tested in game 2026-12-16; Flame
+  issue 86) Numpad + and - send action 0x2D (handler 0x5127B0: speed + step),
+  action 0x2E sets a speed (0x512800). Both ignore a result outside 4 to 15,
+  then clamp to 2 to 16. Level start (0x50C800) and the camera paths clamp the
+  options' speed to 2 to 16, so 2, 3 and 16 came only from the options, at
+  the next load. Both ranges are now 2 to 16. The speed is world + 4, + 8.
+- **Workshop work bonuses** [verified code] (tested in game 2026-12-16, by the log;
+  Flame issue 79) Research (0x4C2DC0, thiscall (player, amount, creature))
+  adds bonuses once a second: the keeper's + 0x20D, a creature whose type is
+  being tortured (0x4F2300, the keeper's list at + 0x4C), a creature slapped
+  a moment ago (+ 0x4BB, globals 0x6F2914 and 0x6F2938). Manufacture
+  (0x4C3200) makes the same calls and drops every result: it adds only the
+  amount to + 0x217. Now hooked to add the same bonuses, with research's own
+  sums (including its "turns a second + percent" for torture, as the game
+  has it).
+- **Imprison mark after a change of owner** [verified code] (tested in game 2026-12-16, by the log;
+  Flame issue 84) Creature + 0x3F7 is "high priority body"
+  (the game's debug dump names it): a bit for each player number (player
+  + 0x10FC), toggled by action 0x6A, drawn as the Imprison icon to that
+  player (0x596770 and 0x5965A0), read by the Imps' body search (0x46D3C0:
+  marked unconscious enemies first). Only the Torture Chamber's conversion
+  (0x4F2800) cleared its converter's bit, so the icon stayed on a creature
+  that changed side any other way. The creature's owner change (vtable + 0x24,
+  0x48D050) now clears the new owner's bit. [unverified: whether the Imps'
+  priority works in game, as the reporter saw no effect]
+- **Computer player training past the cap** [verified code] (written, not
+  tested in game; Flame issue 101) The computer drops creatures to train
+  (0x4FF5C0): near their next level, or at or above the Training Room's cap
+  (byte 0x6F28FC; a creature only trains below it, 0x485240) and below the
+  computer's own pit level (+ 0x4B2 >> 19 & 0xF), into the Combat Pit; all
+  others into the Training Room, past the cap too, where they stood idle.
+  Those at or above the cap now stay where they are.
+  The Workshop and Library drops: when a creature complains of having no
+  work, the computer's answer (0x4F9710, case 3) drops it into the room of
+  the first job it likes that the keeper has (job table 0x6ED490; the room
+  from 0x4C6460 at 0x4F9948, one of the keeper's rooms of that type picked
+  with the game's random numbers), with no test that the room has work.
+  Creatures research only while keeper + 0x213 (the research) is set
+  (0x4759D0) and make things only while the Workshop's count (keeper + 0xA1C)
+  is not 0 [verified]. Now a Library with nothing to research, a Workshop with
+  nothing ordered and a Training Room at or past the creature's cap count as
+  missing there, so the next liked job is tried.
+  When it runs: the computer answers a creature's complaint (event 0x11,
+  0x4FA400) only while bit 15 of its behavior flags (computer + 0x4B6) is
+  set, and only for a creature that is unhappy (+ 0x28A) whose highest anger
+  is "no work" (index 3 of its six anger values, 0x4871B0) [verified]. In a
+  test with three Master Keeper computers (2026-12-16) only one of the three
+  had that bit (0x856D955A against 0x056D955A) [verified in-game], so the
+  bit differs between computers of the same lobby type.
+- **Computer player heals its prisoners** (seen trying in tests 2026-12-16, the game refused the
+  cast each time, reason not yet known;
+  Flame issue 95; a feature, not a fix) The computer's prisoners
+  (0x5006D0: from its Prison to the Torture Chamber, Combat Pit or Temple by
+  + 0x4B6 >> 28 & 3, or left) were never healed, so torture killed them all.
+  Every 4 seconds of the computer's ticks, a computer keeper with Heal (spell
+  10, state 3) casts it (0x4BBD30, flag 0: the cast checks the place and pays
+  the mana) on the most hurt creature in its Torture Chambers (room + 0xA,
+  next creature + 0x238) below a quarter of its health (+ 0x40; most health
+  type + 0x692, by level from the settings' + 0xE1 table). Since 2026-12-23
+  it casts by the creature's tag (0x4BBA40, then 0x4BBF90), as the computer's
+  own creature spells do; the cast at a place is likely why it was refused
+  [unverified in game]. The Prison-to-Torture choice is now ComputerKeepers'
+  (computer-keepers.md).
+- **Chickens' shadows** [verified code; reference: what the flag is named]
+  (tested in game 2026-12-15, by the log; Flame issue 83) An object being made
+  (0x49B1C0) sets its + 0x90 bit 0 when its type's flags (data + 0xF4,
+  Objects.kwd + 0x344) have 0x4000000, the bit creatures get at their own
+  start. Beds, Call to Arms and the front end's gem holder have it; the
+  Chicken (type 9) does not. Set in the Chicken's data before every world
+  tick (CreatureFixes), so chickens made from then on have one; chickens
+  already placed by the map keep none.
+
+- **Wall repair task left behind** [verified code] (written, not tested in
+  game; Flame issue 91) Workers reinforce neutral walls (task kind 6, state
+  0x466390, test 0x453DC0) and repair their own damaged walls (kind 0x10,
+  state 0x466710, test 0x453E30). When the wall no longer needs it, each
+  state removes its task (0x508040) if the task's tile and kind match; the
+  repair state compares the kind with 6 (0x46680E), so its task stayed, and
+  the Imp came back to it, turned and left for ever. Now compared with 0x10.
+- **Computer player attacks only once** [verified code] (tested in game
+  2026-12-15; Flame issue 100) For each enemy, by player number n, the computer
+  keeps a count of new breaches it may dig (+ 0xDF + n * 0x41, from + 0x4B6
+  >> 11 & 0xF at start) and up to 8 breach places it dug (+ 0x9F + n * 0x41,
+  8 bytes each, written when a dig to an enemy ends, 0x4FDC50). The attack
+  planner (0x4FAEF0) digs a new breach while the count lasts, then reuses the
+  saved places and clears each as it goes; with both gone it never attacked
+  that enemy again. Now, while the computer is neither waiting after an attack
+  (+ 0x4F3) nor holding a Call to Arms, an enemy with no count and no saved
+  place gets its count back. The attack test itself does weigh each enemy
+  creature by type and level (0x4FBDB0) [verified].
+- **Computer player defends its heart** (tested in game 2026-12-15; Flame
+  issue 102; new behavior) Once a second, enemy creatures (not allied: keeper
+  + 0x1AE + their number, as 0x4BF390) within 8 tiles of the computer's
+  Dungeon Heart are summed by threat; if any, and no response is open near
+  the heart, a response slot is opened at the heart the way 0x4FECE0 opens
+  one (threat times + 0x4DA / 100, state 1), and the threat response drops
+  creatures there. Replaced 2026-12-23 (players saw creatures thrown at the
+  heart with no real threat): ComputerKeepers now watches only the tiles
+  within 3 steps of the heart room that a creature can reach, uses the Call
+  to Arms and drops each fighter once (computer-keepers.md).
+- **Computer player rebuilds rooms it lost** [verified code] (seen acting in a
+  test 2026-12-16: a 2-tile Workshop counted as lost; the rebuild itself not yet seen; Flame issue 98) The planner's next room (0x4F93B0) is the
+  first available type it has no room of (0x4C6460 at 0x4F940C and
+  0x4F94A6), so a room lost entirely was rebuilt, but one tile left of a room
+  sold, claimed or broken counted as having it. A type whose rooms hold fewer
+  than 4 tiles in all (room + 0xA7) now counts as none there. The level's
+  "build lost room after minimum time" (+ 0x4DE) is never read by the game.
+- **Computer player digs to neutral rooms** [verified code] (tested in game
+  2026-12-15: a skirmish computer player has a range of 25 tiles; Flame issue 96; new behavior) With nothing left to build,
+  the planner digs to the nearest neutral Portal or Hero Portal (0x4C61C0
+  on the neutral player, the Hero Portal at 0x4FCC12); other neutral rooms
+  only when one was the type it meant to build next (0x4FC799). Now, with no
+  Portal to go for, the nearest other neutral room (types 1 to 16 but the
+  Portal, heart and Wooden Bridge) within the computer's "neutral room range
+  from heart" (+ 0x4E0, in tiles, read from the level and otherwise unused;
+  0 leaves it off) is handed to the planner in its place, and the planner's
+  own tests and dig follow. A room handed over 3 times without being taken is
+  left for 2400 game turns. Special objects are not looked for: "special
+  range", "special search chance" and "special find chance" (+ 0x4DF,
+  + 0x4C5, + 0x4D5) are never read by the game either.
+- **Computer player sells captured rooms** [verified code] (written, not
+  tested in game; Flame issue 97; new behavior) A capturable room tile (room
+  data + 0x17B & 0x10) that changes owner leaves its old owner's room with no
+  refund (0x4C5DB0) and joins the new owner's (0x4C5C30, called at 0x452D38
+  and 0x5195D7). The computer never sells anything. Both calls now note the
+  tile for its new owner, and a computer keeper with under 1000 gold (player
+  + 0x7E) sells one noted tile a second, the way the Sell action (0x512890)
+  does: world rooms' before and after (0x4F0840, 0x4F09B0) around the
+  player's removal with a refund. A tile no longer its own is refused by the
+  removal and the next is tried. Portals, hearts and Hero Portals are never
+  noted; the notes are not kept in saved games.
+- **Traps as obstacles** [verified code] (tested in game 2026-12-15; Flame
+  issue 80) The steering obstacles near a creature (0x4D12B0) take objects
+  with flag 0x4000 always, but traps (thing + 0x12 == 3, trap flag 0x10000,
+  0x20000 solid) only while the local player possesses (0x6ECA78), a local
+  value in a simulation. The jump at 0x4D1449 is gone, so traps with the flag
+  are steered around always. Most stock traps have it (Traps.kwd + 0x1EC:
+  Gas 0x3053A, Boulder 0x31418; Spike none), so one in a one-tile corridor
+  can block it: the owner's choice.
 
 ## Todo (facts from the references, to verify)
+- **Flame issues still open here** (78 to 102; flame-port.md lists them all).
+  Findings so far:
+  - 85 (Goblin's no-Lair message names a Salamander): Creatures.kwd's three
+    16 bit ids at + 0xD05, + 0xD07, + 0xD09 run in blocks of 9 by creature
+    (Imp 585, Bile Demon 594, ... Skeleton 648, Goblin 657, Salamander 666),
+    with the Goblin's in its place [verified by eye]. So the wrong text is not
+    there; the message may come from the mentor's speech list. Text.str is
+    compressed, so the ids were not read.
+    Speech.str (BFST, 1542 strings) holds blocks of 9 by creature at the same
+    ids, and the Goblin's block differs from the Salamander's in every entry,
+    with lengths that fit the shorter name, so the speech list looks right too
+    [verified by eye]. The strings are packed (not plain bytes through
+    MBToUni.dat), so their words were not read. Needs the level and creature
+    it happens with.
+  - 92 (Bile Demon's idle animation fires Heal): Shots.kwd has Fart (the third
+    record) and Modify Health (the fourth); which Bile Demon field names the
+    shot was not found.
+  - 94 (the Horned Reaper cannot be summoned again): the cast test (0x4BB8A0)
+    refuses Summon Horny while any creature of the keeper's has type flag
+    0x4000 (the Horned Reaper) [verified]. So a Reaper that never leaves
+    blocks it; why he stayed needs a game where it happens.
+  - 93 (creatures jerking when a need cannot be met), 78 (stranded in the
+    Temple pool), 81 and 82 (animation and mesh look), 88 (stock level
+    mistakes): need the game running to see; not changed.
 - **Ember: uninitialized structure** [reference] Ember
   fix_usage_unitialized_structure.cpp (to read).
 - **Ember: relative mouse data** [reference] Ember mouse_dinput

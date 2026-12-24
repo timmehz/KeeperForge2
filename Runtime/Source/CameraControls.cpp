@@ -5,6 +5,7 @@
 #include "LevelEditor.h"
 #include "Logger.h"
 #include "Memory.h"
+#include "MenuCamera.h"
 #include "StringUtils.h"
 #include <algorithm>
 #include <atomic>
@@ -207,9 +208,11 @@ namespace KeeperForge2 {
 		constexpr std::uintptr_t MouseData = 0x30;
 		// From DirectInput's data or Windows' messages (WindowsMouse).
 		void MiddlePressed() {
+			MenuCamera::OnMiddleButton();
 			if (cameraReset) resetClick = (std::max)(GetTickCount64(), 1ull);
 		}
 		void WheelTurned(std::int32_t delta) {
+			MenuCamera::OnMouseWheel(delta);
 			if (!wheelZoom || delta == 0) return;
 			const std::int32_t notches = (std::max)(1, std::abs(delta) / WheelNotch);
 			const std::int32_t direction = delta > 0 ? 1 : -1;

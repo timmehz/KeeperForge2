@@ -31,7 +31,11 @@ namespace KeeperForge2 {
 		constexpr double RefreshSeconds = 5.0;
 		// After a view's text changes, it is drawn in full for this long. A run that changes partway only draws from the
 		// change on, so text that keeps changing would otherwise show that part and the whole by turns: a flicker.
-		constexpr double FullDrawAfterChangeSeconds = 0.5;
+		// [tested] At 0.5 s, the ally window flashed: a row's name is drawn in its keeper's color, which the creator's
+		// rainbow changes every 0.75 s, so each change came after the full drawing had ended, while lines were being left
+		// out (and the held-back clear, done late, wiped them for a frame). Now any change, also one in a run drawn in
+		// full, keeps the view drawn in full for 2 s, so text that changes more often than that is never left out.
+		constexpr double FullDrawAfterChangeSeconds = 2.0;
 		constexpr std::size_t MaxCallsPerRun = 256;
 		bool deferUploads = false;
 
@@ -102,10 +106,22 @@ namespace KeeperForge2 {
 		// A run starts when a view is cleared, either by 0x42CA70 or by a text call asked to clear first. A run that
 		// left calls out but ended shorter than the one before leaves the view off (the earlier run's extra text is
 		// still in it), so the next run is drawn for real.
+		// Whether a run drawn in full drew something other than the run before it.
+		bool RunChanged(const ViewState& view) {
+			if (view.current.size() != view.shown.size()) { return true; }
+			for (std::size_t i = 0; i < view.current.size(); ++i) {
+				if (!view.current[i].Matches(view.shown[i])) { return true; }
+			}
+			return false;
+		}
 		void StartRun(ViewState& view, std::uint32_t viewAddress, std::int64_t now) {
 			// Not drawn since its last change; upload before it changes again.
 			UploadIfPending(view, viewAddress);
 			if (view.skippedAny && view.current.size() != view.shown.size()) { view.redrawNext = true; }
+			// Still changing while drawn in full: keep drawing it in full.
+			if (!view.skippedAny && !view.shown.empty() && RunChanged(view)) {
+				view.fullDrawUntil = now + static_cast<std::int64_t>(FullDrawAfterChangeSeconds * static_cast<double>(frequency.QuadPart));
+			}
 			view.shown = std::move(view.current);
 			view.current.clear();
 			view.skippedAny = false;
@@ -115,11 +131,19 @@ namespace KeeperForge2 {
 			view.redrawNext = false;
 		}
 
+		// Views the cache leaves alone, drawn every frame as the game does. The ally window: its rows' names are in their
+		// keepers' colors, which the creator's rainbow changes every 0.75 s; [tested] each way of leaving out its repeated
+		// text (0.5 s, then 2 s of full drawing after a change) still flashed. It is small and only open for a moment.
+		bool LeftAlone(void* self, std::uint32_t view) {
+			return view == static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(self) + Game::Offset::InterfaceAllyView);
+		}
+
 		int Decide(void* self, std::uint32_t* arguments, std::int64_t now);
 		// Returns true when the call can be left out because the view already shows its result.
 		extern "C" int __cdecl GuiTextCacheSkip(void* self, std::uint32_t* arguments) { return Decide(self, arguments, Now()); }
 		// Returns true when the clear can wait, because the run that follows will probably repeat the last one.
 		extern "C" int __cdecl GuiTextCacheClear(void* self, std::uint32_t* arguments) {
+			if (LeftAlone(self, arguments[0])) { return 0; }
 			auto& view = views[arguments[0]];
 			StartRun(view, arguments[0], Now());
 			if (!view.skipping || view.shown.empty()) { return 0; }
@@ -131,6 +155,7 @@ namespace KeeperForge2 {
 			return 1;
 		}
 		int Decide(void* self, std::uint32_t* arguments, std::int64_t now) {
+			if (LeftAlone(self, arguments[ViewArgument])) { return 0; }
 			auto& view = views[arguments[ViewArgument]];
 			if (arguments[ClearArgument] != 0) { StartRun(view, arguments[ViewArgument], now); }
 			// A view that is never cleared through here has no runs to compare; just draw it.

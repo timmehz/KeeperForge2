@@ -148,6 +148,9 @@ our export of DKII-DX.exe; what is untested is how they behave.
   last word. The list must have 5 rows. Rows 1 and 2, used before, are ModCheck's.
 
 ## The Good player's result
+- [verified in the assembly] In play modes 2 and 3, a loss (1 or 3) counts the other keepers with result 0 or 2. When one
+  is left and it has no result, 0x4BEFD6 jumps back to 0x4BE665 with that player and result 2: the win is given inside the
+  loser's call, so a hook of 0x4BE630 is not called for it.
 - [verified] 0x4BE630 (thiscall (player, result)) gives a result at + 0x19A: 2 won, 1 and 3
   lost. Hearts and the "last keeper standing" rule only ever reach players with number 3 and
   up (0x4BEF14's loops check + 0x10FC), so a person playing player 1 never got one, and the
@@ -166,7 +169,10 @@ our export of DKII-DX.exe; what is untested is how they behave.
   creature list has no In Hand animation for the King or the Stone Knight; GameFixes now uses their Stunned pose
   (game-fixes.md, "King and Stone Knight show nothing in the hand"). CoopHands
   logs each thing taken, with its type and owner, to tell these apart.
-- None of this has been played on two machines. The hand, possession and desync code
+- First game on two machines (2026-12-04, level 1, v0.3.0 on both): the level started and ended by itself after 7 s. The players' mods
+  were not the same (ModCheck's warning), which puts the worlds out of step and ends a level (steam-multiplayer.md, "Stalls in a
+  game"). [unverified: to be played again with the same mods, or none]
+- Apart from that, none of this has been played on two machines. The hand, possession and desync code
   cannot be tested alone.
 - Every level can be chosen; there is no unlock check against the host's progress.
 - A guest can get secret unlocks from 0x4BEDC0's branch (0x5615F0, 0x561750).

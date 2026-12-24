@@ -11,8 +11,10 @@ namespace KeeperForge2::Render::Remote {
 	// 2: UpscaleTexture (texture_upscale done in the renderer process). 3: ShapedDraw and ShapeData (model smoothing and
 	// fog shaping done in the renderer process). 4: the ray tracer's scene made there (RayBegin, RayCollectNext,
 	// TraceCollected, RayDrop), and pictures saved as PNG there (ConvertPicture). 5: UpdateTextureWhole (textures
-	// converted and their mip levels made there).
-	constexpr std::uint32_t ProtocolVersion = 5;
+	// converted and their mip levels made there). 7: MakeBloom (bloom made there; 6 was taken by the anti-aliasing branch's
+	// SmoothFrame, so a game and renderer from those two builds never take each other's commands). 8: MakeScreenAo
+	// (screen-space ambient occlusion made there). 9: KeepWorld and SetUiSmoothing (ui_anti_aliasing).
+	constexpr std::uint32_t ProtocolVersion = 9;
 
 	// The main shared memory: the control block, then the command ring. Ring positions are byte counters that wrap at
 	// 2^32 (the ring's size divides that), so free space is always RingBytes - (written - read).
@@ -60,6 +62,10 @@ namespace KeeperForge2::Render::Remote {
 		RayDrop,
 		ConvertPicture,
 		UpdateTextureWhole,
+		MakeBloom,
+		MakeScreenAo,
+		KeepWorld,
+		SetUiSmoothing,
 	};
 	// The command's payload is in the transfer area, not after its header (CommandHeader::flags).
 	constexpr std::uint32_t InTransfer = 1;
@@ -106,6 +112,11 @@ namespace KeeperForge2::Render::Remote {
 		AntiAliasingMode antiAliasing;
 		std::uint32_t antiAliasingLevel;
 		std::uint32_t anisotropy;
+		// crt_effect: 1 on; crt_scanlines, crt_grille, crt_curvature (CrtSettings).
+		std::uint32_t crtEffect;
+		std::uint32_t crtScanlines;
+		std::uint32_t crtGrille;
+		std::uint32_t crtCurvature;
 		// The game's sizes of what crosses, checked against the renderer process's own.
 		std::uint32_t sizeofDrawState;
 		std::uint32_t sizeofVertex;
@@ -113,7 +124,8 @@ namespace KeeperForge2::Render::Remote {
 		std::uint32_t sizeofControl;
 	};
 	// Init's reply: values[0] 1 if it started, values[1] FlipsY, values[2] CanRayTrace, values[3] 1 when it needs no ray
-	// tracing tree (the card's hardware builds its own); text: the backend's name, or why not.
+	// tracing tree (the card's hardware builds its own), values[4] CanBloom, values[5] CanScreenAo; text: the backend's
+	// name, or why not.
 	struct SizeData {
 		std::uint32_t width;
 		std::uint32_t height;
@@ -192,6 +204,26 @@ namespace KeeperForge2::Render::Remote {
 		std::uint32_t bounceTexture;
 		std::uint32_t lightCount;
 	};
+	// MakeBloom (Backend::MakeBloom).
+	struct BloomData {
+		BloomSettings settings;
+		std::uint32_t texture;
+		std::uint32_t unused;
+	};
+	static_assert(sizeof(BloomData) == 56);
+	// MakeScreenAo (Backend::MakeScreenAo).
+	struct ScreenAoData {
+		AoSettings settings;
+		std::uint32_t texture;
+		std::uint32_t unused;
+	};
+	static_assert(sizeof(ScreenAoData) == 72);
+	// SetUiSmoothing (Backend::SetUiSmoothing). KeepWorld has no payload.
+	struct UiSmoothingData {
+		float amount;
+		std::uint32_t unused;
+	};
+	static_assert(sizeof(UiSmoothingData) == 8);
 	// ConvertPicture: the file's full path (UTF-16, with its zero) and a label for the log (UTF-8, with its zero).
 	struct ConvertPictureData {
 		wchar_t path[520];

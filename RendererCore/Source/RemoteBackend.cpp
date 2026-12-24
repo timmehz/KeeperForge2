@@ -2,6 +2,7 @@
 #include "RemoteProtocol.h"
 #include "Logger.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <iterator>
@@ -18,6 +19,8 @@ namespace KeeperForge2::Render {
 		// How long a reply may take before the renderer process is taken as lost (a 4K read back takes milliseconds;
 		// starting a backend can take a few seconds on a cold driver).
 		constexpr DWORD ReplyMilliseconds = 20000;
+		// The renderer process now running (RendererProcessId).
+		std::atomic<std::uint32_t> runningProcessId = 0;
 		constexpr DWORD PresentMilliseconds = 10000;
 		constexpr DWORD SpaceMilliseconds = 10000;
 
@@ -46,6 +49,32 @@ namespace KeeperForge2::Render {
 				bool FlipsY() const override { return flipsY; }
 				bool CanRayTrace() const override { return !lost && canRayTrace; }
 				bool NeedsRayTree() const override { return !treeless; }
+				// Screen-space ambient occlusion: made there from the depth there, into the texture there.
+				bool CanScreenAo() const override { return !lost && canScreenAo; }
+				bool MakeScreenAo(const AoSettings& settings, std::uint32_t texture) override {
+					if (!CanScreenAo() || textures.find(texture) == textures.end()) return false;
+					const ScreenAoData data{ settings, texture, 0 };
+					Send(Command::MakeScreenAo, { { &data, sizeof(data) } });
+					return true;
+				}
+				// Bloom: made there from the frame there, into the texture there.
+				bool CanBloom() const override { return !lost && canBloom; }
+				bool MakeBloom(const BloomSettings& settings, std::uint32_t texture) override {
+					if (!CanBloom() || textures.find(texture) == textures.end()) return false;
+					const BloomData data{ settings, texture, 0 };
+					Send(Command::MakeBloom, { { &data, sizeof(data) } });
+					return true;
+				}
+				// ui_anti_aliasing: the mix is made there when the frame is shown.
+				void SetUiSmoothing(float amount) override {
+					Backend::SetUiSmoothing(amount);
+					if (lost) return;
+					const UiSmoothingData data{ uiSmoothing, 0 };
+					Send(Command::SetUiSmoothing, { { &data, sizeof(data) } });
+				}
+				void KeepWorld() override {
+					if (!lost && uiSmoothing < 1.0f) Send(Command::KeepWorld, {});
+				}
 				// texture_upscale: the renderer process upscales (on its own thread, its memory) and swaps the copy in itself.
 				bool UpscalesTextures() const override { return !lost; }
 				void UpscaleTexture(std::uint32_t texture, const std::uint32_t* pixels, std::uint32_t width, std::uint32_t height, std::uint32_t factor,
@@ -127,19 +156,34 @@ namespace KeeperForge2::Render {
 				}
 				bool lost = false;
 
-				bool Init(HWND window) override {
+				// The renderer process started and its Init sent, not waited for (Backend::BeginInit): it starts its API while
+				// the game goes on; Init then waits for the reply.
+				bool BeginInit(HWND window) override {
+					if (begunWindow != nullptr) return begunWindow == window;
 					if (!Start()) return false;
-					InitData data{};
-					data.api = api;
-					data.window = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(window));
-					data.antiAliasing = antiAliasing.mode;
-					data.antiAliasingLevel = antiAliasing.level;
-					data.anisotropy = anisotropy;
-					data.sizeofDrawState = sizeof(DrawState);
-					data.sizeofVertex = sizeof(Vertex);
-					data.sizeofRaySettings = sizeof(RayTraceSettings);
-					data.sizeofControl = sizeof(Control);
-					if (!Call(Command::Init, { { &data, sizeof(data) } })) {
+					if (!SendInit(window)) {
+						Stop();
+						return false;
+					}
+					begunWindow = window;
+					return true;
+				}
+
+				bool Init(HWND window) override {
+					if (begunWindow != nullptr && begunWindow != window) {
+						// Begun on a window the game no longer uses: started again on this one.
+						Stop();
+						begunWindow = nullptr;
+					}
+					if (begunWindow == nullptr) {
+						if (!Start()) return false;
+						if (!SendInit(window)) {
+							Stop();
+							return false;
+						}
+					}
+					begunWindow = nullptr;
+					if (!WaitForReply(initAsked)) {
 						Stop();
 						return false;
 					}
@@ -152,7 +196,31 @@ namespace KeeperForge2::Render {
 					flipsY = control->values[1] != 0;
 					canRayTrace = control->values[2] != 0;
 					treeless = control->values[3] != 0;
+					canBloom = control->values[4] != 0;
+					canScreenAo = control->values[5] != 0;
 					name = text + " (renderer process)";
+					return true;
+				}
+
+				// Init's command (the settings and the window), sent with its reply asked for (initAsked).
+				bool SendInit(HWND window) {
+					InitData data{};
+					data.api = api;
+					data.window = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(window));
+					data.antiAliasing = antiAliasing.mode;
+					data.antiAliasingLevel = antiAliasing.level;
+					data.anisotropy = anisotropy;
+					data.crtEffect = crt.on ? 1 : 0;
+					data.crtScanlines = crt.scanlines;
+					data.crtGrille = crt.grille;
+					data.crtCurvature = crt.curvature;
+					data.sizeofDrawState = sizeof(DrawState);
+					data.sizeofVertex = sizeof(Vertex);
+					data.sizeofRaySettings = sizeof(RayTraceSettings);
+					data.sizeofControl = sizeof(Control);
+					if (!Send(Command::Init, { { &data, sizeof(data) } }, WantsReply)) return false;
+					SetEvent(dataEvent);
+					initAsked = sequence;
 					return true;
 				}
 
@@ -295,6 +363,13 @@ namespace KeeperForge2::Render {
 				bool canRayTrace = false;
 				// The renderer process traces with the card's own structures (Init's reply, values[3]): no tree is sent.
 				bool treeless = false;
+				// The renderer process's backend can make bloom (Init's reply, values[4]).
+				bool canBloom = false;
+				// And screen-space ambient occlusion (values[5]).
+				bool canScreenAo = false;
+				// BeginInit: the window Init was sent for, and that command's number, until Init takes the reply.
+				HWND begunWindow = nullptr;
+				std::uint32_t initAsked = 0;
 				std::wstring baseName;
 				HANDLE mapping = nullptr;
 				std::uint8_t* memory = nullptr;
@@ -381,12 +456,14 @@ namespace KeeperForge2::Render {
 					ResumeThread(made.hThread);
 					CloseHandle(made.hThread);
 					process = made.hProcess;
+					runningProcessId = made.dwProcessId;
 					Logger::Info("Renderer process: started " + Narrow(program) + " (process " + std::to_string(made.dwProcessId) + ").");
 					return true;
 				}
 
 				void Stop() {
 					if (process != nullptr) {
+						runningProcessId = 0;
 						if (!lost && control != nullptr) {
 							Send(Command::Quit, {});
 							if (WaitForSingleObject(process, 3000) != WAIT_OBJECT_0) TerminateProcess(process, 1);
@@ -481,7 +558,10 @@ namespace KeeperForge2::Render {
 				bool Call(Command command, std::initializer_list<Part> parts, std::uint32_t flags = 0) {
 					if (!Send(command, parts, flags | WantsReply)) return false;
 					SetEvent(dataEvent);
-					const std::uint32_t asked = sequence;
+					return WaitForReply(sequence);
+				}
+				// Waits for the reply to the command numbered asked; false if it was not answered.
+				bool WaitForReply(std::uint32_t asked) {
 					const DWORD started = GetTickCount();
 					while (static_cast<std::int32_t>(control->replied.load(std::memory_order_acquire) - asked) < 0) {
 						HANDLE waits[] = { replyEvent, process };
@@ -570,4 +650,6 @@ namespace KeeperForge2::Render {
 	}
 
 	bool IsRemoteBackend(const Backend& backend) { return dynamic_cast<const RemoteBackend*>(&backend) != nullptr; }
+
+	std::uint32_t RendererProcessId() { return runningProcessId; }
 }

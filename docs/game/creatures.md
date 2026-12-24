@@ -50,8 +50,9 @@ Flame's creature type list.
   Troll, Dark Elf, Skeleton, Mistress, Salamander, Rogue, Bile Demon,
   Vampire, Black Knight, Dark Angel, in that order) [reference]. They are not
   hero forms (see mercenary-portal.md).
-- Mercenary textures: King, Lord of the Land, the Princes, Stone Knight and
-  Dwarf have none (drawn white as mercenaries; we draw them normally).
+- Mercenary textures: King, Lord of the Land, the Princes and Stone Knight
+  have none (drawn white as mercenaries; we draw them normally). The Dwarf's
+  are the texture file's unused Mercenary_DWARF ones (2026-12-23).
   [verified in game] See mercenary-portal.md.
 
 ## Addresses
@@ -71,6 +72,11 @@ reached like this [verified]:
 - In a creature record (the data file's form, as the lobby reads it):
   + 0x133B type id, + 0x1314 name text id.
 - Making a creature of a type: 0x4B78D0 (see GameAddresses.h).
+  [verified] The "Receive Imps" special makes its workers with it (0x4A4ADA): on the world's creature list (world + 8), the
+  type, the owner's tag (player + 4), a position (x, y in 1/4096ths of a tile, z 0) and the creature out. It then raises
+  each one's level four times (0x48B120 a level each, up to 10), turns it and sets a state. IModGame::AddCreature makes one
+  the same way, at level 1 and with no state set (written, not tested). Taking one off with no death: as the level editor's
+  Delete (level-editor.md), which IModGame::RemoveCreature does too.
 
 Code that checks particular ids [verified]:
 - 0x48E110 (thiscall (creature)): 1 for types 29, 21 and 28 (Lord Of The

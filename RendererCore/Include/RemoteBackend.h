@@ -1,5 +1,6 @@
 #pragma once
 #include "Backend.h"
+#include <cstdint>
 #include <memory>
 
 // The game's side of the 64-bit renderer process (config.yml renderer_process, docs/game/renderer-process.md): a
@@ -13,4 +14,7 @@ namespace KeeperForge2::Render {
 	bool RemoteBackendLost(const Backend& backend);
 	// True when this backend is a remote one (its renderer process, lost or not).
 	bool IsRemoteBackend(const Backend& backend);
+	// The running renderer process's id, 0 when there is none (it draws for the game, so the game's graphics card figures
+	// count it too: PerformanceStats). Any thread.
+	std::uint32_t RendererProcessId();
 }

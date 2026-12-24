@@ -4,6 +4,7 @@
 #include "HookManager.h"
 #include "Logger.h"
 #include "Memory.h"
+#include "ModApiHost.h"
 #include "Paths.h"
 #include "SkirmishSwapKeeper.h"
 #include "StringUtils.h"
@@ -952,13 +953,10 @@ namespace KeeperForge2 {
 		// 0x561750), else Horny comes for the Portal Gem (0x4BF410). For our levels both bits are off for the call, so the
 		// real campaign is never touched and Horny always comes.
 		constexpr std::uint8_t SecretUnlockFlags = 0x18;
-		void __fastcall SetStatusDetour(std::uint8_t* player, void* unused, std::int32_t result) {
-			auto& levelFlags = *reinterpret_cast<std::uint8_t*>(Game::Resolve(Game::Address::LevelEndingFlags));
-			const auto flagsBefore = levelFlags;
-			if (inSession) levelFlags = static_cast<std::uint8_t>(levelFlags & ~SecretUnlockFlags);
-			originalSetStatus(player, unused, result);
-			if (inSession) levelFlags = flagsBefore;
-			if (!inSession || resultSeen || player == nullptr) return;
+		// A player has its result: the campaign's progress, when it is this machine's.
+		void ResultGiven(const std::uint8_t* player, std::int32_t result) {
+			Logger::Debug("Level result: player " + std::to_string(player[Game::Offset::PlayerNumber]) + (result == StatusWon ? " won." : " lost."));
+			if (!inSession || resultSeen) return;
 			const auto* world = Memory::Read<std::uint8_t*>(Game::Resolve(Game::Address::WorldPointer));
 			if (world == nullptr) return;
 			const auto local = *reinterpret_cast<const std::uint16_t*>(world + Game::Offset::WorldLocalPlayerTag);
@@ -972,6 +970,33 @@ namespace KeeperForge2 {
 				campaign.won[activeLevel] = true;
 				SaveProgress(campaign);
 			}
+		}
+		// The players the setter was called for, while it runs (it calls itself for other players).
+		std::vector<const std::uint8_t*> resultCalls;
+		std::int32_t resultDepth = 0;
+		void __fastcall SetStatusDetour(std::uint8_t* player, void* unused, std::int32_t result) {
+			// A mod's game mode may have no end (IModEvents::OnPlayerResult): the player does not get its result.
+			if (!ModApiHost::AllowPlayerResult(player, result)) return;
+			const auto waiting = ModApiHost::PlayersWithoutResult();
+			const bool isNew = std::ranges::find(waiting, player) != waiting.end();
+			++resultDepth;
+			resultCalls.push_back(player);
+			auto& levelFlags = *reinterpret_cast<std::uint8_t*>(Game::Resolve(Game::Address::LevelEndingFlags));
+			const auto flagsBefore = levelFlags;
+			if (inSession) levelFlags = static_cast<std::uint8_t>(levelFlags & ~SecretUnlockFlags);
+			originalSetStatus(player, unused, result);
+			if (inSession) levelFlags = flagsBefore;
+			if (isNew) ResultGiven(player, result);
+			// In skirmish and multiplayer, a keeper's loss that leaves one keeper makes that one the winner inside the same call
+			// (0x4BEFD6 jumps back to 0x4BE665), so this hook is never called for the win: found by who has a result now.
+			for (auto* other : waiting) {
+				auto& status = *reinterpret_cast<std::int32_t*>(other + Game::Offset::PlayerStatus);
+				if (status == 0 || std::ranges::find(resultCalls, other) != resultCalls.end()) continue;
+				resultCalls.push_back(other);
+				if (ModApiHost::AllowPlayerResult(other, status)) ResultGiven(other, status);
+				else status = 0;
+			}
+			if (--resultDepth == 0) resultCalls.clear();
 		}
 
 		// ---- The briefing and objective texts. The game reads them from the level's briefing table by id (0x553AC0, cdecl

@@ -5,6 +5,84 @@ Launcher/Resources/KeeperForge2Launcher.ico, built into the exe by Launcher.rc. 
 20, 24, 32, 40, 48 and 64 as 32-bit bitmaps and 256 as PNG, each cropped from one sheet
 made with Google's Gemini, with the corners made transparent.
 
+## The window's tabs (LauncherWindow, SettingsPage) [written 2026-12-17; Restart the game seen working in the logs of 2026-12-23]
+- Three tabs along the top: Console (the console and the command box), Stats (the game's figures and their Reset
+  button, [console-commands.md](console-commands.md)) and Settings.
+- Settings lists every setting of config.yml in the file's order (Config::Options), under headings, in large type:
+  its name, its key, its description (the comment config.yml has above it) and a control. [user, 2026-12-17] Nothing is
+  typed: a large check box for on/off; a slider for a number, with its value beside it and its words at its ends
+  (frame_rate: VSync and No limit at the left; autosave: Off; cpu_threads: the game's own at the left, All at the
+  right; a setting with no top gets one: logs_kept 100, menu_height 2160, cpu_threads the PC's threads; a larger value
+  set by hand widens it); a swatch for a color, whose menu has Windows' color picker and the game's own; and a list to pick from for everything else: renderer, anti_aliasing
+  (FXAA, SMAA, MSAA x2, x4, x8), resolution (your screen's own modes and the usual sizes, largest first), the keys,
+  flame_packs (all, off, or one of the packs found), window_place (auto, or where the window was left). A value config.yml has that a list does not offer is added to it as it is. Only the lobby password
+  is typed. What a setting can take comes from the same checks config.yml's loading uses (ConfigCheck: words, number
+  range; the keys now have their list there too). The launcher's own setting (launcher_maximized) is left out.
+- A setting the game reads only as it starts says "needs a restart" beside its name (Config::IsLive lists the others).
+  A changed one shows its name in another color with a dot; a value it cannot take turns it red and nothing is saved.
+- Save writes the changed values with one write (ConfigFile::SetMany reads the file again first, so values the game
+  changed meanwhile, such as window_place, are kept; values with a '#' or spaces at an end are quoted). "Save and
+  apply" also sends ConsolePipe::ReloadConfigCommand to a running game, which reads config.yml again and applies the
+  live settings (Runtime's ConfigReload, [logging-and-config.md](logging-and-config.md)); its console says what took
+  effect and what waits for the next start. Undo puts every control back to the file. Closing the window with changes
+  not saved asks first.
+- "Reset to defaults" (left of the status): after a warning ("are you sure", default No), every setting on the page
+  is written back to its default and saved.
+- "Restart the game": changes not saved are offered to be saved first; then, after a warning that anything not saved
+  in the game is lost, the launcher ends the game (TerminateProcess) and starts it again (main.cpp's PlayLoop; the
+  command pipe waits for the new game, ConsoleServer::GameEnded; the last game's job is let go, ending its renderer
+  process). With no game running (the last one ended with an error and the window stayed), it starts one.
+- The page reads config.yml again each time it is shown with nothing waiting to be saved.
+- The mouse wheel over the page scrolls it, never the list or slider under the pointer (the message loop hands it to
+  the page).
+- Middle-click scrolling in all three tabs (AutoScroll.cpp, our own): a middle click or press over the console, the
+  figures or the settings shows a round sign there, and the box scrolls toward the pointer, faster the further away;
+  the pointer is an arrow showing which way (drawn by the launcher, no cursor files). A press held a third of a second or
+  more ends with its release; a click ends with the next button, key or wheel turn. Escape ends it too. [user,
+  2026-12-18] A quick click with the pointer moved fast at once used to count as a drag, so the release ended it.
+  The sign and pointer are 56 pixels at 100% display scale, drawn smooth-edged; each step moves by the time really
+  gone, and the console scrolls by pixels, not lines. The steps come once a screen refresh (a thread of its own waits on
+  DwmFlush and asks for each), not from a timer, which was uneven and looked laggy. A step is skipped while a click or key is waiting
+  ([user, 2026-12-18]: posted messages come before input, so with a step always waiting a second middle click was never
+  seen and did not stop it); any click in the launcher while it scrolls ends it and is used up.
+- [user, 2026-12-18] A setting that only does something while another is on is hidden while that one is off, so the
+  page shows only what matters: the CRT, bloom and ambient occlusion amounts, the ray tracing parts, wall, fog and rock
+  smoothing (model_smoothing), the bump mapping extras, window_place (window_mode windowed), menu_height
+  (widescreen_menus), autosave_keep, the Steam settings (steam_multiplayer on) and lan_address (steam_multiplayer off).
+  It follows the control as it is set, saved or not; a hidden setting keeps its value. A heading with nothing under it
+  is hidden too (SettingsPage.cpp's Parents list).
+- Names keep short forms in capitals (CRT, GPU, CPU, LAN, WASD, GUI). The descriptions are 13.5 points, the section
+  lines 4 pixels (at 100% display scale).
+- A status too long for the bar ends in "..." at a word; with the mouse over it, the whole of it shows in a box above
+  the bar, drawn inside the launcher's window (a child window of the page, which the mouse passes through), gone when
+  the mouse leaves.
+- The settings page draws off screen and copies the result in one go (its rows, the status bar, the check boxes and
+  colors), so changing a value or scrolling does not flash.
+- Scrolling the settings page moves only the controls in or coming into sight, without drawing them, then draws the
+  page once: its rows window is WS_EX_COMPOSITED, so the text and every control are painted together off screen and
+  shown in one go. [user, 2026-12-17] Moving and redrawing every control at each step made it choppy; [user,
+  2026-12-18] sliding it with ScrollWindowEx left each control to paint its own background and then itself, which
+  flashed.
+- The lists' open drop-downs have dark scroll bars too.
+- [user, 2026-12-18] Search bar at the top of the Settings tab: what is typed jumps to the first setting whose name or
+  key holds it (case ignored) and marks that row green (a green band with a brighter stripe at its left); Enter goes
+  to the next match, Escape empties the box, Ctrl+F anywhere on the page goes to it. With "Search categories" ticked it
+  searches the headings instead. Hidden settings are not found; a hidden one that matches says which setting shows it.
+- The names, keys and descriptions are read-only edit boxes without borders (in the page's colors), so they can be
+  selected and copied the usual Windows way: drag, double click, Ctrl+C, or right click > Copy. They are controls,
+  placed and shown with the rest as the page scrolls; the notices ("needs a restart") are still painted beside them.
+- [2026-12-19] Mods' own settings (written, not tested): after config.yml's, a section for each `KeeperForge2\mods\<folder>`
+  with a config.yml ("Mod: <folder>", in name order), its settings with their comments. Each setting's control comes from a
+  `Values:` or `Range:` line in its comment (docs/api/mods.md, "A mod's config.yml"); a range too wide for a slider, such as
+  the Endless Keeper mod's seed, is a box that takes digits only, the one other typed setting beside the lobby password.
+  Save writes each changed value into its own file (ConfigFile::SetMany, the rest of the file kept); a value outside its
+  list or range is shown in red and nothing is saved. Mods read their file at start, so all are "needs a restart".
+  "Reset to defaults" leaves them alone.
+- The key settings list every key of a 100% keyboard but Shift, Ctrl, Alt and Windows, in the keyboard's order
+  (Shared's KeyNames.h, which config.yml's check and the game's PanelKeys use too).
+- The console's and the figures' scroll bars are dark, as the settings page's are.
+- launcher_maximized: on when the window was last left maximized, and it opens so again.
+
 ## Start-up order
 1. FolderLayout::Prepare: create the KeeperForge2 folders and move old
    files in (see [logging-and-config.md](logging-and-config.md)).

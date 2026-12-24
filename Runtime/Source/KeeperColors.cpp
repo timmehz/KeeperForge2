@@ -7,6 +7,9 @@
 #include "Logger.h"
 #include "Memory.h"
 #include "ModTextures.h"
+#include "SessionOptions.h"
+#include "SteamMultiplayer.h"
+#include "StringUtils.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -19,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include <Windows.h>
 
 namespace KeeperForge2 {
 	namespace {
@@ -38,7 +42,10 @@ namespace KeeperForge2 {
 
 		std::array<std::array<std::uint8_t, PlayerBytes>, Keepers> gameShades{};
 		std::array<std::uint32_t, Keepers> gameColors{};
+		// The colors in use now (none: the game's own): in skirmish and single player config.yml's (localChosen), in a
+		// multiplayer lobby or game the ones the players chose (UpdateChosen).
 		std::array<std::optional<std::uint32_t>, Keepers> chosen{};
+		std::array<std::optional<std::uint32_t>, Keepers> localChosen{};
 		bool captured = false;
 		bool dirty = true;
 
@@ -78,10 +85,6 @@ namespace KeeperForge2 {
 			for (std::size_t keeper = 0; keeper < Keepers; ++keeper) Write(keeper);
 			dirty = false;
 		}
-		// Every frame: the first one keeps the game's colors and puts ours in; later ones only after a change.
-		void AfterPresent() {
-			if (!captured || dirty) Apply();
-		}
 		// The color a keeper is shown in now: the one chosen, else the game's.
 		std::uint32_t CurrentColor(std::size_t keeper) { return chosen[keeper] ? *chosen[keeper] : gameColors[keeper]; }
 		// Six hex digits, as config.yml's other colors have them, or game for the game's own.
@@ -91,7 +94,7 @@ namespace KeeperForge2 {
 			for (const wchar_t c : ColorPicker::Hex(*color)) if (c != L'#') word += static_cast<char>(c);
 			return word;
 		}
-		void Save(std::size_t keeper) { Config::SetString(Keys[keeper], Word(chosen[keeper])); }
+		void Save(std::size_t keeper) { Config::SetString(Keys[keeper], Word(localChosen[keeper])); }
 
 		bool Hook(std::uintptr_t target, void* detour, void** original) {
 			if (HookManager::CreateHook(target, detour, original) && HookManager::EnableHook(target)) return true;
@@ -155,7 +158,6 @@ namespace KeeperForge2 {
 			std::vector<std::uint8_t> weight;
 		};
 		std::map<MaskKey, ColorParts> colorMasks;
-
 		// The player whose mesh is loading: the name in the game's buffer is the base, the player object's number d, "_",
 		// the piece; player d is number d + 1. -1 if it is not one.
 		int LoadingPlayer() {
@@ -582,8 +584,9 @@ namespace KeeperForge2 {
 			return std::any_of(chosen.begin(), chosen.end(), [](const auto& color) { return color.has_value(); });
 		}
 		// After each paint of a texture into a cache page (ModTextures owns the paint hook and leaves out the scaler's work
-		// surfaces, whose pixels are painted again into the cache and turned then).
+		// surfaces, whose pixels are painted again into the cache and turned then): a keeper texture gets its keeper's color.
 		void AfterPaint(std::uint8_t* destination, std::uint8_t* source, std::int32_t x, std::int32_t y) {
+			if (destination == nullptr || source == nullptr) return;
 			if (!captured || !AnyChosen()) return;
 			std::lock_guard guard(textureLock);
 			if (keeperTextures.empty()) return;
@@ -609,9 +612,10 @@ namespace KeeperForge2 {
 		using MinimapLoadFn = void(__fastcall*)(std::uint8_t* minimap);
 		using MinimapSetColorFn = void(__fastcall*)(void* drawer, void* unused, std::int32_t player, std::int32_t kind, std::uint32_t* color);
 		MinimapLoadFn originalMinimapLoad = nullptr;
-		void __fastcall MinimapLoadDetour(std::uint8_t* minimap) {
-			originalMinimapLoad(minimap);
-			if (minimap == nullptr || !captured) return;
+		// The minimap's own entries for the keepers (as MapColours.png has them).
+		std::array<std::array<std::uint32_t, std::size(MinimapKinds)>, Keepers> minimapGame{};
+		// Sets the keepers' minimap colors from their game entries.
+		void SetMinimapColors(std::uint8_t* minimap) {
 			auto* table = Load<std::uint8_t*>(minimap + MinimapColorTable);
 			auto* drawer = Load<std::uint8_t*>(minimap + MinimapDrawer);
 			if (table == nullptr) return;
@@ -622,9 +626,10 @@ namespace KeeperForge2 {
 				const std::uint32_t color = *chosen[keeper];
 				const float tint[3] = { ((color >> 16) & 0xFF) / 255.0f, ((color >> 8) & 0xFF) / 255.0f, (color & 0xFF) / 255.0f };
 				const float gameLight = (std::max)(ColorBrightness(gameColors[keeper]), 0.05f);
-				for (const auto& kind : MinimapKinds) {
+				for (std::size_t k = 0; k < std::size(MinimapKinds); ++k) {
+					const auto& kind = MinimapKinds[k];
 					auto* entry = table + kind.first + static_cast<std::size_t>(player - 1) * 4;
-					const auto stored = Load<std::uint32_t>(entry);
+					const auto stored = minimapGame[keeper][k];
 					// Not filled (the picture could not be read).
 					if (stored == 0) continue;
 					// Stored blue, green, red from the top (0xFFBBGGRR); as 0xRRGGBB to work with.
@@ -645,7 +650,18 @@ namespace KeeperForge2 {
 			}
 			if (!changed.empty()) Logger::Debug("Keeper colors: minimap colors set for " + changed + ".");
 		}
-
+		void __fastcall MinimapLoadDetour(std::uint8_t* minimap) {
+			originalMinimapLoad(minimap);
+			if (minimap == nullptr || !captured) return;
+			const auto* table = Load<const std::uint8_t*>(minimap + MinimapColorTable);
+			if (table == nullptr) return;
+			for (std::size_t keeper = 0; keeper < Keepers; ++keeper) {
+				for (std::size_t k = 0; k < std::size(MinimapKinds); ++k) {
+					minimapGame[keeper][k] = Load<std::uint32_t>(table + MinimapKinds[k].first + (FirstKeeper + keeper - 1) * 4);
+				}
+			}
+			SetMinimapColors(minimap);
+		}
 		bool InstallTerrainHooks() {
 			struct Target { std::uintptr_t address; std::vector<std::uint8_t> bytes; void* detour; void** original; };
 			const Target targets[] = {
@@ -674,6 +690,8 @@ namespace KeeperForge2 {
 		constexpr std::int32_t BoxesButtonId = 9002;
 		constexpr std::int32_t AddComputerButtonId = 528;
 		constexpr std::int32_t PlayerListButtonId = 86;
+		// The multiplayer lobby (window 32) has the same list, with its own id, in the same place (docs/game/skirmish-lobby.md).
+		constexpr std::int32_t MultiplayerPlayerListButtonId = 0x1CE;
 		constexpr std::int32_t ButtonListEnd = -1;
 		constexpr std::size_t MaxButtons = 64;
 		// The list's box is x 64, y 536, w 1328, h 300 (layout); the space up to the buttons at x 1480 is free.
@@ -687,6 +705,7 @@ namespace KeeperForge2 {
 		constexpr std::int32_t MinBoxSize = 8;
 		constexpr std::size_t ImageRecordBytes = 0x28;
 		std::vector<std::uint8_t> buttonList;
+		std::vector<std::uint8_t> multiplayerButtonList;
 		// Player slots: 8 of 63 bytes, the type in the low 3 bits of +0x3A (0 empty). The list shows the slots in use in order.
 		constexpr std::size_t SlotBytes = 63;
 		constexpr std::size_t Slots = 8;
@@ -695,6 +714,225 @@ namespace KeeperForge2 {
 
 		std::uint8_t SlotType(std::size_t slot) {
 			return Load<std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Game::Resolve(Game::Address::PlayerSlots)) + slot * SlotBytes + SlotFlags) & SlotTypeMask;
+		}
+
+		// ---- Multiplayer (docs/game/keeper-colors.md). Every player chooses their own keeper's color and anyone may choose a
+		// computer player's; the others see them. They travel as Steam lobby member data, which only its own player can set:
+		// MyColorKey is this player's own color, and BotColorsKey the computer players' colors as this player last set
+		// them, numbered so the newest set (from whoever) wins. A human's slot is matched to a lobby member by name, as
+		// CreatorName does. Without Steam multiplayer, a multiplayer game keeps the game's colors.
+		constexpr const char* MyColorKey = "kf2kc";
+		constexpr const char* BotColorsKey = "kf2kcb";
+		constexpr const char* MultiplayerKey = "keeper_color_multiplayer";
+		// A color as the players set it: game, or six hex digits. [user, 2026-12-18] The ranks' own colors (the creator's
+		// rainbow, friends' gold, admins' dark red) are gone: anything else is the game's.
+		struct SessionColor {
+			enum class Kind { Game, Fixed } kind = Kind::Game;
+			std::uint32_t color = 0;
+			bool operator==(const SessionColor&) const = default;
+		};
+		SessionColor FromWord(const std::string& text) {
+			const auto word = StringUtils::ToLower(text);
+			std::uint32_t color = 0;
+			std::wstring wide;
+			for (const char c : word) wide += static_cast<wchar_t>(static_cast<unsigned char>(c));
+			if (word.size() == 6 && ColorPicker::ParseHex(wide, color)) return { SessionColor::Kind::Fixed, color };
+			return {};
+		}
+		// This player's own color in multiplayer, as config.yml keeps it.
+		std::string myWord = DefaultWord;
+		void PublishMyColor() {
+			SteamMultiplayer::SetMyData(MyColorKey, myWord);
+		}
+
+		// The computer players' colors: a word a slot, the number of the set, and who made it (the tie breaker).
+		struct BotColors {
+			std::uint64_t version = 0;
+			std::uint64_t by = 0;
+			std::array<std::string, Keepers> words{};
+		};
+		BotColors bots;
+		std::string Encode(const BotColors& colors) {
+			std::string text = std::to_string(colors.version) + ":";
+			for (std::size_t slot = 0; slot < Keepers; ++slot) text += (slot == 0 ? "" : ",") + (colors.words[slot].empty() ? std::string(DefaultWord) : colors.words[slot]);
+			return text;
+		}
+		bool Decode(const std::string& text, std::uint64_t by, BotColors& out) {
+			const auto colon = text.find(':');
+			if (colon == std::string::npos || colon == 0 || colon > 19) return false;
+			BotColors colors;
+			for (std::size_t i = 0; i < colon; ++i) {
+				if (text[i] < '0' || text[i] > '9') return false;
+				colors.version = colors.version * 10 + static_cast<std::uint64_t>(text[i] - '0');
+			}
+			colors.by = by;
+			std::size_t start = colon + 1;
+			for (std::size_t slot = 0; slot < Keepers; ++slot) {
+				const auto end = text.find(',', start);
+				colors.words[slot] = text.substr(start, end == std::string::npos ? std::string::npos : end - start);
+				if (colors.words[slot].size() > 8) return false;
+				if (end == std::string::npos) break;
+				start = end + 1;
+			}
+			out = colors;
+			return true;
+		}
+		bool Newer(const BotColors& a, const BotColors& b) { return a.version != b.version ? a.version > b.version : a.by > b.by; }
+
+		// Which kind of lobby screen was drawn last (the boxes' draw), and when the multiplayer one was.
+		enum class LobbyKind { None, Skirmish, Multiplayer };
+		LobbyKind lastLobby = LobbyKind::None;
+		ULONGLONG multiplayerLobbyDrawn = 0;
+		// The map's slot count, as the multiplayer lobby last had it (front end + 0x5AAC; 0 not known).
+		std::uint8_t lobbyMapSlots = 0;
+		// The game now was started from the multiplayer lobby: set at each level's start (world setup), when the lobby was
+		// the last lobby screen drawn and was drawn shortly before. The play mode cannot tell: a game hosted with only
+		// computer players is played in the skirmish mode (tested: the session options at its start were not the host's,
+		// and it went to 1 fps unseen as skirmish does), so going by it, the colors went back to config.yml's skirmish ones
+		// two seconds into the game.
+		constexpr ULONGLONG LobbyToLevelMilliseconds = 30000;
+		bool multiplayerGame = false;
+		void OnLevelStart() {
+			multiplayerGame = lastLobby == LobbyKind::Multiplayer && multiplayerLobbyDrawn != 0
+				&& GetTickCount64() - multiplayerLobbyDrawn < LobbyToLevelMilliseconds;
+		}
+		// In the multiplayer lobby, or in a game started from it.
+		bool InMultiplayer() {
+			if (lastLobby != LobbyKind::Multiplayer) return false;
+			return GetTickCount64() - multiplayerLobbyDrawn < 2000 || multiplayerGame;
+		}
+		std::int32_t MySlot() { return Memory::Read<std::int32_t>(Game::Resolve(Game::Address::MyLobbySlot)); }
+		// A human slot's name ("" for an empty or computer slot): wide, at most 16 characters, at + 0 of the slot.
+		constexpr std::size_t SlotNameCharacters = 16;
+		std::wstring SlotName(std::size_t slot) {
+			const auto* record = reinterpret_cast<const std::uint8_t*>(Game::Resolve(Game::Address::PlayerSlots)) + slot * SlotBytes;
+			std::array<wchar_t, SlotNameCharacters + 1> name{};
+			std::memcpy(name.data(), record, SlotNameCharacters * sizeof(wchar_t));
+			return name.data();
+		}
+		// A Steam name as a lobby slot has it: wide, cut to 16 characters.
+		std::wstring SlotStyleName(const std::string& utf8) {
+			if (utf8.empty()) return {};
+			const int length = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), nullptr, 0);
+			std::wstring wide(static_cast<std::size_t>((std::max)(length, 0)), L'\0');
+			if (length > 0) MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), wide.data(), length);
+			if (wide.size() > SlotNameCharacters) wide.resize(SlotNameCharacters);
+			return wide;
+		}
+		constexpr std::uint8_t ComputerSlot = 1;
+
+		// What the players chose, worked out again twice a second (game thread) while in multiplayer.
+		std::array<SessionColor, Keepers> session{};
+		ULONGLONG lastResolve = 0;
+		constexpr ULONGLONG ResolveMilliseconds = 500;
+		void ResolveSession() {
+			const auto members = SteamMultiplayer::OtherMembers();
+			// The newest computer players' colors any member has put up (this machine's too).
+			BotColors best = bots;
+			for (const auto& member : members) {
+				BotColors theirs;
+				if (Decode(SteamMultiplayer::MemberData(member.steamId, BotColorsKey), member.steamId, theirs) && Newer(theirs, best)) best = theirs;
+			}
+			bots = best;
+			const auto me = SteamMultiplayer::MySteamId();
+			const auto mySlot = MySlot();
+			const std::uint8_t mapSlots = lobbyMapSlots;
+			std::array<SessionColor, Keepers> found{};
+			for (std::size_t slot = 0; slot < Keepers && slot < Slots; ++slot) {
+				const auto type = SlotType(slot);
+				if (type == 0 || (mapSlots != 0 && slot >= mapSlots)) continue;
+				if (type == ComputerSlot) {
+					found[slot] = FromWord(bots.words[slot]);
+					continue;
+				}
+				std::uint64_t id = 0;
+				if (static_cast<std::int32_t>(slot) == mySlot) id = me;
+				else {
+					const auto name = SlotName(slot);
+					for (const auto& member : members) {
+						if (!name.empty() && SlotStyleName(member.name) == name) {
+							id = member.steamId;
+							break;
+						}
+					}
+				}
+				if (id == 0) continue;
+				found[slot] = FromWord(id == me ? myWord : SteamMultiplayer::MemberData(id, MyColorKey));
+			}
+			session = found;
+		}
+		// While the picker is open on a multiplayer slot: the color it shows, on this machine only until it is kept.
+		std::optional<std::size_t> previewSlot;
+		SessionColor preview;
+
+		// Every frame: the colors in use worked out, the first frame keeps the game's colors, and the table is written
+		// again after a change.
+		void UpdateChosen() {
+			std::array<std::optional<std::uint32_t>, Keepers> now{};
+			if (InMultiplayer()) {
+				if (SteamMultiplayer::IsActive()) {
+					// Only while the lobby is up: in the game the slots are no longer the lobby's, and the colors stay as
+					// the game started with them.
+					const auto tick = GetTickCount64();
+					if (tick - multiplayerLobbyDrawn < 2000 && tick - lastResolve >= ResolveMilliseconds) {
+						lastResolve = tick;
+						ResolveSession();
+					}
+					for (std::size_t keeper = 0; keeper < Keepers; ++keeper) {
+						const auto& color = previewSlot == keeper ? preview : session[keeper];
+						if (color.kind == SessionColor::Kind::Fixed) now[keeper] = color.color;
+					}
+				}
+			}
+			else now = localChosen;
+			if (now != chosen) {
+				chosen = now;
+				dirty = true;
+			}
+		}
+		void AfterPresent() {
+			UpdateChosen();
+			if (!captured || dirty) Apply();
+		}
+
+		// The picker on a multiplayer row: this player's own keeper, or a computer player's. "Game's color" is the game's.
+		void OpenMultiplayerPicker(std::size_t slot, bool own) {
+			if (!SteamMultiplayer::IsActive()) {
+				Logger::Info("Keeper colors: in multiplayer, colors need Steam multiplayer (steam_multiplayer: on), so the game's are kept.");
+				return;
+			}
+			const std::uint32_t defaultColor = gameColors[slot];
+			const std::wstring title = own ? std::wstring(L"Your Keeper Color - ") + Names[slot] + L" keeper"
+				: std::wstring(L"Keeper Color - ") + Names[slot] + L" keeper (computer player)";
+			previewSlot = slot;
+			preview = session[slot];
+			ColorPicker::Open(title, CurrentColor(slot), defaultColor,
+				[](std::uint32_t now) { preview = { SessionColor::Kind::Fixed, now }; },
+				[slot, own](std::uint32_t now, bool kept) {
+					previewSlot.reset();
+					if (!kept) return;
+					const bool onDefault = ColorPicker::ClosedOnDefault();
+					std::string word;
+					if (onDefault || now == gameColors[slot]) word = DefaultWord;
+					else word = Word(now);
+					if (own) {
+						myWord = word;
+						Config::SetString(MultiplayerKey, myWord);
+						PublishMyColor();
+						Logger::Info("Keeper colors: your multiplayer color is now " + myWord + ".");
+					}
+					else {
+						BotColors next = bots;
+						next.version = bots.version + 1;
+						next.by = SteamMultiplayer::MySteamId();
+						next.words[slot] = word;
+						bots = next;
+						SteamMultiplayer::SetMyData(BotColorsKey, Encode(next));
+						Logger::Info("Keeper colors: the computer player in slot " + std::to_string(slot + 1) + " is now " + word + ".");
+					}
+					// Shown at once here; the others see it within a second or so.
+					lastResolve = 0;
+				});
 		}
 
 		using ButtonRectFn = std::int32_t*(__fastcall*)(void* button, void* unused, std::int32_t* box);
@@ -712,14 +950,16 @@ namespace KeeperForge2 {
 			reinterpret_cast<BoxToScreenFn>(Game::Resolve(Game::Address::GuiBoxToScreen))(frontEnd + Game::Offset::MenuGuiManager, nullptr, box, layoutBox);
 			return box[2] > box[0] && box[3] > box[1];
 		}
-		// The skirmish screen's player list widget, if the screen is up.
-		std::uint8_t* PlayerList(std::uint8_t* frontEnd) {
+		// The player list widget of the lobby the boxes are in (skirmish or multiplayer), if that screen is up.
+		std::uint8_t* PlayerList(std::uint8_t* frontEnd, bool multiplayer) {
+			const std::int32_t windowId = multiplayer ? Game::MultiplayerWindowId : Game::SkirmishWindowId;
+			const std::int32_t listId = multiplayer ? MultiplayerPlayerListButtonId : PlayerListButtonId;
 			auto* window = Memory::Read<std::uint8_t*>(reinterpret_cast<std::uintptr_t>(frontEnd) + Game::Offset::FrontEndWindowList);
 			for (int guard = 0; window != nullptr && guard < 256; ++guard) {
-				if (Load<std::int32_t>(window + Game::Offset::MenuWindowId) == Game::SkirmishWindowId) {
+				if (Load<std::int32_t>(window + Game::Offset::MenuWindowId) == windowId) {
 					auto* widget = Load<std::uint8_t*>(window + Game::Offset::MenuWindowWidgets);
 					for (int count = 0; widget != nullptr && count < 256; ++count) {
-						if (Load<std::int32_t>(widget + Game::Offset::MenuWidgetId) == PlayerListButtonId) return widget;
+						if (Load<std::int32_t>(widget + Game::Offset::MenuWidgetId) == listId) return widget;
 						widget = Load<std::uint8_t*>(widget + Game::Offset::MenuWidgetNext);
 					}
 					return nullptr;
@@ -732,9 +972,9 @@ namespace KeeperForge2 {
 		struct RowBox { std::size_t slot; std::int32_t left, top, right, bottom; };
 		std::vector<RowBox> rowBoxes;
 		// Works out the rows' boxes from the list's own box and row height; false if the list is not there.
-		bool LayOutRows(std::uint8_t* button, std::uint8_t* frontEnd) {
+		bool LayOutRows(std::uint8_t* button, std::uint8_t* frontEnd, bool multiplayer) {
 			rowBoxes.clear();
-			auto* list = PlayerList(frontEnd);
+			auto* list = PlayerList(frontEnd, multiplayer);
 			std::int32_t listBox[4]{};
 			std::int32_t ownBox[4]{};
 			if (list == nullptr || !WidgetBox(list, frontEnd, listBox) || !WidgetBox(button, frontEnd, ownBox)) return false;
@@ -809,13 +1049,28 @@ namespace KeeperForge2 {
 				}
 			}
 		}
-		char __cdecl RenderBoxes(std::uint8_t* button, std::uint8_t* frontEnd) {
-			if (!captured || frontEnd == nullptr || !LayOutRows(button, frontEnd) || rowBoxes.empty()) return 0;
+		// In multiplayer: this player's own row, or a computer player's.
+		bool MayChange(std::size_t slot) {
+			return static_cast<std::int32_t>(slot) == MySlot() || SlotType(slot) == ComputerSlot;
+		}
+		char RenderBoxesIn(std::uint8_t* button, std::uint8_t* frontEnd, bool multiplayer) {
+			if (frontEnd != nullptr) {
+				lastLobby = multiplayer ? LobbyKind::Multiplayer : LobbyKind::Skirmish;
+				if (!multiplayer) multiplayerGame = false;
+				if (multiplayer) {
+					multiplayerLobbyDrawn = GetTickCount64();
+					lobbyMapSlots = Load<std::uint8_t>(frontEnd + Game::Offset::FrontEndSlotCount);
+					// The colors in use follow the lobby at once (the frame's own update may come before this draw).
+					UpdateChosen();
+				}
+			}
+			if (!captured || frontEnd == nullptr || !LayOutRows(button, frontEnd, multiplayer) || rowBoxes.empty()) return 0;
 			if (!MakeBoxPicture(rowBoxes.front().right - rowBoxes.front().left, rowBoxes.front().bottom - rowBoxes.front().top)) return 0;
 			std::int32_t mouseX = 0, mouseY = 0;
 			MouseInFrame(frontEnd, mouseX, mouseY);
 			for (const auto& row : rowBoxes) {
-				const bool hovered = mouseX >= row.left && mouseX < row.right && mouseY >= row.top && mouseY < row.bottom;
+				const bool hovered = mouseX >= row.left && mouseX < row.right && mouseY >= row.top && mouseY < row.bottom
+					&& (!multiplayer || MayChange(row.slot));
 				FillBoxPicture(CurrentColor(row.slot), hovered);
 				std::int32_t out[4]{};
 				reinterpret_cast<PictureDrawFn>(Game::Resolve(Game::Address::PictureDraw))(frontEnd + Game::Offset::FrontEndPictureDrawer, nullptr, out,
@@ -823,26 +1078,26 @@ namespace KeeperForge2 {
 			}
 			return 0;
 		}
+		char __cdecl RenderBoxes(std::uint8_t* button, std::uint8_t* frontEnd) { return RenderBoxesIn(button, frontEnd, false); }
+		char __cdecl RenderMultiplayerBoxes(std::uint8_t* button, std::uint8_t* frontEnd) { return RenderBoxesIn(button, frontEnd, true); }
 		void OpenPicker(std::size_t keeper) {
-			const auto before = chosen[keeper];
+			const auto before = localChosen[keeper];
 			ColorPicker::Open(std::wstring(L"Keeper Color - ") + Names[keeper] + L" keeper", CurrentColor(keeper), gameColors[keeper],
 				[keeper](std::uint32_t now) {
-					chosen[keeper] = now;
-					dirty = true;
+					localChosen[keeper] = now;
 				},
 				[keeper, before](std::uint32_t now, bool kept) {
 					if (kept) {
 						// The game's own color again is no color of ours.
-						if (now == gameColors[keeper]) chosen[keeper].reset();
-						else chosen[keeper] = now;
+						if (now == gameColors[keeper]) localChosen[keeper].reset();
+						else localChosen[keeper] = now;
 						Save(keeper);
-						Logger::Info("Keeper colors: " + std::string(Keys[keeper]) + " is now " + Word(chosen[keeper]) + ".");
+						Logger::Info("Keeper colors: " + std::string(Keys[keeper]) + " is now " + Word(localChosen[keeper]) + ".");
 					}
-					else chosen[keeper] = before;
-					dirty = true;
+					else localChosen[keeper] = before;
 				});
 		}
-		void __cdecl OnBoxesClick(std::int32_t, std::int32_t, std::uint8_t* frontEnd) {
+		void OnBoxesClickIn(std::uint8_t* frontEnd, bool multiplayer) {
 			if (frontEnd == nullptr) return;
 			if (!captured) Apply();
 			// The rows as the boxes were last drawn (every frame the screen is up).
@@ -852,14 +1107,20 @@ namespace KeeperForge2 {
 			// The row under the mouse; anywhere across the column counts, so a click a little off the box still opens it.
 			for (const auto& row : rowBoxes) {
 				if (mouseY >= row.top && mouseY < row.bottom + BoxGap) {
-					OpenPicker(row.slot);
+					if (!multiplayer) OpenPicker(row.slot);
+					// Another player's keeper is theirs to color.
+					else if (MayChange(row.slot)) OpenMultiplayerPicker(row.slot, static_cast<std::int32_t>(row.slot) == MySlot());
 					return;
 				}
 			}
 		}
-		// The skirmish screen's list as it is now (with the other features' buttons), ours added before the end.
-		bool AddButton() {
-			const auto windowConfig = Game::Resolve(Game::Address::SkirmishWindowConfig);
+		void __cdecl OnBoxesClick(std::int32_t, std::int32_t, std::uint8_t* frontEnd) { OnBoxesClickIn(frontEnd, false); }
+		void __cdecl OnMultiplayerBoxesClick(std::int32_t, std::int32_t, std::uint8_t* frontEnd) { OnBoxesClickIn(frontEnd, true); }
+		// A lobby screen's list as it is now (with the other features' buttons), ours added before the end.
+		bool AddButton(bool multiplayer) {
+			const auto windowConfig = Game::Resolve(multiplayer ? Game::Address::MultiplayerWindowConfig : Game::Address::SkirmishWindowConfig);
+			auto& ownList = multiplayer ? multiplayerButtonList : buttonList;
+			const std::int32_t listId = multiplayer ? MultiplayerPlayerListButtonId : PlayerListButtonId;
 			const auto* buttons = reinterpret_cast<const std::uint8_t*>(Memory::Read<std::uint32_t>(windowConfig + Game::Offset::WindowConfigButtons));
 			std::size_t count = 0;
 			const std::uint8_t* addComputer = nullptr;
@@ -870,31 +1131,34 @@ namespace KeeperForge2 {
 				if (id == ButtonListEnd) break;
 				if (id == BoxesButtonId) return false;
 				if (id == AddComputerButtonId) addComputer = entry;
-				if (id == PlayerListButtonId) listThere = true;
+				if (id == listId) listThere = true;
 			}
 			if (count == MaxButtons || addComputer == nullptr || !listThere) return false;
-			buttonList.assign((count + 2) * Game::ButtonConfigSize, 0);
-			std::memcpy(buttonList.data(), buttons, count * Game::ButtonConfigSize);
-			auto* ours = buttonList.data() + count * Game::ButtonConfigSize;
+			ownList.assign((count + 2) * Game::ButtonConfigSize, 0);
+			std::memcpy(ownList.data(), buttons, count * Game::ButtonConfigSize);
+			auto* ours = ownList.data() + count * Game::ButtonConfigSize;
 			std::memcpy(ours, addComputer, Game::ButtonConfigSize);
 			Store<std::int32_t>(ours + Game::Offset::ButtonConfigId, BoxesButtonId);
-			Store<std::uint32_t>(ours + Game::Offset::ButtonConfigClick, reinterpret_cast<std::uint32_t>(&OnBoxesClick));
+			Store<std::uint32_t>(ours + Game::Offset::ButtonConfigClick, reinterpret_cast<std::uint32_t>(multiplayer ? &OnMultiplayerBoxesClick : &OnBoxesClick));
 			Store<std::int16_t>(ours + Game::Offset::ButtonConfigX, BoxesX);
 			Store<std::int16_t>(ours + Game::Offset::ButtonConfigY, BoxesY);
 			Store<std::int16_t>(ours + Game::Offset::ButtonConfigWidth, BoxesWidth);
 			Store<std::int16_t>(ours + Game::Offset::ButtonConfigHeight, BoxesHeight);
 			Store<std::int16_t>(ours + Game::Offset::ButtonConfigTextWidth, BoxesWidth);
 			Store<std::int16_t>(ours + Game::Offset::ButtonConfigTextHeight, BoxesHeight);
-			Store<std::uint32_t>(ours + Game::Offset::ButtonConfigRender, reinterpret_cast<std::uint32_t>(&RenderBoxes));
+			Store<std::uint32_t>(ours + Game::Offset::ButtonConfigRender, reinterpret_cast<std::uint32_t>(multiplayer ? &RenderMultiplayerBoxes : &RenderBoxes));
 			Store<std::int32_t>(ours + Game::Offset::ButtonConfigTextId, 0);
 			Store<std::int32_t>(ours + Game::Offset::ButtonConfigTextIndex, 0);
 			std::memcpy(ours + Game::ButtonConfigSize, buttons + count * Game::ButtonConfigSize, Game::ButtonConfigSize);
-			Memory::Write<std::uint32_t>(windowConfig + Game::Offset::WindowConfigButtons, reinterpret_cast<std::uint32_t>(buttonList.data()));
+			Memory::Write<std::uint32_t>(windowConfig + Game::Offset::WindowConfigButtons, reinterpret_cast<std::uint32_t>(ownList.data()));
 			return true;
 		}
 	}
 
+	bool KeeperColors::MultiplayerGame() { return multiplayerGame; }
+
 	void KeeperColors::Install() {
+		SessionOptions::OnLevelStart(&OnLevelStart);
 		std::string set;
 		for (std::size_t keeper = 0; keeper < Keepers; ++keeper) {
 			const auto word = Config::GetString(Keys[keeper], DefaultWord);
@@ -902,10 +1166,16 @@ namespace KeeperForge2 {
 			std::wstring wide;
 			for (const char c : word) wide += static_cast<wchar_t>(static_cast<unsigned char>(c));
 			if (ColorPicker::ParseHex(wide, color)) {
-				chosen[keeper] = color;
+				localChosen[keeper] = color;
 				set += (set.empty() ? "" : ", ") + std::string(Keys[keeper]) + " " + word;
 			}
 			else if (word != DefaultWord) Logger::Warning("Keeper colors: " + std::string(Keys[keeper]) + " \"" + word + "\" is not six hex digits or game; the game's color is used.");
+		}
+		// This player's own multiplayer color, put on every Steam lobby it is in.
+		{
+			const auto word = StringUtils::ToLower(Config::GetString(MultiplayerKey, DefaultWord));
+			myWord = FromWord(word).kind == SessionColor::Kind::Fixed ? word : std::string(DefaultWord);
+			PublishMyColor();
 		}
 		if (!FrameRate::IsPresentHooked()) {
 			Logger::Warning("Keeper colors: no frame hook, keeper colors are left as the game's.");
@@ -915,7 +1185,8 @@ namespace KeeperForge2 {
 		if (!InstallTerrainHooks()) Logger::Warning("Keeper colors: unexpected code at the claimed terrain's loading or minimap colors; claimed floors, wall tops and the minimap keep the game's colors.");
 		// The texture painting is ModTextures' hook (installed before this); without it claimed floors keep the game's colors.
 		else ModTextures::SetKeeperRecolor(&AfterPaint);
-		if (!AddButton()) Logger::Warning("Keeper colors: unexpected skirmish screen, the color boxes are left out (colors from config.yml still apply).");
+		if (!AddButton(false)) Logger::Warning("Keeper colors: unexpected skirmish screen, the color boxes are left out (colors from config.yml still apply).");
+		if (!AddButton(true)) Logger::Warning("Keeper colors: unexpected multiplayer lobby, its color boxes are left out (the game's colors are kept there).");
 		Logger::Info("Keeper colors: " + (set.empty() ? std::string("the game's own") : set) + ".");
 	}
 }

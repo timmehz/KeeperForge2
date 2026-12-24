@@ -245,7 +245,9 @@ namespace KeeperForge2 {
 		}
 		// The GOG patch.dll puts its own DirectDraw in front of the real one. It reports a fixed 4:3 mode list
 		// (plus the registry size) no matter what the display supports, but its SetDisplayMode accepts any size.
-		bool IsGogDirectDrawActive() { return GetModuleHandleW(L"patch.dll") != nullptr; }
+		// Our own DirectDraw (Renderer) also lists only 4:3 sizes and the desktop's, and draws at any size too. Without
+		// this, a size not in the list (an ultrawide menu at 1147x480, or a resolution set by hand) fell back to another.
+		bool AcceptsAnyMode() { return Renderer::IsChosen() || GetModuleHandleW(L"patch.dll") != nullptr; }
 		// Adds a mode to the device's list through the game's own mode-list callback, the same way DirectDraw would.
 		void AddDisplayMode(std::int32_t device, std::uint32_t modeWidth, std::uint32_t modeHeight, std::uint32_t bitDepth) {
 			using DisplayModeCallbackFn = long(__stdcall*)(void* description, void* context);
@@ -279,7 +281,7 @@ namespace KeeperForge2 {
 				return true;
 			}
 			const bool listed = std::ranges::any_of(modes, [bitDepth](const DisplayMode& mode) { return mode.width == width && mode.height == height && mode.bitDepth == bitDepth; });
-			if (!listed && IsGogDirectDrawActive()) {
+			if (!listed && AcceptsAnyMode()) {
 				AddDisplayMode(GetSelectedDevice(), width, height, bitDepth);
 				Logger::Debug("Widescreen: added " + std::to_string(width) + "x" + std::to_string(height) + "x" + std::to_string(bitDepth) + " to the game's mode list.");
 				chosenWidth = width;
@@ -321,7 +323,7 @@ namespace KeeperForge2 {
 			const auto modes = GetAvailableModes();
 			const bool listed = std::ranges::any_of(modes, [&](const DisplayMode& mode) { return mode.width == modeWidth && mode.height == modeHeight && mode.bitDepth == bitDepth; });
 			if (listed) { return true; }
-			if (!IsGogDirectDrawActive() || GetSelectedDevice() < 0) { return false; }
+			if (!AcceptsAnyMode() || GetSelectedDevice() < 0) { return false; }
 			AddDisplayMode(GetSelectedDevice(), modeWidth, modeHeight, bitDepth);
 			return true;
 		}
@@ -437,8 +439,10 @@ namespace KeeperForge2 {
 				Logger::Warning("Widescreen: resolution '" + setting + "' in config.yml is not auto, off or WIDTHxHEIGHT, using the game's own resolution.");
 				return false;
 			}
-			if (width < 640 || height < 480 || width > 7680 || height > 4320) {
-				Logger::Warning("Widescreen: " + std::to_string(width) + "x" + std::to_string(height) + " is outside 640x480 to 7680x4320, using the game's own resolution.");
+			// Up to 15360 wide for three ultrawide or 4K screens side by side, but no more pixels than 7680x4320 (the
+			// game's buffers grow with the screen's area).
+			if (width < 640 || height < 480 || width > 15360 || height > 4320 || static_cast<std::uint64_t>(width) * height > 7680ull * 4320ull) {
+				Logger::Warning("Widescreen: " + std::to_string(width) + "x" + std::to_string(height) + " is outside 640x480 to 15360x4320 (at most 7680x4320's pixels), using the game's own resolution.");
 				return false;
 			}
 			return true;

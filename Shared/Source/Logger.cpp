@@ -1,11 +1,13 @@
 #include "Logger.h"
 #include "Config.h"
+#include "ConsolePipe.h"
 #include "Paths.h"
 #include "StringUtils.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <format>
@@ -21,10 +23,21 @@ namespace KeeperForge2 {
 		std::string logFilePath;
 		std::mutex logMutex;
 		HANDLE consoleHandle = INVALID_HANDLE_VALUE;
+		// Whether the console takes color codes (Windows 10 and later). Without them lines are written plain.
+		bool consoleColors = false;
+		// consoleHandle is the pipe to the launcher's window: each write one message, its kind (ConsolePipe) first.
+		bool consolePipe = false;
+		// The launcher's own window (SetConsoleSink): takes the place of the console.
+		std::atomic<Logger::ConsoleSink> consoleSink{ nullptr };
 		std::atomic<LogLevel> minimumLevel{ LogLevel::Info };
 		std::atomic_bool fatalInProgress{ false };
 		std::atomic_bool showErrorBox{ true };
 		constexpr std::array<const char*, 6> levelNames{ "TRACE", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL" };
+		// Each level's color in the console only (never in the log file): light blue, dark gray, white, yellow, red,
+		// and white on red. The color travels inside the line, so the launcher and the game sharing one console cannot
+		// mix them up.
+		constexpr std::array<std::string_view, 6> levelColors{ "\x1b[94m", "\x1b[90m", "\x1b[97m", "\x1b[93m", "\x1b[91m", "\x1b[97;41m" };
+		constexpr std::string_view colorReset = "\x1b[0m";
 		std::string GetTimestamp() {
 			auto now = std::chrono::system_clock::now();
 			auto time = std::chrono::system_clock::to_time_t(now);
@@ -53,11 +66,44 @@ namespace KeeperForge2 {
 			}
 			return removed;
 		}
-		// The launcher owns a console. The game does not, so it attaches to its parent's (the launcher's) console.
+		// One message to the launcher's window. Under logMutex (or, for a crash report, without it). Uses no heap: long
+		// text goes in parts. A pipe that fails (the launcher closed) is let go.
+		void WritePipe(std::uint8_t kind, const char* text, std::size_t size) {
+			if (!consolePipe || consoleHandle == INVALID_HANDLE_VALUE) return;
+			char buffer[4096];
+			buffer[0] = static_cast<char>(kind);
+			do {
+				const std::size_t part = (std::min)(size, sizeof(buffer) - 1);
+				std::memcpy(buffer + 1, text, part);
+				DWORD written = 0;
+				if (!WriteFile(consoleHandle, buffer, static_cast<DWORD>(part + 1), &written, nullptr)) {
+					CloseHandle(consoleHandle);
+					consoleHandle = INVALID_HANDLE_VALUE;
+					return;
+				}
+				text += part;
+				size -= part;
+			} while (size > 0);
+		}
+		// Started by the launcher: its window, through the pipe. Otherwise a console: the launcher's own (an older
+		// launcher), or the parent's.
 		void OpenConsole() {
+			if (const std::wstring base = ConsolePipe::FromEnvironment(); !base.empty()) {
+				const HANDLE pipe = ConsolePipe::Open(ConsolePipe::OutName(base), false, 3000);
+				if (pipe != INVALID_HANDLE_VALUE) {
+					consoleHandle = pipe;
+					consolePipe = true;
+					return;
+				}
+			}
 			auto open = [] { return CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr); };
 			consoleHandle = open();
 			if (consoleHandle == INVALID_HANDLE_VALUE && AttachConsole(ATTACH_PARENT_PROCESS)) { consoleHandle = open(); }
+			if (consoleHandle == INVALID_HANDLE_VALUE) { return; }
+			// The mode belongs to the console's screen buffer, so the launcher and the game both turning it on is harmless.
+			DWORD mode = 0;
+			consoleColors = GetConsoleMode(consoleHandle, &mode) &&
+				((mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 || SetConsoleMode(consoleHandle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING));
 		}
 	}
 	bool Logger::Initialize(const std::string& name, const std::string& tag) {
@@ -86,7 +132,7 @@ namespace KeeperForge2 {
 				MessageBoxA(nullptr,logFilePath.c_str(),"Failed opening log file",MB_OK);
 				return false;
 			}
-			if (consoleHandle == INVALID_HANDLE_VALUE) { OpenConsole(); }
+			if (consoleHandle == INVALID_HANDLE_VALUE && consoleSink.load() == nullptr) { OpenConsole(); }
 		}
 		Info("Logger initialized. Minimum level: " + std::string(levelNames[std::to_underlying(level)]));
 		if (!configLoaded) { Warning("Could not read or create config.yml, using default settings."); }
@@ -105,6 +151,11 @@ namespace KeeperForge2 {
 	}
 	void Logger::SetMinimumLevel(LogLevel level) { minimumLevel.store(level); }
 	void Logger::SetErrorBox(bool show) { showErrorBox.store(show); }
+	void Logger::SetConsoleSink(ConsoleSink sink) { consoleSink.store(sink); }
+	void Logger::SendStats(std::string_view text) {
+		std::lock_guard<std::mutex> lock(logMutex);
+		WritePipe(ConsolePipe::Stats, text.data(), text.size());
+	}
 	LogLevel Logger::GetMinimumLevel() { return minimumLevel.load(); }
 	std::optional<LogLevel> Logger::ParseLevel(std::string_view text) {
 		const std::string lower = StringUtils::ToLower(text);
@@ -117,9 +168,24 @@ namespace KeeperForge2 {
 		if (level < minimumLevel.load()) { return; }
 		const std::string line = "[" + GetTimestamp() + "] [" + levelNames[std::to_underlying(level)] + "] " + message + '\n';
 		std::lock_guard<std::mutex> lock(logMutex);
-		if (consoleHandle != INVALID_HANDLE_VALUE) {
+		if (const auto sink = consoleSink.load()) {
+			sink(static_cast<int>(std::to_underlying(level)), line);
+		} else if (consolePipe) {
+			WritePipe(static_cast<std::uint8_t>(ConsolePipe::LevelFirst + std::to_underlying(level)), line.data(), line.size());
+		} else if (consoleHandle != INVALID_HANDLE_VALUE) {
 			DWORD written = 0;
-			WriteFile(consoleHandle, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+			if (consoleColors) {
+				// One write, the color and its reset around the text and before the line break.
+				std::string colored;
+				colored.reserve(line.size() + 16);
+				colored.append(levelColors[std::to_underlying(level)]);
+				colored.append(line, 0, line.size() - 1);
+				colored.append(colorReset);
+				colored.push_back('\n');
+				WriteFile(consoleHandle, colored.data(), static_cast<DWORD>(colored.size()), &written, nullptr);
+			} else {
+				WriteFile(consoleHandle, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+			}
 		}
 		if (logFilePath.empty()) { return; }
 		std::ofstream file(logFilePath, std::ios::out | std::ios::app);
@@ -130,7 +196,11 @@ namespace KeeperForge2 {
 	}
 	void Logger::Print(const std::string& text) {
 		std::lock_guard<std::mutex> lock(logMutex);
-		if (consoleHandle != INVALID_HANDLE_VALUE) {
+		if (const auto sink = consoleSink.load()) {
+			sink(-1, text);
+		} else if (consolePipe) {
+			WritePipe(ConsolePipe::Text, text.data(), text.size());
+		} else if (consoleHandle != INVALID_HANDLE_VALUE) {
 			DWORD written = 0;
 			WriteFile(consoleHandle, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
 		}
@@ -148,7 +218,13 @@ namespace KeeperForge2 {
 				CloseHandle(file);
 			}
 		}
-		if (consoleHandle != INVALID_HANDLE_VALUE) { WriteFile(consoleHandle, text, static_cast<DWORD>(size), &written, nullptr); }
+		if (const auto sink = consoleSink.load()) {
+			sink(-1, std::string_view(text, size));
+		} else if (consolePipe) {
+			WritePipe(ConsolePipe::Text, text, size);
+		} else if (consoleHandle != INVALID_HANDLE_VALUE) {
+			WriteFile(consoleHandle, text, static_cast<DWORD>(size), &written, nullptr);
+		}
 	}
 	void Logger::Fatal(LogLevel level, const std::string& message) {
 		Write(level, message);

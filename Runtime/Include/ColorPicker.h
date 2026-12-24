@@ -15,6 +15,9 @@ namespace KeeperForge2 {
 			static bool Open(const std::wstring& title, std::uint32_t color, std::uint32_t defaultColor, std::function<void(std::uint32_t color)> changed,
 				std::function<void(std::uint32_t color, bool kept)> closed);
 			static bool IsOpen();
+			// In closed: whether the color kept is the one "Game's color" set, nothing changed after it (KeeperColors: the
+			// creator's and friends' own colors in multiplayer).
+			static bool ClosedOnDefault();
 			// Closes it as Cancel does.
 			static void Close();
 			// "#RRGGBB", and back from "#RRGGBB" or "RRGGBB" (case does not matter); false if it is not one.

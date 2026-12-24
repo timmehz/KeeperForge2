@@ -29,6 +29,12 @@ namespace KeeperForge2::Render {
 		constexpr std::uint32_t RaySetsPerFrame = 64;
 		constexpr std::uint32_t RayBindings = 9;
 		constexpr std::uint32_t RayFrameBinding = 5;
+		// Bloom's sets a frame (one each time it runs; the game ends a few scenes a frame at most).
+		constexpr std::uint32_t BloomSetsPerFrame = 16;
+		constexpr std::uint32_t BloomBindings = 4;
+		// Screen-space ambient occlusion: its sets a frame, and its bindings (the depth, the occlusion, the result).
+		constexpr std::uint32_t AoSetsPerFrame = 16;
+		constexpr std::uint32_t AoBindings = 3;
 		constexpr DeviceSize UniformAlignment = 256;
 		constexpr std::uint64_t Forever = ~0ull;
 
@@ -122,6 +128,7 @@ namespace KeeperForge2::Render {
 					whiteTexture = CreateTexture(1, 1);
 					UpdateTexture(whiteTexture, &white, 4);
 					if (!MakePostObjects()) return false;
+					SetUpCrt();
 					if (antiAliasing == asked) Logger::Info("Renderer: Vulkan anti-aliasing: " + AntiAliasingName(antiAliasing) + ".");
 					else if (postShadersMissing) Logger::Warning("Renderer: Vulkan's anti-aliasing shaders are not built yet (run RendererCore/Shaders/compile_vulkan_shaders.bat); it runs without " + AntiAliasingName(asked) + ".");
 					else Logger::Warning("Renderer: Vulkan cannot do " + AntiAliasingName(asked) + " here; it uses " + AntiAliasingName(antiAliasing) + ".");
@@ -136,17 +143,29 @@ namespace KeeperForge2::Render {
 					framebuffer = 0;
 					DestroyPostTargets();
 					DestroyImage(frameColor);
+					DestroyDepthReadView();
 					DestroyImage(frameDepth);
 					DestroyImage(msaaColor);
 					DestroyImage(shownColor);
 					DestroyBuffer(readback);
 					frameUnresolved = false;
+					DestroyCrtTarget();
 					frameWidth = width;
 					frameHeight = height;
 					// Sampled by the anti-aliasing passes and the MSAA copy.
 					if (!MakeImage(frameColor, width, height, FormatB8G8R8A8Unorm, ImageUsageColorAttachment | ImageUsageTransferSrc | ImageUsageTransferDst | ImageUsageSampled, AspectColor)) return false;
 					// MSAA: the draws go into a multisampled color and depth; frameColor holds the frame resolved.
-					if (!MakeImage(frameDepth, width, height, depthFormat, ImageUsageDepthStencilAttachment, depthAspect, msaaSamples)) return false;
+					// Also sampled when the card can (screen-space ambient occlusion reads it), through a view of its depth alone.
+					if (DepthReadable()) {
+						if (!MakeImage(frameDepth, width, height, depthFormat, ImageUsageDepthStencilAttachment | ImageUsageSampled, depthAspect, msaaSamples)) return false;
+						if (depthAspect == AspectDepth) depthReadView = frameDepth.view;
+						else {
+							ImageViewCreateInfoData view{ ImageViewCreateInfo, nullptr, 0, frameDepth.image, 1, depthFormat, { 0, 0, 0, 0 }, { AspectDepth, 0, 1, 0, 1 } };
+							if (vk.CreateImageView(device, &view, nullptr, &depthReadView) != Success) depthReadView = 0;
+							else depthReadViewOwned = true;
+						}
+					}
+					else if (!MakeImage(frameDepth, width, height, depthFormat, ImageUsageDepthStencilAttachment, depthAspect, msaaSamples)) return false;
 					if (msaaSamples > 1 && !MakeImage(msaaColor, width, height, FormatB8G8R8A8Unorm, ImageUsageColorAttachment | ImageUsageTransferSrc, AspectColor, msaaSamples)) return false;
 					const ImageView views[] = { msaaColor.image ? msaaColor.view : frameColor.view, frameDepth.view };
 					FramebufferCreateInfoData framebufferInfo{ FramebufferCreateInfo, nullptr, 0, renderPass, 2, views, width, height, 1 };
@@ -163,6 +182,7 @@ namespace KeeperForge2::Render {
 						Logger::Warning("Renderer: Vulkan could not make the anti-aliasing's pictures; the frame is shown without it.");
 						DestroyPostTargets();
 					}
+
 					ClearDepth();
 					return true;
 				}
@@ -518,12 +538,148 @@ namespace KeeperForge2::Render {
 					return true;
 				}
 
+				// ---- Screen-space ambient occlusion (AoSettings in Backend.h, Shaders/ao.comp): one compute pipeline run twice
+				// (the pass in the push constants) from the depth buffer (lent to it in the depth read-only layout) through a
+				// buffer into a second one, which is copied into the texture.
+				bool CanScreenAo() const override {
+					const std::uint32_t first = msaaSamples > 1 ? VulkanShaders::AoMultisampledCompute[0] : VulkanShaders::AoCompute[0];
+					return !aoFailed && first == SpirvMagic;
+				}
+				bool MakeScreenAo(const AoSettings& settings, std::uint32_t texture) override {
+					if (!CanScreenAo() || depthReadView == 0 || settings.width == 0 || settings.height == 0) return false;
+					if (!aoReady && !MakeAoObjects()) {
+						aoFailed = true;
+						return false;
+					}
+					const auto found = textures.find(texture);
+					if (found == textures.end() || found->second.width != settings.width || found->second.height != settings.height) return false;
+					const ImageResource image = found->second;
+					if (settings.width != aoWidth || settings.height != aoHeight || !aoRaw.buffer || !aoResult.buffer) {
+						FlushAndWait();
+						vk.DeviceWaitIdle(device);
+						DestroyDeviceBuffer(aoRaw);
+						DestroyDeviceBuffer(aoResult);
+						aoWidth = aoHeight = 0;
+						const DeviceSize pixels = static_cast<DeviceSize>(settings.width) * settings.height;
+						if (!MakeDeviceBuffer(aoRaw, pixels * 8, BufferUsageStorage) || !MakeDeviceBuffer(aoResult, pixels * 4, BufferUsageStorage | BufferUsageTransferSrc)) {
+							DestroyDeviceBuffer(aoRaw);
+							DestroyDeviceBuffer(aoResult);
+							return false;
+						}
+						aoWidth = settings.width;
+						aoHeight = settings.height;
+					}
+					DescriptorSet set = 0;
+					for (int attempt = 0; attempt < 2 && set == 0; ++attempt) {
+						Commands();
+						if (attempt > 0) FlushAndWait();
+						DescriptorSetAllocateInfoData allocateInfo{ DescriptorSetAllocateInfo, nullptr, Slot().aoDescriptors, 1, &aoSetLayout };
+						if (vk.AllocateDescriptorSets(device, &allocateInfo, &set) != Success) set = 0;
+					}
+					if (set == 0) return false;
+					const DescriptorImageInfo depthImage{ aoSampler, depthReadView, LayoutDepthStencilReadOnly };
+					const DescriptorBufferInfo buffers[2] = { { aoRaw.buffer, 0, aoRaw.size }, { aoResult.buffer, 0, aoResult.size } };
+					WriteDescriptorSetData writes[AoBindings]{};
+					writes[0] = { WriteDescriptorSet, nullptr, set, 0, 0, 1, DescriptorCombinedImageSampler, &depthImage, nullptr, nullptr };
+					for (std::uint32_t binding = 1; binding < AoBindings; ++binding) {
+						writes[binding] = { WriteDescriptorSet, nullptr, set, binding, 0, 1, DescriptorStorageBuffer, nullptr, &buffers[binding - 1], nullptr };
+					}
+					vk.UpdateDescriptorSets(device, AoBindings, writes, 0, nullptr);
+
+					CommandBuffer commands = Commands();
+					EndPass();
+					Barrier(commands, frameDepth.image, depthAspect, LayoutDepthStencilAttachment, LayoutDepthStencilReadOnly, AccessDepthStencilWrite, AccessShaderRead,
+						StageEarlyFragmentTests | StageLateFragmentTests, StageComputeShader);
+					// The last run's passes and copy are done with these buffers before they are written again.
+					MemoryBarrierData before{ MemoryBarrier, nullptr, AccessShaderRead | AccessShaderWrite | AccessTransferRead, AccessShaderWrite };
+					vk.CmdPipelineBarrier(commands, StageComputeShader | StageTransfer, StageComputeShader, 0, 1, &before, 0, nullptr, 0, nullptr);
+					vk.CmdBindPipeline(commands, BindPointCompute, aoPipeline);
+					vk.CmdBindDescriptorSets(commands, BindPointCompute, aoLayout, 0, 1, &set, 0, nullptr);
+					const std::uint32_t groupsX = (settings.width + 7) / 8;
+					const std::uint32_t groupsY = (settings.height + 7) / 8;
+					for (std::uint32_t pass = 0; pass < 2; ++pass) {
+						AoSettings passSettings = settings;
+						passSettings.pass = pass;
+						vk.CmdPushConstants(commands, aoLayout, ShaderCompute, 0, sizeof(AoSettings), &passSettings);
+						vk.CmdDispatch(commands, groupsX, groupsY, 1);
+						MemoryBarrierData done{ MemoryBarrier, nullptr, AccessShaderWrite, pass == 0 ? AccessShaderRead : AccessTransferRead };
+						vk.CmdPipelineBarrier(commands, StageComputeShader, pass == 0 ? StageComputeShader : StageTransfer, 0, 1, &done, 0, nullptr, 0, nullptr);
+					}
+					Barrier(commands, frameDepth.image, depthAspect, LayoutDepthStencilReadOnly, LayoutDepthStencilAttachment, AccessShaderRead,
+						AccessDepthStencilRead | AccessDepthStencilWrite, StageComputeShader, StageEarlyFragmentTests | StageLateFragmentTests);
+					Barrier(commands, image.image, AspectColor, LayoutShaderReadOnly, LayoutTransferDst, AccessShaderRead, AccessTransferWrite, StageFragmentShader, StageTransfer);
+					CopyIn(commands, aoResult.buffer, 0, image);
+					Barrier(commands, image.image, AspectColor, LayoutTransferDst, LayoutShaderReadOnly, AccessTransferWrite, AccessShaderRead, StageTransfer, StageFragmentShader);
+					return true;
+				}
+
+				// ---- Bloom (BloomSettings in Backend.h, Shaders/bloom.comp): one compute pipeline run three times (the pass in
+				// the push constants) from the frame through two buffers into a third, which is copied into the texture.
+				bool CanBloom() const override { return !bloomFailed && VulkanShaders::BloomCompute[0] == SpirvMagic; }
+				bool MakeBloom(const BloomSettings& settings, std::uint32_t texture) override {
+					if (!CanBloom() || settings.width == 0 || settings.height == 0 || !frameColor.view) return false;
+					if (!bloomReady && !MakeBloomObjects()) {
+						bloomFailed = true;
+						return false;
+					}
+					const auto found = textures.find(texture);
+					if (found == textures.end() || found->second.width != settings.width || found->second.height != settings.height) return false;
+					const ImageResource image = found->second;
+					if (!MakeBloomBuffers(settings.width, settings.height)) return false;
+					// When this frame's sets are used up, its work so far is sent and they start over.
+					DescriptorSet set = 0;
+					for (int attempt = 0; attempt < 2 && set == 0; ++attempt) {
+						Commands();
+						if (attempt > 0) FlushAndWait();
+						DescriptorSetAllocateInfoData allocateInfo{ DescriptorSetAllocateInfo, nullptr, Slot().bloomDescriptors, 1, &bloomSetLayout };
+						if (vk.AllocateDescriptorSets(device, &allocateInfo, &set) != Success) set = 0;
+					}
+					if (set == 0) return false;
+					const DescriptorImageInfo frameImage{ bloomSampler, frameColor.view, LayoutShaderReadOnly };
+					const DescriptorBufferInfo buffers[3] = { { bloomBright.buffer, 0, bloomBright.size }, { bloomBlurred.buffer, 0, bloomBlurred.size },
+						{ bloomResult.buffer, 0, bloomResult.size } };
+					WriteDescriptorSetData writes[BloomBindings]{};
+					writes[0] = { WriteDescriptorSet, nullptr, set, 0, 0, 1, DescriptorCombinedImageSampler, &frameImage, nullptr, nullptr };
+					for (std::uint32_t binding = 1; binding < BloomBindings; ++binding) {
+						writes[binding] = { WriteDescriptorSet, nullptr, set, binding, 0, 1, DescriptorStorageBuffer, nullptr, &buffers[binding - 1], nullptr };
+					}
+					vk.UpdateDescriptorSets(device, BloomBindings, writes, 0, nullptr);
+
+					// The frame, all its draws resolved into frameColor (MSAA), is lent to the passes as a picture and given back.
+					Resolve();
+					CommandBuffer commands = Commands();
+					EndPass();
+					Barrier(commands, frameColor.image, AspectColor, LayoutColorAttachment, LayoutShaderReadOnly, AccessColorAttachmentWrite, AccessShaderRead,
+						StageColorAttachmentOutput, StageComputeShader);
+					// The last run's passes and copy are done with these buffers before they are written again.
+					MemoryBarrierData before{ MemoryBarrier, nullptr, AccessShaderRead | AccessShaderWrite | AccessTransferRead, AccessShaderWrite };
+					vk.CmdPipelineBarrier(commands, StageComputeShader | StageTransfer, StageComputeShader, 0, 1, &before, 0, nullptr, 0, nullptr);
+					vk.CmdBindPipeline(commands, BindPointCompute, bloomPipeline);
+					vk.CmdBindDescriptorSets(commands, BindPointCompute, bloomLayout, 0, 1, &set, 0, nullptr);
+					const std::uint32_t groupsX = (settings.width + 7) / 8;
+					const std::uint32_t groupsY = (settings.height + 7) / 8;
+					for (std::uint32_t pass = 0; pass < 3; ++pass) {
+						BloomSettings passSettings = settings;
+						passSettings.pass = pass;
+						vk.CmdPushConstants(commands, bloomLayout, ShaderCompute, 0, sizeof(BloomSettings), &passSettings);
+						vk.CmdDispatch(commands, groupsX, groupsY, 1);
+						MemoryBarrierData done{ MemoryBarrier, nullptr, AccessShaderWrite, pass < 2 ? AccessShaderRead : AccessTransferRead };
+						vk.CmdPipelineBarrier(commands, StageComputeShader, pass < 2 ? StageComputeShader : StageTransfer, 0, 1, &done, 0, nullptr, 0, nullptr);
+					}
+					Barrier(commands, frameColor.image, AspectColor, LayoutShaderReadOnly, LayoutColorAttachment, AccessShaderRead, AccessColorAttachmentWrite,
+						StageComputeShader, StageColorAttachmentOutput);
+					Barrier(commands, image.image, AspectColor, LayoutShaderReadOnly, LayoutTransferDst, AccessShaderRead, AccessTransferWrite, StageFragmentShader, StageTransfer);
+					CopyIn(commands, bloomResult.buffer, 0, image);
+					Barrier(commands, image.image, AspectColor, LayoutTransferDst, LayoutShaderReadOnly, AccessTransferWrite, AccessShaderRead, StageTransfer, StageFragmentShader);
+					return true;
+				}
+
 				void UploadScreen(const void* pixels, std::uint32_t width, std::uint32_t height, std::uint32_t pitch) override {
 					if (!screen.image || screen.width != width || screen.height != height) {
 						FlushAndWait();
 						vk.DeviceWaitIdle(device);
 						DestroyImage(screen);
-						if (!MakeImage(screen, width, height, FormatB8G8R8A8Unorm, ImageUsageTransferSrc | ImageUsageTransferDst, AspectColor)) return;
+						if (!MakeImage(screen, width, height, FormatB8G8R8A8Unorm, ImageUsageTransferSrc | ImageUsageTransferDst | ImageUsageSampled, AspectColor)) return;
 						CommandBuffer commands = Commands();
 						EndPass();
 						Barrier(commands, screen.image, AspectColor, LayoutUndefined, LayoutTransferSrc, 0, AccessTransferRead, StageTopOfPipe, StageTransfer);
@@ -540,6 +696,23 @@ namespace KeeperForge2::Render {
 					Barrier(commands, screen.image, AspectColor, LayoutTransferDst, LayoutTransferSrc, AccessTransferWrite, AccessTransferRead, StageTransfer, StageTransfer);
 				}
 
+				void KeepWorld() override {
+					if (uiSmoothing >= 1.0f || !uiMixFramebuffer || !frameColor.image) return;
+					CommandBuffer commands = Commands();
+					EndPass();
+					Barrier(commands, frameColor.image, AspectColor, LayoutColorAttachment, LayoutTransferSrc, AccessColorAttachmentWrite, AccessTransferRead, StageColorAttachmentOutput, StageTransfer);
+					Barrier(commands, worldCopy.image, AspectColor, LayoutShaderReadOnly, LayoutTransferDst, AccessShaderRead, AccessTransferWrite, StageFragmentShader, StageTransfer);
+					// The same size, so a blit is a plain copy.
+					ImageBlit blit{};
+					blit.srcSubresource = { AspectColor, 0, 0, 1 };
+					blit.srcOffsets[1] = { static_cast<std::int32_t>(frameWidth), static_cast<std::int32_t>(frameHeight), 1 };
+					blit.dstSubresource = { AspectColor, 0, 0, 1 };
+					blit.dstOffsets[1] = blit.srcOffsets[1];
+					vk.CmdBlitImage(commands, frameColor.image, LayoutTransferSrc, worldCopy.image, LayoutTransferDst, 1, &blit, 0);
+					Barrier(commands, frameColor.image, AspectColor, LayoutTransferSrc, LayoutColorAttachment, AccessTransferRead, AccessColorAttachmentWrite, StageTransfer, StageColorAttachmentOutput);
+					Barrier(commands, worldCopy.image, AspectColor, LayoutTransferDst, LayoutShaderReadOnly, AccessTransferWrite, AccessShaderRead, StageTransfer, StageFragmentShader);
+					worldKept = true;
+				}
 				void Present(PresentSource source, const PresentRect& target, bool vsync) override {
 					RECT client{};
 					GetClientRect(window, &client);
@@ -553,9 +726,24 @@ namespace KeeperForge2::Render {
 					// The frame resolved (MSAA) and smoothed (FXAA, SMAA) before anything of the present is recorded:
 					// either may send the work so far when the frame's descriptor sets run out.
 					bool smoothed = false;
+					bool crt = false;
 					if (source == PresentSource::Frame && frameColor.image) {
 						Resolve();
 						if (outputFramebuffer) smoothed = RunPost();
+					}
+					// The CRT effect last, over all of it, at the size it is shown at in the window; over the screen
+					// pictures too (videos, loading screens), which the game shows between frames at times. Without
+					// them the menus' start and a level's loading flashed between the effect and the plain picture (seen).
+					const ImageResource* picture = source == PresentSource::Frame ? (frameColor.image ? (smoothed ? smoothedPicture : &frameColor) : nullptr) : &screen;
+					if (crtReady && picture && picture->image) {
+						const std::int32_t left = std::clamp<std::int32_t>(target.left, 0, static_cast<std::int32_t>(swapExtent.width));
+						const std::int32_t top = std::clamp<std::int32_t>(target.top, 0, static_cast<std::int32_t>(swapExtent.height));
+						const std::int32_t right = std::clamp<std::int32_t>(target.right, 0, static_cast<std::int32_t>(swapExtent.width));
+						const std::int32_t bottom = std::clamp<std::int32_t>(target.bottom, 0, static_cast<std::int32_t>(swapExtent.height));
+						if (right > left && bottom > top) {
+							crt = RunCrt(*picture, picture == &frameColor ? LayoutColorAttachment : LayoutTransferSrc, static_cast<std::uint32_t>(right - left),
+								static_cast<std::uint32_t>(bottom - top));
+						}
 					}
 					CommandBuffer commands = Commands();
 					EndPass();
@@ -580,8 +768,8 @@ namespace KeeperForge2::Render {
 					vk.CmdClearColorImage(commands, shown, LayoutTransferDst, &black, 1, &whole);
 					// Copies are not kept in order by themselves: without this the black could land after the picture.
 					Barrier(commands, shown, AspectColor, LayoutTransferDst, LayoutTransferDst, AccessTransferWrite, AccessTransferWrite, StageTransfer, StageTransfer);
-					// aaOutput is left ready to copy from by its pass.
-					const ImageResource* from = source == PresentSource::Frame ? (smoothed ? &aaOutput : &frameColor) : &screen;
+					// aaOutput, uiMixOutput and crtOutput are left ready to copy from by their passes.
+					const ImageResource* from = crt ? &crtOutput : source == PresentSource::Frame ? (smoothed ? smoothedPicture : &frameColor) : &screen;
 					if (from->image) {
 						if (from == &frameColor) Barrier(commands, frameColor.image, AspectColor, LayoutColorAttachment, LayoutTransferSrc, AccessColorAttachmentWrite, AccessTransferRead, StageColorAttachmentOutput, StageTransfer);
 						ImageBlit blit{};
@@ -630,6 +818,10 @@ namespace KeeperForge2::Render {
 					std::uint32_t setsUsed = 0;
 					// The ray tracer's sets (made with the tracer, reset with the frame).
 					DescriptorPool rayDescriptors = 0;
+					// Bloom's sets (made with bloom, reset with the frame).
+					DescriptorPool bloomDescriptors = 0;
+					// Screen-space ambient occlusion's sets (made with it, reset with the frame).
+					DescriptorPool aoDescriptors = 0;
 					bool submitted = false;
 					bool recording = false;
 					std::vector<ImageResource> doomed;
@@ -1027,6 +1219,206 @@ namespace KeeperForge2::Render {
 					rayReady = false;
 				}
 
+				// ---- Screen-space ambient occlusion: whether the depth can be sampled, the view it is read through, its layout
+				// (0 the depth, 1 the occlusion before smoothing, 2 the result in BGRA), its pipeline (built for the depth's
+				// samples), the buffers made for one size, and a pool of sets in each frame slot.
+				ImageView depthReadView = 0;
+				bool depthReadViewOwned = false;
+				bool aoReady = false;
+				bool aoFailed = false;
+				DescriptorSetLayout aoSetLayout = 0;
+				PipelineLayout aoLayout = 0;
+				ShaderModule aoModule = 0;
+				Pipeline aoPipeline = 0;
+				Sampler aoSampler = 0;
+				DeviceBuffer aoRaw;
+				DeviceBuffer aoResult;
+				std::uint32_t aoWidth = 0;
+				std::uint32_t aoHeight = 0;
+				bool DepthReadable() {
+					ImageFormatProperties properties{};
+					return vk.GetPhysicalDeviceImageFormatProperties(physical, depthFormat, 1, 0, ImageUsageDepthStencilAttachment | ImageUsageSampled, 0, &properties) == Success
+						&& (properties.sampleCounts & msaaSamples) != 0;
+				}
+				void DestroyDepthReadView() {
+					if (depthReadViewOwned && depthReadView) vk.DestroyImageView(device, depthReadView, nullptr);
+					depthReadView = 0;
+					depthReadViewOwned = false;
+				}
+				bool MakeAoObjects() {
+					if (!LoadDevice(vk.CreateComputePipelines, "vkCreateComputePipelines") || !LoadDevice(vk.CmdDispatch, "vkCmdDispatch")) {
+						Logger::Warning("Renderer: Vulkan has no compute entry points here; the ambient occlusion is off.");
+						return false;
+					}
+					DescriptorSetLayoutBinding bindings[AoBindings]{};
+					for (std::uint32_t binding = 0; binding < AoBindings; ++binding) {
+						bindings[binding] = { binding, binding == 0 ? DescriptorCombinedImageSampler : DescriptorStorageBuffer, 1, ShaderCompute, nullptr };
+					}
+					// Nearest, clamped (the shader reads whole texels).
+					SamplerCreateInfoData samplerInfo{ SamplerCreateInfo, nullptr, 0, 0, 0, 0, 2, 2, 2, 0.0f, 0, 1.0f, 0, 0, 0.0f, 0.0f, 0, 0 };
+					DescriptorSetLayoutCreateInfoData layoutInfo{ DescriptorSetLayoutCreateInfo, nullptr, 0, AoBindings, bindings };
+					const PushConstantRange constants{ ShaderCompute, 0, sizeof(AoSettings) };
+					if (vk.CreateSampler(device, &samplerInfo, nullptr, &aoSampler) != Success || vk.CreateDescriptorSetLayout(device, &layoutInfo, nullptr, &aoSetLayout) != Success) {
+						Logger::Warning("Renderer: Vulkan could not make the ambient occlusion's layout; it is off.");
+						return false;
+					}
+					PipelineLayoutCreateInfoData pipelineLayoutInfo{ PipelineLayoutCreateInfo, nullptr, 0, 1, &aoSetLayout, 1, &constants };
+					if (vk.CreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &aoLayout) != Success) {
+						Logger::Warning("Renderer: Vulkan could not make the ambient occlusion's layout; it is off.");
+						return false;
+					}
+					// With several samples a pixel (MSAA) the shader reads the first of them.
+					const bool multisampled = msaaSamples > 1;
+					ShaderModuleCreateInfoData moduleInfo{ ShaderModuleCreateInfo, nullptr, 0,
+						multisampled ? sizeof(VulkanShaders::AoMultisampledCompute) : sizeof(VulkanShaders::AoCompute),
+						multisampled ? VulkanShaders::AoMultisampledCompute : VulkanShaders::AoCompute };
+					if (vk.CreateShaderModule(device, &moduleInfo, nullptr, &aoModule) != Success) {
+						Logger::Warning("Renderer: Vulkan could not load the ambient occlusion's shader; it is off.");
+						return false;
+					}
+					ComputePipelineCreateInfoData pipelineInfo{ ComputePipelineCreateInfo, nullptr, 0,
+						{ PipelineShaderStageCreateInfo, nullptr, 0, ShaderCompute, aoModule, "main", nullptr }, aoLayout, 0, -1 };
+					if (vk.CreateComputePipelines(device, 0, 1, &pipelineInfo, nullptr, &aoPipeline) != Success) {
+						Logger::Warning("Renderer: Vulkan could not make the ambient occlusion's pipeline; it is off.");
+						return false;
+					}
+					const DescriptorPoolSize sizes[2] = { { DescriptorStorageBuffer, (AoBindings - 1) * AoSetsPerFrame }, { DescriptorCombinedImageSampler, AoSetsPerFrame } };
+					for (FrameSlot& slot : slots) {
+						DescriptorPoolCreateInfoData poolInfo{ DescriptorPoolCreateInfo, nullptr, 0, AoSetsPerFrame, 2u, sizes };
+						if (vk.CreateDescriptorPool(device, &poolInfo, nullptr, &slot.aoDescriptors) != Success) {
+							Logger::Warning("Renderer: Vulkan could not make the ambient occlusion's descriptor pools; it is off.");
+							return false;
+						}
+					}
+					aoReady = true;
+					Logger::Info("Renderer: Vulkan screen-space ambient occlusion is ready.");
+					return true;
+				}
+				void DestroyAoObjects() {
+					DestroyDeviceBuffer(aoRaw);
+					DestroyDeviceBuffer(aoResult);
+					if (aoPipeline) vk.DestroyPipeline(device, aoPipeline, nullptr);
+					if (aoModule) vk.DestroyShaderModule(device, aoModule, nullptr);
+					if (aoLayout) vk.DestroyPipelineLayout(device, aoLayout, nullptr);
+					if (aoSetLayout) vk.DestroyDescriptorSetLayout(device, aoSetLayout, nullptr);
+					if (aoSampler) vk.DestroySampler(device, aoSampler, nullptr);
+					aoPipeline = 0;
+					aoModule = 0;
+					aoLayout = 0;
+					aoSetLayout = 0;
+					aoSampler = 0;
+					for (FrameSlot& slot : slots) {
+						if (slot.aoDescriptors) vk.DestroyDescriptorPool(device, slot.aoDescriptors, nullptr);
+						slot.aoDescriptors = 0;
+					}
+					aoWidth = aoHeight = 0;
+					aoReady = false;
+				}
+
+				// ---- Bloom: its layout (0 the frame, 1-3 the bright parts, the blur across, the result in BGRA), its pipeline,
+				// the buffers made for one size, and a pool of sets in each frame slot.
+				bool bloomReady = false;
+				bool bloomFailed = false;
+				DescriptorSetLayout bloomSetLayout = 0;
+				PipelineLayout bloomLayout = 0;
+				ShaderModule bloomModule = 0;
+				Pipeline bloomPipeline = 0;
+				Sampler bloomSampler = 0;
+				DeviceBuffer bloomBright;
+				DeviceBuffer bloomBlurred;
+				DeviceBuffer bloomResult;
+				std::uint32_t bloomWidth = 0;
+				std::uint32_t bloomHeight = 0;
+				bool MakeBloomObjects() {
+					if (!LoadDevice(vk.CreateComputePipelines, "vkCreateComputePipelines") || !LoadDevice(vk.CmdDispatch, "vkCmdDispatch")) {
+						Logger::Warning("Renderer: Vulkan has no compute entry points here; bloom is off.");
+						return false;
+					}
+					DescriptorSetLayoutBinding bindings[BloomBindings]{};
+					for (std::uint32_t binding = 0; binding < BloomBindings; ++binding) {
+						bindings[binding] = { binding, binding == 0 ? DescriptorCombinedImageSampler : DescriptorStorageBuffer, 1, ShaderCompute, nullptr };
+					}
+					// Linear, clamped: the frame read four pixels at a time.
+					SamplerCreateInfoData samplerInfo{ SamplerCreateInfo, nullptr, 0, 1, 1, 0, 2, 2, 2, 0.0f, 0, 1.0f, 0, 0, 0.0f, 0.0f, 0, 0 };
+					DescriptorSetLayoutCreateInfoData layoutInfo{ DescriptorSetLayoutCreateInfo, nullptr, 0, BloomBindings, bindings };
+					const PushConstantRange constants{ ShaderCompute, 0, sizeof(BloomSettings) };
+					if (vk.CreateSampler(device, &samplerInfo, nullptr, &bloomSampler) != Success
+						|| vk.CreateDescriptorSetLayout(device, &layoutInfo, nullptr, &bloomSetLayout) != Success) {
+						Logger::Warning("Renderer: Vulkan could not make bloom's layout; bloom is off.");
+						return false;
+					}
+					PipelineLayoutCreateInfoData pipelineLayoutInfo{ PipelineLayoutCreateInfo, nullptr, 0, 1, &bloomSetLayout, 1, &constants };
+					if (vk.CreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &bloomLayout) != Success) {
+						Logger::Warning("Renderer: Vulkan could not make bloom's layout; bloom is off.");
+						return false;
+					}
+					ShaderModuleCreateInfoData moduleInfo{ ShaderModuleCreateInfo, nullptr, 0, sizeof(VulkanShaders::BloomCompute), VulkanShaders::BloomCompute };
+					if (vk.CreateShaderModule(device, &moduleInfo, nullptr, &bloomModule) != Success) {
+						Logger::Warning("Renderer: Vulkan could not load bloom's shader; bloom is off.");
+						return false;
+					}
+					ComputePipelineCreateInfoData pipelineInfo{ ComputePipelineCreateInfo, nullptr, 0,
+						{ PipelineShaderStageCreateInfo, nullptr, 0, ShaderCompute, bloomModule, "main", nullptr }, bloomLayout, 0, -1 };
+					if (vk.CreateComputePipelines(device, 0, 1, &pipelineInfo, nullptr, &bloomPipeline) != Success) {
+						Logger::Warning("Renderer: Vulkan could not make bloom's pipeline; bloom is off.");
+						return false;
+					}
+					const DescriptorPoolSize sizes[2] = { { DescriptorStorageBuffer, (BloomBindings - 1) * BloomSetsPerFrame }, { DescriptorCombinedImageSampler, BloomSetsPerFrame } };
+					for (FrameSlot& slot : slots) {
+						DescriptorPoolCreateInfoData poolInfo{ DescriptorPoolCreateInfo, nullptr, 0, BloomSetsPerFrame, 2u, sizes };
+						if (vk.CreateDescriptorPool(device, &poolInfo, nullptr, &slot.bloomDescriptors) != Success) {
+							Logger::Warning("Renderer: Vulkan could not make bloom's descriptor pools; bloom is off.");
+							return false;
+						}
+					}
+					bloomReady = true;
+					Logger::Info("Renderer: Vulkan bloom is ready.");
+					return true;
+				}
+				bool MakeBloomBuffers(std::uint32_t width, std::uint32_t height) {
+					if (width == bloomWidth && height == bloomHeight && bloomBright.buffer && bloomBlurred.buffer && bloomResult.buffer) return true;
+					// The old ones may still be in use by frames in flight.
+					FlushAndWait();
+					vk.DeviceWaitIdle(device);
+					DestroyDeviceBuffer(bloomBright);
+					DestroyDeviceBuffer(bloomBlurred);
+					DestroyDeviceBuffer(bloomResult);
+					bloomWidth = bloomHeight = 0;
+					const DeviceSize pixels = static_cast<DeviceSize>(width) * height;
+					if (!MakeDeviceBuffer(bloomBright, pixels * 16, BufferUsageStorage) || !MakeDeviceBuffer(bloomBlurred, pixels * 16, BufferUsageStorage)
+						|| !MakeDeviceBuffer(bloomResult, pixels * 4, BufferUsageStorage | BufferUsageTransferSrc)) {
+						Logger::Warning("Renderer: Vulkan could not make bloom's buffers for " + std::to_string(width) + "x" + std::to_string(height) + ".");
+						DestroyDeviceBuffer(bloomBright);
+						DestroyDeviceBuffer(bloomBlurred);
+						DestroyDeviceBuffer(bloomResult);
+						return false;
+					}
+					bloomWidth = width;
+					bloomHeight = height;
+					return true;
+				}
+				void DestroyBloomObjects() {
+					DestroyDeviceBuffer(bloomBright);
+					DestroyDeviceBuffer(bloomBlurred);
+					DestroyDeviceBuffer(bloomResult);
+					if (bloomPipeline) vk.DestroyPipeline(device, bloomPipeline, nullptr);
+					if (bloomModule) vk.DestroyShaderModule(device, bloomModule, nullptr);
+					if (bloomLayout) vk.DestroyPipelineLayout(device, bloomLayout, nullptr);
+					if (bloomSetLayout) vk.DestroyDescriptorSetLayout(device, bloomSetLayout, nullptr);
+					if (bloomSampler) vk.DestroySampler(device, bloomSampler, nullptr);
+					bloomPipeline = 0;
+					bloomModule = 0;
+					bloomLayout = 0;
+					bloomSetLayout = 0;
+					bloomSampler = 0;
+					for (FrameSlot& slot : slots) {
+						if (slot.bloomDescriptors) vk.DestroyDescriptorPool(device, slot.bloomDescriptors, nullptr);
+						slot.bloomDescriptors = 0;
+					}
+					bloomWidth = bloomHeight = 0;
+					bloomReady = false;
+				}
+
 				// ---- Anti-aliasing (see AntiAliasing in Backend.h).
 				// MSAA: samples per pixel (1 = off), the multisampled color the draws go into, and whether it holds
 				// draws frameColor does not have yet.
@@ -1044,7 +1436,14 @@ namespace KeeperForge2::Render {
 				Sampler linearSampler = 0;
 				Sampler pointSampler = 0;
 				std::vector<ShaderModule> postModules;
-				Pipeline postPipelines[3]{};
+				Pipeline postPipelines[4]{};
+				// ui_anti_aliasing: pass 3 (ui_mix.frag) mixes the frame and aaOutput into uiMixOutput; worldCopy is KeepWorld's,
+				// resting as a shader input. smoothedPicture: which of the two the frame is shown from.
+				ImageResource uiMixOutput;
+				ImageResource worldCopy;
+				Framebuffer uiMixFramebuffer = 0;
+				bool worldKept = false;
+				const ImageResource* smoothedPicture = nullptr;
 				RenderPass outputPass = 0;
 				RenderPass edgesPass = 0;
 				RenderPass weightsPass = 0;
@@ -1160,8 +1559,9 @@ namespace KeeperForge2::Render {
 				}
 				// Everything the anti-aliasing needs that does not depend on the frame's size. False only when the
 				// renderer cannot run at all (MSAA without its copy); FXAA or SMAA that cannot be made are turned off.
-				bool MakePostObjects() {
-					if (antiAliasing.mode == AntiAliasingMode::Off) return true;
+				// The samplers and layouts every post pass shares (the anti-aliasing's and the CRT effect's); made once.
+				bool MakePostLayout() {
+					if (postLayout) return true;
 					SamplerCreateInfoData samplerInfo{ SamplerCreateInfo, nullptr, 0, 1, 1, 0, 2, 2, 2, 0.0f, 0, 1.0f, 0, 0, 0.0f, 0.0f, 0, 0 };
 					if (vk.CreateSampler(device, &samplerInfo, nullptr, &linearSampler) != Success) return Fail("could not make its anti-aliasing samplers");
 					samplerInfo.magFilter = samplerInfo.minFilter = 0;
@@ -1176,6 +1576,11 @@ namespace KeeperForge2::Render {
 					const PushConstantRange constants{ ShaderVertex | ShaderFragment, 0, sizeof(PostConstants) };
 					PipelineLayoutCreateInfoData pipelineLayoutInfo{ PipelineLayoutCreateInfo, nullptr, 0, 1, &postSetLayout, 1, &constants };
 					if (vk.CreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &postLayout) != Success) return Fail("could not make its anti-aliasing layout");
+					return true;
+				}
+				bool MakePostObjects() {
+					if (antiAliasing.mode == AntiAliasingMode::Off) return true;
+					if (!MakePostLayout()) return false;
 					const std::vector<Spirv> code = PostCode();
 					if (antiAliasing.mode == AntiAliasingMode::Msaa) {
 						copyPipeline = MakePostPipeline(MakeModule(code[0]), MakeModule(code[1]), renderPass, msaaSamples);
@@ -1196,7 +1601,15 @@ namespace KeeperForge2::Render {
 						if (made) postPipelines[0] = MakePostPipeline(MakeModule(code[0]), MakeModule(code[1]), outputPass, 1);
 						made = made && postPipelines[0];
 					}
-					if (made) postReady = true;
+					if (made) {
+						postReady = true;
+						const Spirv mix = Code(VulkanShaders::UiMixFragment);
+						if (Built(mix)) postPipelines[3] = MakePostPipeline(MakeModule(Code(VulkanShaders::PostVertex)), MakeModule(mix), outputPass, 1);
+						if (!postPipelines[3]) {
+							Logger::Warning(Built(mix) ? "Renderer: Vulkan could not make ui_anti_aliasing's pass; the panels and text are smoothed fully."
+								: "Renderer: Vulkan's ui_anti_aliasing shader is not built yet (run RendererCore/Shaders/compile_vulkan_shaders.bat); the panels and text are smoothed fully.");
+						}
+					}
 					else {
 						Logger::Warning("Renderer: Vulkan could not set up " + AntiAliasingName(antiAliasing) + ".");
 						antiAliasing = {};
@@ -1208,7 +1621,8 @@ namespace KeeperForge2::Render {
 						FramebufferCreateInfoData info{ FramebufferCreateInfo, nullptr, 0, pass, 1, &image.view, frameWidth, frameHeight, 1 };
 						return vk.CreateFramebuffer(device, &info, nullptr, &out) == Success;
 					};
-					if (!MakeImage(aaOutput, frameWidth, frameHeight, FormatB8G8R8A8Unorm, ImageUsageColorAttachment | ImageUsageTransferSrc, AspectColor)) return false;
+					// Sampled too: the CRT effect reads it. Without that usage, with SMAA, the screen stayed black after the videos (seen).
+					if (!MakeImage(aaOutput, frameWidth, frameHeight, FormatB8G8R8A8Unorm, ImageUsageColorAttachment | ImageUsageTransferSrc | ImageUsageSampled, AspectColor)) return false;
 					if (antiAliasing.mode == AntiAliasingMode::Smaa) {
 						if (!MakeImage(smaaEdges, frameWidth, frameHeight, FormatR8G8Unorm, ImageUsageColorAttachment | ImageUsageSampled, AspectColor)
 							|| !MakeImage(smaaWeights, frameWidth, frameHeight, FormatR8G8B8A8Unorm, ImageUsageColorAttachment | ImageUsageSampled, AspectColor)
@@ -1216,14 +1630,30 @@ namespace KeeperForge2::Render {
 							return false;
 						}
 					}
+					// ui_anti_aliasing's own pictures; without them the panels and text are smoothed fully.
+					if (postPipelines[3]) {
+						if (MakeImage(uiMixOutput, frameWidth, frameHeight, FormatB8G8R8A8Unorm, ImageUsageColorAttachment | ImageUsageTransferSrc | ImageUsageSampled, AspectColor)
+							&& MakeImage(worldCopy, frameWidth, frameHeight, FormatB8G8R8A8Unorm, ImageUsageTransferDst | ImageUsageSampled, AspectColor)
+							&& framebufferFor(outputPass, uiMixOutput, uiMixFramebuffer)) {
+							Barrier(Commands(), worldCopy.image, AspectColor, LayoutUndefined, LayoutShaderReadOnly, 0, AccessShaderRead, StageTopOfPipe, StageFragmentShader);
+						}
+						else {
+							if (uiMixFramebuffer) vk.DestroyFramebuffer(device, uiMixFramebuffer, nullptr);
+							uiMixFramebuffer = 0;
+							Logger::Warning("Renderer: Vulkan could not make ui_anti_aliasing's pictures; the panels and text are smoothed fully.");
+						}
+					}
 					// Last: Present takes a framebuffer here as the sign that everything is ready.
 					return framebufferFor(outputPass, aaOutput, outputFramebuffer);
 				}
 				void DestroyPostTargets() {
-					for (Framebuffer* made : { &outputFramebuffer, &edgesFramebuffer, &weightsFramebuffer }) {
+					for (Framebuffer* made : { &outputFramebuffer, &edgesFramebuffer, &weightsFramebuffer, &uiMixFramebuffer }) {
 						if (*made) vk.DestroyFramebuffer(device, *made, nullptr);
 						*made = 0;
 					}
+					worldKept = false;
+					DestroyImage(uiMixOutput);
+					DestroyImage(worldCopy);
 					DestroyImage(aaOutput);
 					DestroyImage(smaaEdges);
 					DestroyImage(smaaWeights);
@@ -1260,9 +1690,11 @@ namespace KeeperForge2::Render {
 					vk.CmdDraw(commands, 3, 1, 0, 0);
 					vk.CmdEndRenderPass(commands);
 				}
-				// FXAA or SMAA from frameColor into aaOutput, which its pass leaves ready to copy from.
+				// FXAA or SMAA from frameColor into aaOutput, then ui_anti_aliasing's mix into uiMixOutput; smoothedPicture is the one
+				// to show, which its pass leaves ready to copy from.
 				bool RunPost() {
-					if (Slot().setsUsed + 3 > SetsPerFrame) FlushAndWait();
+					smoothedPicture = &aaOutput;
+					if (Slot().setsUsed + 4 > SetsPerFrame) FlushAndWait();
 					CommandBuffer commands = Commands();
 					EndPass();
 					Barrier(commands, frameColor.image, AspectColor, LayoutColorAttachment, LayoutShaderReadOnly, AccessColorAttachmentWrite | AccessTransferWrite, AccessShaderRead,
@@ -1277,8 +1709,89 @@ namespace KeeperForge2::Render {
 						PostPass(commands, outputPass, outputFramebuffer, postPipelines[2], { frameLinear, { smaaWeights.view, linearSampler }, { smaaWeights.view, linearSampler } }, constants);
 					}
 					else PostPass(commands, outputPass, outputFramebuffer, postPipelines[0], { frameLinear, framePoint, framePoint }, constants);
+					if (uiSmoothing < 1.0f && uiMixFramebuffer) {
+						Barrier(commands, aaOutput.image, AspectColor, LayoutTransferSrc, LayoutShaderReadOnly, AccessColorAttachmentWrite, AccessShaderRead,
+							StageColorAttachmentOutput | StageTransfer, StageFragmentShader);
+						PostPass(commands, outputPass, uiMixFramebuffer, postPipelines[3], { framePoint, { aaOutput.view, pointSampler }, { worldCopy.view, pointSampler } },
+							MakeUiMixConstants(uiSmoothing, worldKept, frameWidth, frameHeight));
+						smoothedPicture = &uiMixOutput;
+					}
 					Barrier(commands, frameColor.image, AspectColor, LayoutShaderReadOnly, LayoutColorAttachment, AccessShaderRead, AccessColorAttachmentWrite, StageFragmentShader, StageColorAttachmentOutput);
 					return true;
+				}
+				// ---- The CRT effect (crt_effect, MakeCrtConstants in Backend.h): one pass from the picture to be shown (the
+				// frame, or what the anti-aliasing made of it) into crtOutput, which its pass leaves ready to copy from. crtOutput
+				// is the size of the place the picture is shown in (the window's pixels), so the lines and the grille are as
+				// fine as the screen; it is made again when that size changes. [tested] At the frame's size, the menus (854x480,
+				// scaled up to the window) had lines and grille columns several screen pixels wide.
+				// Its shader is crt.frag; without it built (compile_vulkan_shaders.bat) the frame is shown as it is.
+				bool crtReady = false;
+				RenderPass crtPass = 0;
+				Pipeline crtPipeline = 0;
+				ImageResource crtOutput;
+				Framebuffer crtFramebuffer = 0;
+				void SetUpCrt() {
+					if (!crt.on) return;
+					using namespace VulkanShaders;
+					if (!Built(Code(CrtFragment))) {
+						Logger::Warning("Renderer: Vulkan's CRT effect shader is not built yet (run RendererCore/Shaders/compile_vulkan_shaders.bat); the frame is shown without it.");
+						return;
+					}
+					if (MakePostLayout() && MakeColorPass(FormatB8G8R8A8Unorm, LayoutTransferSrc, false, crtPass)) {
+						crtPipeline = MakePostPipeline(MakeModule(Code(PostVertex)), MakeModule(Code(CrtFragment)), crtPass, 1);
+						crtReady = crtPipeline != 0;
+					}
+					if (crtReady) Logger::Info("Renderer: Vulkan CRT effect: on.");
+					else Logger::Warning("Renderer: Vulkan could not set up the CRT effect; the frame is shown without it.");
+				}
+				bool MakeCrtTarget(std::uint32_t width, std::uint32_t height) {
+					if (!MakeImage(crtOutput, width, height, FormatB8G8R8A8Unorm, ImageUsageColorAttachment | ImageUsageTransferSrc, AspectColor)) return false;
+					FramebufferCreateInfoData info{ FramebufferCreateInfo, nullptr, 0, crtPass, 1, &crtOutput.view, width, height, 1 };
+					return vk.CreateFramebuffer(device, &info, nullptr, &crtFramebuffer) == Success;
+				}
+				void DestroyCrtTarget() {
+					if (crtFramebuffer) vk.DestroyFramebuffer(device, crtFramebuffer, nullptr);
+					crtFramebuffer = 0;
+					DestroyImage(crtOutput);
+				}
+				// input: the picture to be shown (the frame, the anti-aliasing's aaOutput or a screen picture), resting in rest
+				// (the frame a color attachment, the others ready to copy from), where it is left again.
+				bool RunCrt(const ImageResource& input, ImageLayout rest, std::uint32_t width, std::uint32_t height) {
+					if (!crtFramebuffer || crtOutput.width != width || crtOutput.height != height) {
+						// The old one may still be read by work already sent.
+						FlushAndWait();
+						vk.DeviceWaitIdle(device);
+						DestroyCrtTarget();
+						if (!MakeCrtTarget(width, height)) {
+							DestroyCrtTarget();
+							return false;
+						}
+					}
+					if (Slot().setsUsed + 1 > SetsPerFrame) FlushAndWait();
+					CommandBuffer commands = Commands();
+					EndPass();
+					Barrier(commands, input.image, AspectColor, rest, LayoutShaderReadOnly, AccessColorAttachmentWrite | AccessTransferWrite, AccessShaderRead,
+						StageColorAttachmentOutput | StageTransfer, StageFragmentShader);
+					const PostInput linear{ input.view, linearSampler };
+					const DescriptorSet set = PostSet({ linear, linear, linear });
+					if (set) {
+						const PostConstants constants = MakeCrtConstants(crt, input.width, input.height, width, height);
+						ClearValue clear{};
+						RenderPassBeginInfoData begin{ RenderPassBeginInfo, nullptr, crtPass, crtFramebuffer, { { 0, 0 }, { width, height } }, 1, &clear };
+						vk.CmdBeginRenderPass(commands, &begin, 0);
+						vk.CmdBindPipeline(commands, 0, crtPipeline);
+						vk.CmdBindDescriptorSets(commands, 0, postLayout, 0, 1, &set, 0, nullptr);
+						const Viewport viewport{ 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
+						const Rect2D scissor{ { 0, 0 }, { width, height } };
+						vk.CmdSetViewport(commands, 0, 1, &viewport);
+						vk.CmdSetScissor(commands, 0, 1, &scissor);
+						vk.CmdPushConstants(commands, postLayout, ShaderVertex | ShaderFragment, 0, sizeof(PostConstants), &constants);
+						vk.CmdDraw(commands, 3, 1, 0, 0);
+						vk.CmdEndRenderPass(commands);
+					}
+					Barrier(commands, input.image, AspectColor, LayoutShaderReadOnly, rest, AccessShaderRead, AccessColorAttachmentWrite | AccessTransferRead | AccessTransferWrite,
+						StageFragmentShader, StageColorAttachmentOutput | StageTransfer);
+					return set != 0;
 				}
 				// MSAA: brings frameColor up to date with the draws. Both are left as color attachments.
 				void Resolve() {
@@ -1689,6 +2202,8 @@ namespace KeeperForge2::Render {
 					frame.setsUsed = 0;
 					vk.ResetDescriptorPool(device, frame.descriptors, 0);
 					if (frame.rayDescriptors) vk.ResetDescriptorPool(device, frame.rayDescriptors, 0);
+					if (frame.bloomDescriptors) vk.ResetDescriptorPool(device, frame.bloomDescriptors, 0);
+					if (frame.aoDescriptors) vk.ResetDescriptorPool(device, frame.aoDescriptors, 0);
 					vk.ResetCommandBuffer(frame.commands, 0);
 					CommandBufferBeginInfoData begin{ CommandBufferBeginInfo, nullptr, 1, nullptr };
 					vk.BeginCommandBuffer(frame.commands, &begin);
@@ -1850,6 +2365,8 @@ namespace KeeperForge2::Render {
 					if (device) {
 						vk.DeviceWaitIdle(device);
 						DestroyRayObjects();
+						DestroyBloomObjects();
+						DestroyAoObjects();
 						for (auto& [handle, texture] : textures) DestroyImage(texture);
 						textures.clear();
 						for (FrameSlot& frame : slots) {
@@ -1864,12 +2381,16 @@ namespace KeeperForge2::Render {
 						for (Sampler sampler : samplers) if (sampler) vk.DestroySampler(device, sampler, nullptr);
 						if (framebuffer) vk.DestroyFramebuffer(device, framebuffer, nullptr);
 						DestroyImage(frameColor);
+						DestroyDepthReadView();
 						DestroyImage(frameDepth);
 						DestroyImage(msaaColor);
 						DestroyImage(shownColor);
 						DestroyImage(screen);
 						DestroyBuffer(readback);
 						DestroyPostTargets();
+						DestroyCrtTarget();
+						if (crtPipeline) vk.DestroyPipeline(device, crtPipeline, nullptr);
+						if (crtPass) vk.DestroyRenderPass(device, crtPass, nullptr);
 						for (Pipeline pipeline : postPipelines) if (pipeline) vk.DestroyPipeline(device, pipeline, nullptr);
 						if (copyPipeline) vk.DestroyPipeline(device, copyPipeline, nullptr);
 						for (ShaderModule module : postModules) vk.DestroyShaderModule(device, module, nullptr);

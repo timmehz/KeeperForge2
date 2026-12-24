@@ -113,6 +113,12 @@ written (RoomRegistry.cpp, ModContentFile.cpp; docs/api/mods.md), not built or t
   one per world room type, made with state 1 (not available) at the player's set-up; 0x4BAB20 (thiscall (player, type))
   reads it. A level's Variables set states, so an added room in a stock level stays at 1. RoomRegistry hooks 0x4BAB20 so
   an added room at state 1 takes its original's state for that player, in the campaign only (below).
+- The setters [verified in the export]: rooms 0x4BAAD0, traps 0x4BAC80, doors 0x4BADE0, keeper spells 0x4BAF40, each thiscall (player,
+  type, state) ret 8 on the player's sorted list of 9-byte entries (counts at + 0x56, + 0x5E, + 0x66, + 0x6E; the rooms' list at
+  + 0x5A, the others' 4 bytes after their counts [unverified]); a type the list does not have is left alone. States: 1 not
+  available, 2 to be researched, 3 available (finished research sets 3). The world's set-up gives every keeper all four lobby lists in skirmish and multiplayer
+  (0x50CA8D, 0x50CACA, 0x50CB0A, 0x50CB46), so they win over the level's own. IModGame::SetAvailable calls these setters
+  (written, not tested).
 - The game settings' room list (skirmish and multiplayer) [verified in the export]: the lobby keeps it as 5-byte
   entries { type, state, ... } (GameCfg pointer 0x75AEC3, count 0x75AED7; the front end's copy from + 0x30CB7, its rows
   from + 0x30CD3, count + 0x30CF3, the options screen's tab 2); the world's set-up (0x50C800, in play modes 2 and 3,

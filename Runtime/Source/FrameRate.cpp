@@ -151,6 +151,22 @@ namespace KeeperForge2 {
 		DisableGogVerticalBlankWait();
 		Logger::Info(value == 0 ? std::string("Frame rate: no limit.") : "Frame rate: limited to " + std::to_string(value) + " fps.");
 	}
+	bool FrameRate::Reload() {
+		const std::string setting = StringUtils::ToLower(Config::GetString("frame_rate", "60"));
+		const bool vsync = setting == "vsync";
+		std::uint32_t value = 0;
+		if (!vsync) {
+			const auto parsed = std::from_chars(setting.data(), setting.data() + setting.size(), value);
+			if (parsed.ec != std::errc{} || parsed.ptr != setting.data() + setting.size() || (value != 0 && (value < 15 || value > 1000))) return true;
+		}
+		// Started with vsync (the game's own pacing, no limiter) or going back to it: at the next start.
+		if (!limitFrames || vsync) return !limitFrames && vsync;
+		if (value == framesPerSecond) return true;
+		framesPerSecond = value;
+		nextFrame = 0;
+		Logger::Info(value == 0 ? std::string("Frame rate: no limit.") : "Frame rate: limited to " + std::to_string(value) + " fps.");
+		return true;
+	}
 	bool FrameRate::IsPresentHooked() { return presentHooked; }
 	void FrameRate::SetBeforePresent(void (*callback)()) { beforePresent = callback; }
 	void FrameRate::AddAfterPresent(void (*callback)()) { if (callback != nullptr) afterPresent.push_back(callback); }

@@ -56,6 +56,10 @@ namespace KeeperForge2 {
 	};
 	using ModTileTextFn = void (*)(std::uint32_t x, std::uint32_t y, ModTileText& text, void* context);
 	using ModReinforceFn = bool (*)(std::uint32_t x, std::uint32_t y, void* context);
+	// Asked when a player is to get its result (2 won, 1 or 3 lost); false keeps it from getting it, so the level goes on.
+	using ModResultFn = bool (*)(std::uint8_t player, std::int32_t result, void* context);
+	// The level's name, as its .kwd is named without the extension ("Small", "Endless Keeper").
+	using ModLevelLoadFn = void (*)(const char* level, void* context);
 	class IModEvents {
 		public:
 			// At each level start, before the simulation runs (multiplayer settings settled).
@@ -68,6 +72,16 @@ namespace KeeperForge2 {
 			// Asked while this machine's hand is over a tile the player has seen, with no room on it and nothing standing there that
 			// has a text of its own: what to say about it instead of its terrain. Only the screen; change nothing in it.
 			virtual void OnTileText(ModTileTextFn callback, void* context) = 0;
+			// (Newer than OnTileText.) Simulation: asked whenever the game gives a player its result, won or lost (as when every
+			// enemy is gone, which also happens when all keepers are allies). False keeps the level going, for a game mode with
+			// no end of its own. Answer from the game's state alone: it is asked on every machine.
+			virtual void OnPlayerResult(ModResultFn allowed, void* context) = 0;
+			// (Newer than OnPlayerResult.) Called with a level's name (its .kwd file's name without .kwd, as in
+			// Data\editor\maps) just before the game reads it and the files it lists, so a mod may write them then: a map
+			// made from the host's shared settings (IModSession, which have arrived by then in multiplayer). Restarting a
+			// level loads it again; loading a saved game does not come here. On every machine, but not simulation: change
+			// files, not the game.
+			virtual void OnLevelLoad(ModLevelLoadFn callback, void* context) = 0;
 		protected:
 			~IModEvents() = default;
 	};
@@ -117,6 +131,8 @@ namespace KeeperForge2 {
 		std::uint8_t roomType = 0;
 	};
 	using ModCreatureFn = void (*)(const ModCreature& creature, void* context);
+	// What IModGame::SetAvailable is about.
+	enum class ModAvailable : std::uint8_t { Room, Trap, Door, Spell };
 
 	// The game's state (read only, except AddMana at the end). Everything but GetPlayMode is about the level being played: without one the counts are
 	// 0 and the functions return false.
@@ -188,6 +204,78 @@ namespace KeeperForge2 {
 			virtual std::uint32_t CountRooms(std::uint8_t player, std::uint8_t roomType) const = 0;
 			// A keeper places a mod's trap, as if by hand: by the game's rules and the type's own, for its price. False if they cannot.
 			virtual bool PlaceTrap(std::uint8_t player, std::uint8_t type, std::uint32_t tileX, std::uint32_t tileY) = 0;
+			// (Newer than PlaceTrap from here on.)
+			// Changes the game (simulation code only, as AddMana): sends a creature walking to a place (1/4096ths of a tile) by the
+			// game's own path search, as the game sends its creatures. Whatever it was doing stops; once there it stands idle, and
+			// its keeper's own ways take it from there. False if it is not on the map, is possessed, or has no way there.
+			virtual bool WalkCreatureTo(std::uint16_t creature, std::int32_t x, std::int32_t y) = 0;
+			// Whether a creature is on its way somewhere (sent by WalkCreatureTo or by the game itself).
+			virtual bool IsCreatureWalking(std::uint16_t creature) const = 0;
+			// Changes the game (simulation code only, as AddMana): holds a creature where it stands. It stops what it was doing and does
+			// nothing of its own (no jobs, eating, sleeping or fighting, and no hunger) until ReleaseCreature, or WalkCreatureTo, which
+			// lets it go to walk. Being possessed lets it go. Not kept in saved games: after a load nothing is held. False if it is not
+			// on the map or is possessed.
+			virtual bool HoldCreature(std::uint16_t creature) = 0;
+			// Lets a held creature go: from the next turn its keeper's own ways take it.
+			virtual void ReleaseCreature(std::uint16_t creature) = 0;
+			virtual bool IsCreatureHeld(std::uint16_t creature) const = 0;
+			// Changes the game (simulation code only, as AddMana): the computer stops playing this keeper. Its creatures still do
+			// their own things, but it no longer builds, digs, casts or picks anything up. The game may start it again at a level's
+			// start, so call it from every game turn while it should stay off. False if there is no such player.
+			virtual bool StopComputerPlayer(std::uint8_t player) = 0;
+			// Changes the game (simulation code only, as AddMana): makes a creature of a type (as ModCreature::type) for a player,
+			// standing at a place (1/4096ths of a tile), at level 1, as the game makes its own. Returns its tag, or 0 if it could
+			// not be made (no such type or player, off the map, or the world has its most creatures).
+			virtual std::uint16_t AddCreature(std::uint8_t type, std::uint8_t player, std::int32_t x, std::int32_t y) = 0;
+			// Changes the game (simulation code only, as AddMana): takes a creature off the map with no death (no body, sound,
+			// counts or score), as the level editor deletes one. False if it is not alive or is possessed.
+			virtual bool RemoveCreature(std::uint16_t creature) = 0;
+			// Changes the game (simulation code only, as AddMana): whether a keeper may build a room, trap or door, or cast a
+			// keeper spell, of a type (Rooms.kwd, Traps.kwd, Doors.kwd, KeeperSpells.kwd; 2 Possession, 4 Create Imp), as a
+			// level's or the lobby's lists would set it. In skirmish and multiplayer the lobby's lists are given at the level's
+			// start, after the level's own, so a mod that wants its own does it after that (its first game turn). Kept in saved
+			// games. False if there is no such player or type.
+			virtual bool SetAvailable(ModAvailable what, std::uint8_t player, std::uint8_t type, bool available) = 0;
+			// Changes the game (simulation code only, as AddMana): makes two players allies (or enemies), both ways, as a level's
+			// Set Alliance action does. Kept in saved games. False if either is not in the game, or they are the same.
+			virtual bool SetAllied(std::uint8_t player, std::uint8_t other, bool allied) = 0;
+			// Changes the game (simulation code only, as AddMana): a tile becomes another terrain (Terrain.kwd id) of a player, as a
+			// level's Alter Terrain Type action does (without its effect and sound), and the rooms beside it are set up again. A tile
+			// of a room is taken out of it first (nobody is paid for it). The new terrain may not be a room's. False if it cannot
+			// be done.
+			virtual bool SetTile(std::uint32_t x, std::uint32_t y, std::uint8_t terrain, std::uint8_t player) = 0;
+			// Changes the game (simulation code only, as AddMana): a creature forgets its anger (no lair, food, pay or work, slaps,
+			// being held) and is happy, so it does not want to leave. Its keeper's ways may make it angry again. False if it is not
+			// alive.
+			virtual bool CalmCreature(std::uint16_t creature) = 0;
+			// Whether a creature could stand on a tile: on the map, not solid (rock, walls), not water or lava, no door on it.
+			virtual bool IsTileOpen(std::uint32_t tileX, std::uint32_t tileY) const = 0;
+			// Changes the game (simulation code only, as AddMana): puts a creature at once at a place (1/4096ths of a tile) on an
+			// open tile (IsTileOpen), on its floor, stopped. newPath: it works out its way again (as after being dropped);
+			// without, it carries on with what it was doing (an attack). Add effects at both ends with AddEffect. False if it is
+			// not on the map, is possessed or held in a hand, or the place is not open.
+			virtual bool TeleportCreature(std::uint16_t creature, std::int32_t x, std::int32_t y, bool newPath) = 0;
+			// Changes the game (simulation code only, as AddMana): lets a creature fly, or not, whatever its type: it crosses water
+			// and lava and is in the air as a flying type is, by the game's own rules (not while asleep, knocked out and the like).
+			// Not kept in saved games; tags are used again after a creature is gone, so set it each turn it should hold.
+			virtual bool SetCreatureFlying(std::uint16_t creature, bool flying) = 0;
+			// (Newer than SetCreatureFlying from here on.)
+			// Whether a keeper may build a room, cast a keeper spell or make a trap or door of a type now: what SetAvailable, the
+			// level, the lobby or finished research gave it (state 3). False for no such player or type.
+			virtual bool IsAvailable(ModAvailable what, std::uint8_t player, std::uint8_t type) const = 0;
+			// Changes the game (simulation code only, as AddMana): raises a living creature this many levels (never past 10) as the
+			// game raises its reborn creatures, its health scaled to each level, with the level-up effect and sound. Returns its
+			// level after, or 0 if it is not a living creature.
+			virtual std::uint8_t RaiseCreatureLevel(std::uint16_t creature, std::uint8_t levels) = 0;
+			// The level's game turns a second at the normal speed (the session's own; 20, the game's default, when it has none).
+			virtual std::uint32_t GetTurnsPerSecond() const = 0;
+			// (Newer than GetTurnsPerSecond from here on.)
+			// Changes the game (simulation code only, as AddMana): a computer keeper digs to a tile as its next job, as it digs to a
+			// neutral Portal: from its nearest floor, round what cannot be dug, bridging water and lava if it can. Its Imps then
+			// claim the way. It starts when the computer next chooses a job (forgotten after a minute, and when a game is loaded);
+			// asking again replaces the last one. It may fail on the way (no bridge, no way round). False if the computer does not
+			// play this keeper or the tile is off the map.
+			virtual bool DigComputerPlayerTo(std::uint8_t player, std::uint32_t tileX, std::uint32_t tileY) = 0;
 		protected:
 			~IModGame() = default;
 	};
@@ -222,6 +310,11 @@ namespace KeeperForge2 {
 			// data\EngineTextures\<texture>.png instead, made to the size of the game's (its edges cut where the shape is another). Ask in
 			// Initialize. (Newer than OnTexture.)
 			virtual bool ReplacePicture(const char* picture, const char* texture) = 0;
+			// (Newer than ReplacePicture.) Reads a texture now, at its largest size, and calls callback with it once, before this
+			// returns: one of the game's by its name ("T_Gold_Wall"), else a mod's data\EngineTextures\<name>.png. Only to look at: what
+			// the callback changes is not kept. From the game's thread once its menus are up (IModEvents::OnLevelLoad and later,
+			// not Initialize). False if there is none, or it cannot be read yet.
+			virtual bool Read(const char* name, ModTextureFn callback, void* context) = 0;
 		protected:
 			~IModTextures() = default;
 	};
@@ -306,6 +399,11 @@ namespace KeeperForge2 {
 			// side that shows; its face at y = -0.5) and "ROCK TOP". Null leaves the game's. Not asked about tiles this player has
 			// not seen. Otherwise as OnTile. (Newer than OnTile.)
 			virtual bool ReplaceTile(const char* tileMesh, ModTileFn callback, void* context) = 0;
+			// (Newer than ReplaceTile.) Reads a mesh of the mod's data\Meshes now, so its first draw does not wait for the file: for
+			// meshes OnTile names, such as an animation's frames, which the game otherwise reads as each is first drawn. Ask while a
+			// level is being played (its game turns, or OnLevelStart); the game forgets its meshes between levels. False if there is
+			// no such file, or the game already knew the name (then it is read as before).
+			virtual bool Preload(const char* mesh) = 0;
 		protected:
 			~IModMeshes() = default;
 	};
@@ -339,6 +437,15 @@ namespace KeeperForge2 {
 			virtual IModMeshes& Meshes() = 0;
 			// Settings every player must share (newer than Meshes).
 			virtual IModSession& Session() = 0;
+			// (Newer than Session.) A line in the chat on this machine only, "<label>: <text>" (UTF-8), as the game's own hints:
+			// for what this machine's player should know (call it only when GetLocalPlayer is the one it is about). Nothing is
+			// sent to other players, and nothing in the game changes.
+			virtual void ShowHint(const char* label, const char* text) = 0;
+			// (Newer than ShowHint.) Plays one of the game's sounds on this machine only: its category as "BANK/NAME" (such as
+			// "GLOBAL/SPELL_WIND"; the sound log at log_level debug names those the game plays), the sound's number in it, at a
+			// place (1/4096ths of a tile, z up from the floor). Nothing is sent, and nothing in the game changes, so call it alike on
+			// every machine or only for this one. False if there is no such category or no sound system.
+			virtual bool PlaySound(const char* category, std::uint32_t sound, std::int32_t x, std::int32_t y, std::int32_t z) = 0;
 		protected:
 			~IModApi() = default;
 	};

@@ -1,6 +1,7 @@
 #include "Config.h"
 #include "ConfigFile.h"
 #include "DisplayUtils.h"
+#include "KeyNames.h"
 #include "Paths.h"
 #include "StringUtils.h"
 #include <algorithm>
@@ -9,12 +10,13 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <vector>
 namespace KeeperForge2 {
 	namespace {
-		using Check = std::function<bool(const std::string&)>;
+		using Check = ConfigCheck;
 
 		// The whole text as a number, or nothing if it is not only digits.
 		std::optional<std::uint32_t> WholeNumber(std::string_view text) {
@@ -27,19 +29,38 @@ namespace KeeperForge2 {
 		// One of the given words (any case).
 		Check OneOf(std::initializer_list<std::string_view> words) {
 			std::vector<std::string> list(words.begin(), words.end());
-			return [list](const std::string& value) { return std::ranges::contains(list, StringUtils::ToLower(value)); };
+			Check check([list](const std::string& value) { return std::ranges::contains(list, StringUtils::ToLower(value)); });
+			check.words = list;
+			return check;
 		}
 		const Check onOff = OneOf({ "on", "off" });
 		// A whole number from min to max, or one of the given words (any case).
 		Check Number(std::uint32_t min, std::uint32_t max, std::initializer_list<std::string_view> words = {}) {
 			Check word = OneOf(words);
-			return [min, max, word](const std::string& value) {
-				if (word(value)) { return true; }
+			Check check([min, max, word](const std::string& value) {
+				if (!word.words.empty() && word(value)) { return true; }
 				const auto number = WholeNumber(value);
 				return number && *number >= min && *number <= max;
-			};
+			});
+			check.words = word.words;
+			check.number = true;
+			check.minimum = min;
+			check.maximum = max;
+			return check;
 		}
 		constexpr std::uint32_t noMaximum = std::numeric_limits<std::uint32_t>::max();
+		// A key for the panel keys, Sell and the options menu (KeyNames.h, which PanelKeys.cpp reads too): off, then every
+		// key in a keyboard's order (words), and also the aliases ("`", "~", "esc").
+		Check KeyName() {
+			std::vector<std::string> names = { "off" };
+			for (const auto& key : KeyNameList) names.emplace_back(key.name);
+			Check check([](const std::string& value) {
+				const auto lower = StringUtils::ToLower(value);
+				return lower == "off" || KeyCodeOf(lower) != 0;
+			});
+			check.words = names;
+			return check;
+		}
 		// auto, off or WIDTHxHEIGHT.
 		bool ValidResolution(const std::string& value) {
 			const auto lower = StringUtils::ToLower(value);
@@ -51,6 +72,8 @@ namespace KeeperForge2 {
 			if (StringUtils::ToLower(value) == "game") { return true; }
 			return value.size() == 6 && std::ranges::all_of(value, [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; });
 		}
+		// A player's own keeper color in multiplayer: six hex digits or game (the ranks' own colors are gone, [user, 2026-12-18]).
+		bool ValidMultiplayerColor(const std::string& value) { return ValidColor(value); }
 		// auto, or x,y,width,height (whole numbers, x and y may be below 0).
 		bool ValidWindowPlace(const std::string& value) {
 			if (StringUtils::ToLower(value) == "auto") { return true; }
@@ -79,24 +102,6 @@ namespace KeeperForge2 {
 			}
 			return parts == 4;
 		}
-		// One or two room ids (up to three digits each) joined with +. Whether the ids are rooms is checked where they
-		// are used.
-		bool ValidRoomIds(const std::string& value) {
-			std::size_t ids = 0;
-			std::size_t digits = 0;
-			for (const char c : value + "+") {
-				if (c == '+') {
-					if (digits == 0 || ++ids > 2) { return false; }
-					digits = 0;
-				}
-				else if (std::isdigit(static_cast<unsigned char>(c))) {
-					if (++digits > 3) { return false; }
-				}
-				else if (c != ' ' && c != '\t') { return false; }
-			}
-			return true;
-		}
-
 		constexpr const char* configHeader = "# KeeperForge2 configuration\n";
 		// Every setting config.yml holds, in the order it is written. Missing ones are added with their default, ones
 		// no longer listed here are removed, and values the setting's check turns down go back to the default; the
@@ -109,6 +114,8 @@ namespace KeeperForge2 {
 			{ "logs_kept", "10",
 				"Most log files kept in KeeperForge2\\Logs; the oldest are deleted (0 = keep all).",
 				Number(0, noMaximum) },
+			{ "launcher_maximized", "off",
+				"on: the launcher window opens maximized, as it was left last time.", onOff },
 			{ "screenshots_cleared", "on",
 				"on: delete the old screenshots in KeeperForge2\\SCRSHOTS every time the game starts.", onOff },
 			{ "resolution", "auto",
@@ -140,8 +147,35 @@ namespace KeeperForge2 {
 				ValidWindowPlace },
 			{ "anti_aliasing", "smaa x4",
 				"off, or fxaa, smaa or msaa with x2, x4 or x8 (such as smaa x4). msaa is sharpest but slowest." },
+			{ "ui_anti_aliasing", "80",
+				"With fxaa or smaa: how much of it the panels, menus and text get, in percent: 0 (left sharp) to 100 (as much as the\n"
+				"3D world, which always gets all of it).", Number(0, 100) },
+			{ "crt_effect", "off",
+				"An old CRT screen's look over the whole picture (scanlines, a slight bulge, the color grille): on or off.", onOff },
+			{ "crt_scanlines", "35",
+				"With crt_effect on: how dark between the scanlines, 0 (no lines) to 100 (black).", Number(0, 100) },
+			{ "crt_grille", "15",
+				"With crt_effect on: how strong the red, green and blue columns of the screen's grille are, 0 (none) to 100.", Number(0, 100) },
+			{ "crt_curvature", "40",
+				"With crt_effect on: how much the picture bulges like a tube, 0 (flat) to 100.", Number(0, 100) },
+			{ "ambient_occlusion", "off",
+				"Corners, creases and the ground under things shaded where light hardly reaches (from the depth, lighter than ray_tracing's): "
+				"off, low, medium or high.", OneOf({ "off", "low", "medium", "high" }) },
+			{ "ambient_occlusion_strength", "70",
+				"With ambient_occlusion on: how dark closed-in places get, 0 (none) to 100.", Number(0, 100) },
+			{ "ambient_occlusion_radius", "50",
+				"With ambient_occlusion on: how far around a point it looks, 0 (a quarter tile) to 100 (two tiles).", Number(0, 100) },
+			{ "bloom", "off",
+				"A soft glow around the bright parts of the 3D world (torches, lava, spells); the panels and text never glow: on or off.", onOff },
+			{ "bloom_strength", "50",
+				"With bloom on: how strongly the glow shows, 0 (none) to 100.", Number(0, 100) },
+			{ "bloom_threshold", "65",
+				"With bloom on: how bright a place must be to glow, 0 (everything) to 100 (only pure white).", Number(0, 100) },
+			{ "bloom_size", "50",
+				"With bloom on: how far the glow spreads, 0 (tight) to 100 (wide).", Number(0, 100) },
 			{ "bump_mapping", "all",
-				"The game's own bump mapping: all, water (water and the Temple's pool, see bump_temple), lava, or off.",
+				"The game's own bump mapping (the ripples on water and lava): all, water (water and the Temple's pool, see bump_temple),\n"
+				"lava, or off.",
 				// on and luminance are the old words; the runtime turns them into all (and bump_luminance on).
 				OneOf({ "all", "water", "lava", "off", "on", "luminance" }) },
 			{ "bump_temple", "on",
@@ -159,9 +193,12 @@ namespace KeeperForge2 {
 			{ "renderer_process", "auto",
 				"Draw through KeeperForge2Renderer.exe, a 64-bit program, so graphics memory stops sharing the game's 4 GB: "
 				"on, auto (when KeeperForge2Renderer.exe is beside KeeperForge2.dll) or off.", OneOf({ "off", "on", "auto" }) },
-			{ "texture_upscale", "x2",
-				"The world's textures made sharper up close, as they are (an edge-keeping filter, nothing redrawn): x2, x4 (more memory) or off.",
-				OneOf({ "off", "x2", "x4" }) },
+			{ "texture_upscale", "x4",
+				"The world's textures made sharper up close, as they are (an edge-keeping filter, nothing redrawn): exactly x2, x4 or x8 "
+				"as large (x8 is heavy on graphics memory; best with renderer_process), or off. In the main menu every texture still missing\n"
+				"is upscaled ahead, with a window showing how far it is; kept in KeeperForge2\\cache\\textures (pieces_x2.kfp, pieces_x4.kfp,\n"
+				"pieces_x8.kfp), so only the first time at each size takes a while.",
+				OneOf({ "off", "x2", "x4", "x8" }) },
 			{ "model_smoothing", "medium",
 				"Creatures and objects drawn rounder with more triangles: low, medium, high or off.",
 				OneOf({ "off", "low", "medium", "high" }) },
@@ -215,6 +252,9 @@ namespace KeeperForge2 {
 				"Mouse wheel zooms the view.", onOff },
 			{ "middle_click_camera_reset", "on",
 				"Middle mouse button puts the view's zoom and rotation back to the game's default (it stays where it is).", onOff },
+			{ "menu_camera", "on",
+				"Move the main menu's 3D view: WASD or the arrow keys move, Q and E turn, R and F tilt, the mouse wheel goes in and\n"
+				"out, Shift is faster, middle click puts it back.", onOff },
 			{ "windows_mouse", "on",
 				"Mouse from Windows instead of DirectInput: Windows' pointer speed and acceleration, no lag, same speed at any "
 				"resolution (from Flame, on there too). Needs dx11, dx12 or vulkan. off = the game's own mouse.", onOff },
@@ -229,14 +269,15 @@ namespace KeeperForge2 {
 			{ "autosave_keep", "3",
 				"How many autosaves to keep (autosave-*.SAV in the saves folder); the oldest go first.", Number(1, 100) },
 			{ "panel_key_creatures", "1",
-				"Keys for the side panel tabs: a letter, a number, F1-F12, numpad0-numpad9, or off. Shift keeps the panel open." },
-			{ "panel_key_rooms", "2", "" },
-			{ "panel_key_spells", "3", "" },
-			{ "panel_key_workshop", "4", "" },
+				"Keys for the side panel tabs (Creatures, Rooms, Spells, Workshop): any key but Shift, Ctrl, Alt and Windows, or off.\n"
+				"Shift with the key keeps the panel open. Pick keys the game does not use itself.", KeyName() },
+			{ "panel_key_rooms", "2", "", KeyName() },
+			{ "panel_key_spells", "3", "", KeyName() },
+			{ "panel_key_workshop", "4", "", KeyName() },
 			{ "sell_key", "grave",
-				"Key that toggles Sell (grave = the ` ~ key), or off." },
+				"Key that toggles Sell (grave is the ` ~ key, left of 1), or off.", KeyName() },
 			{ "options_key", "escape",
-				"Key that opens and closes the options menu, or off." },
+				"Key that opens and closes the options menu, or off.", KeyName() },
 			{ "editor_outline_color", "80C0FF",
 				"Editor action point outline color: six hex digits, or game.", ValidColor },
 			{ "keeper_color_red", "game",
@@ -246,6 +287,9 @@ namespace KeeperForge2 {
 			{ "keeper_color_green", "game", "", ValidColor },
 			{ "keeper_color_yellow", "game", "", ValidColor },
 			{ "keeper_color_purple", "game", "", ValidColor },
+			{ "keeper_color_multiplayer", "game",
+				"Your own keeper's color in multiplayer (its color box in the lobby sets it; the others see it): six hex digits, or game.",
+				ValidMultiplayerColor },
 			{ "editor_dark_windows", "on",
 				"Editor windows (creature properties) and the color picker in dark colors. off = Windows' own colors.", onOff },
 			{ "editor_check_maps", "off",
@@ -262,7 +306,7 @@ namespace KeeperForge2 {
 				OneOf({ "public", "friends" }) },
 			{ "steam_lobby_password", "",
 				"Lobby password: only players with the same password share a Steam lobby and can see and join its games.\n"
-				"Empty = no password. Use quotes if it has a # in it. Everyone in a lobby must type the same one." },
+				"Empty = no password. Everyone in a lobby must use the same one (in config.yml, put it in quotes if it has a # in it)." },
 			{ "steam_player_name", "on",
 				"Use your Steam name in multiplayer (first 16 characters). off = the name you type.", onOff },
 			{ "wireframe_key", "off",
@@ -283,25 +327,10 @@ namespace KeeperForge2 {
 				"Mercenary Portal: mercenary (heroes and the game's mercenaries), normal (heroes only) or off.\n"
 				"In multiplayer every player uses the host's mercenary-portal settings.",
 				OneOf({ "mercenary", "normal", "off" }) },
-			{ "mercenary-portal-stone-knights", "on",
-				"Stone Knights can come through the portal.", onOff },
-			{ "mercenary-portal-royals", "on",
-				"Each keeper gets one royal per game.", onOff },
-			{ "mercenary-portal-wizard-room-ids", "6",
-				"Rooms each hero needs: one or two ids joined with + (the first room's size sets how often it comes).\n"
-				"Treasury 1, Lair 2, Portal 3, Hatchery 4, Heart 5, Library 6, Training 7, Wooden Bridge 8, Guard Room 9,\n"
-				"Workshop 10, Prison 11, Torture 12, Temple 13, Graveyard 14, Casino 15, Combat Pit 16, Stone Bridge 17.",
-				ValidRoomIds },
-			{ "mercenary-portal-guard-room-ids", "7", "", ValidRoomIds },
-			{ "mercenary-portal-giant-room-ids", "10", "", ValidRoomIds },
-			{ "mercenary-portal-thief-room-ids", "15", "", ValidRoomIds },
-			{ "mercenary-portal-knight-room-ids", "16", "", ValidRoomIds },
-			{ "mercenary-portal-elven-archer-room-ids", "9", "", ValidRoomIds },
-			{ "mercenary-portal-monk-room-ids", "14", "", ValidRoomIds },
-			{ "mercenary-portal-fairy-room-ids", "13", "", ValidRoomIds },
-			{ "mercenary-portal-royal-guard-room-ids", "12 + 7", "", ValidRoomIds },
-			{ "mercenary-portal-stone-knight-room-ids", "12 + 16", "", ValidRoomIds },
-			{ "mercenary-portal-royal-room-ids", "2 + 4", "", ValidRoomIds },
+			{ "mercenary-portal-look", "normal",
+				"How mercenary heroes look: normal (the game's own) or alternate (the game's unused mercenary textures; with\n"
+				"normal a mercenary Dwarf looks like a normal one). Only this computer's view.",
+				OneOf({ "normal", "alternate" }) },
 			{ "flame_packs", "all",
 				"Flame resource packs (flame\\resources\\<pack>\\data) used for game files: all, off, or pack names joined by ;\n"
 				"(the first named wins). Mods' own data folders (KeeperForge2\\mods\\<mod>\\data) always come first." },
@@ -316,26 +345,59 @@ namespace KeeperForge2 {
 			{ "melee-bonus-damage", "on",
 				"Melee hits from behind or the side do up to 51% more damage; off = no bonus (from Flame; the host's setting\n"
 				"in multiplayer).", onOff },
+			{ "slow-creatures-faster", "on",
+				"Creatures slower than most (Bile Demon, Knight, Warlock and others) move a bit faster: half the difference to the usual\n"
+				"speed is added (the host's setting in multiplayer).", onOff },
+			{ "ranged-level-damage", "on",
+				"Creatures' ranged spells and shots do more damage as they level up, as their melee hits do; off = the game's own\n"
+				"(the host's setting in multiplayer).", onOff },
 			{ "creature_spell_limit", "100",
 				"Most spells a creature can have when mods give it more: 3 (the game's) to 100. The host's setting in multiplayer.", Number(3, 100) },
 		};
 		ConfigFile file;
+		// Everything above is read and written from several threads (the launcher's window and its game thread; the game,
+		// its console command reader, the reload).
+		std::recursive_mutex fileMutex;
+
+		// The settings the game applies again while it runs, when config.yml is read again (the launcher's "Save and
+		// apply", Runtime's ConfigReload): each needs code there that takes the new value. The others take effect at the
+		// next start.
+		constexpr std::string_view LiveKeys[] = {
+			"log_level",
+			"frame_rate",
+			"ui_anti_aliasing",
+			"ambient_occlusion", "ambient_occlusion_strength", "ambient_occlusion_radius",
+			"bloom", "bloom_strength", "bloom_threshold", "bloom_size",
+			"highlight_bulge",
+			"ray_tracing_occlusion", "ray_tracing_shadows", "ray_tracing_reflections", "ray_tracing_bounce",
+			"ray_tracing_quality", "ray_tracing_rate",
+			"autosave", "autosave_keep",
+			"panel_key_creatures", "panel_key_rooms", "panel_key_spells", "panel_key_workshop", "sell_key", "options_key",
+			"editor_dark_windows",
+			// The launcher's own, read by the launcher.
+			"launcher_maximized",
+		};
+		std::vector<ConfigSetting> Chosen() {
+			// The Steam settings are on by default only when there is a steam_api.dll where the runtime looks for one (the
+			// game folder, which is the working directory, or the KeeperForge2 folder). Only defaults: a value already in
+			// config.yml is kept.
+			std::error_code error;
+			const bool steamApi = std::filesystem::is_regular_file("steam_api.dll", error)
+				|| std::filesystem::is_regular_file(Paths::Root() / "steam_api.dll", error);
+			auto chosen = settings;
+			for (auto& setting : chosen) {
+				if (setting.key == "steam_multiplayer" || setting.key == "steam_player_name") setting.defaultValue = steamApi ? "on" : "off";
+			}
+			return chosen;
+		}
 	}
 	bool Config::Load() {
 		Paths::CreateFolders();
-		// The Steam settings are on by default only when there is a steam_api.dll where the runtime looks for one (the
-		// game folder, which is the working directory, or the KeeperForge2 folder). Only defaults: a value already in
-		// config.yml is kept.
-		std::error_code error;
-		const bool steamApi = std::filesystem::is_regular_file("steam_api.dll", error)
-			|| std::filesystem::is_regular_file(Paths::Root() / "steam_api.dll", error);
-		auto chosen = settings;
-		for (auto& setting : chosen) {
-			if (setting.key == "steam_multiplayer" || setting.key == "steam_player_name") setting.defaultValue = steamApi ? "on" : "off";
-		}
-		return file.Load(Paths::Config(), chosen, configHeader);
+		std::lock_guard lock(fileMutex);
+		return file.Load(Paths::Config(), Chosen(), configHeader);
 	}
 	std::vector<std::string> Config::LoadChanges() {
+		std::lock_guard lock(fileMutex);
 		std::vector<std::string> lines;
 		for (const auto& change : file.Removed()) {
 			lines.push_back("config.yml: removed '" + change.key + ": " + change.value + "', it is not a setting.");
@@ -345,6 +407,50 @@ namespace KeeperForge2 {
 		}
 		return lines;
 	}
-	std::string Config::GetString(const std::string& key, const std::string& defaultValue) { return file.Get(key, defaultValue); }
-	bool Config::SetString(const std::string& key, const std::string& value) { return file.Set(key, value); }
+	std::string Config::GetString(const std::string& key, const std::string& defaultValue) {
+		std::lock_guard lock(fileMutex);
+		return file.Get(key, defaultValue);
+	}
+	bool Config::SetString(const std::string& key, const std::string& value) {
+		std::lock_guard lock(fileMutex);
+		return file.Set(key, value);
+	}
+	bool Config::SetStrings(const std::vector<std::pair<std::string, std::string>>& values) {
+		std::lock_guard lock(fileMutex);
+		return file.SetMany(values);
+	}
+	std::unordered_map<std::string, std::string> Config::Values() {
+		std::lock_guard lock(fileMutex);
+		return file.Values();
+	}
+	std::vector<ConfigOption> Config::Options() {
+		std::vector<ConfigOption> options;
+		for (const auto& setting : Chosen()) {
+			ConfigOption option;
+			option.key = setting.key;
+			option.defaultValue = setting.defaultValue;
+			option.comment = setting.comment;
+			option.words = setting.valid.words;
+			option.number = setting.valid.number;
+			option.minimum = setting.valid.minimum;
+			option.maximum = setting.valid.maximum;
+			option.live = IsLive(setting.key);
+			options.push_back(std::move(option));
+		}
+		return options;
+	}
+	bool Config::IsLive(std::string_view key) { return std::ranges::contains(LiveKeys, key); }
+	bool Config::IsValid(const std::string& key, const std::string& value) {
+		for (const auto& setting : settings) {
+			if (setting.key == key) return setting.valid(value);
+		}
+		return false;
+	}
+	std::string Config::Quoted(const std::string& value) {
+		// A '#' after a space would start a comment, and spaces at either end would be trimmed.
+		const bool needed = value.find('#') != std::string::npos || (!value.empty() && (value.front() == ' ' || value.back() == ' '
+			|| value.front() == '"' || value.front() == '\''));
+		if (!needed) return value;
+		return value.find('"') == std::string::npos ? "\"" + value + "\"" : "'" + value + "'";
+	}
 }

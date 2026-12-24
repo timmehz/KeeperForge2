@@ -2,7 +2,8 @@
 
 [reference: Flame registry_to_config] Dungeon Keeper 2 keeps its own settings (video, sound, keys, the player's name
 and the rest) in the Windows registry. KeeperForge2 keeps them in `KeeperForge2\game-registry-config.yml` instead
-(GameRegistry.cpp), on by default (`game_registry_file: on` in config.yml). [written; not built or tested]
+(GameRegistry.cpp), on by default (`game_registry_file: on` in config.yml). [reading tested in game 2026-12-23: 101 values; saving a
+changed setting not checked]
 
 ## What the game does [verified in the export]
 - All its settings go through its own registry key wrapper. Its root (0x5620E0, thiscall (key, out, subkey, user))

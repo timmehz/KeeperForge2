@@ -9,9 +9,6 @@ folder (Shared `Paths`):
   game's folder name pointer (0x66F338) at it; see
   [game/frame-timing-and-screenshots.md](../game/frame-timing-and-screenshots.md).
 - `KeeperForge2\mods\`: see [api/mods.md](mods.md).
-- `KeeperForge2\bans.dat`: bans from the ban and tempban commands (sealed like ranks.dat).
-- `KeeperForge2\ranks.dat`: player ranks (sealed with Windows' data protection) set with the console's rank command, see
-  [console-commands.md](console-commands.md).
 
 The launcher creates the folders at start. It moves an old `Logs\`,
 `SCRSHOTS\` and `config.yml` from the game folder into them; files already
@@ -114,11 +111,9 @@ present in the new place are not overwritten. It logs what it moved.
     royal per keeper; `mercenary` also lets the game's own mercenaries through;
     `off` keeps the game's own rules and takes the heroes out of the lobby's list.
     See [game/mercenary-portal.md](../game/mercenary-portal.md).
-  - `mercenary-portal-stone-knights`, `mercenary-portal-royals` — `on` (default)
-    or `off`.
-  - `mercenary-portal-<hero>-room-ids`, `mercenary-portal-royal-room-ids` — the
-    rooms needed, one or two ids joined with +, such as `12 + 16`. See
-    [game/rooms.md](../game/rooms.md).
+  - (Removed 2026-12-17: `mercenary-portal-stone-knights`, `mercenary-portal-royals`
+    and the `mercenary-portal-*-room-ids` settings; they are to be the level
+    editor's. config.yml drops them by itself.)
   - `keeper-dwarf-workers` — `off` (default) or `on`: keepers' workers are
     Dwarfs, as for the Good player. See
     [game/good-player-in-game.md](../game/good-player-in-game.md).
@@ -143,6 +138,18 @@ present in the new place are not overwritten. It logs what it moved.
   - `field_of_view` — 50 to 300, default 100. How much the 3D view shows;
     100 matches the original game at 640x480, with extra width on wide
     screens.
+
+## Reading config.yml again while the game runs (ConfigReload) [written 2026-12-17; not built or tested]
+- The launcher's "Save and apply" sends the game a command (ConsolePipe::ReloadConfigCommand). The game reads
+  config.yml again right after its next frame (on its own thread) and applies what can change while it runs:
+  log_level, frame_rate (a number to another number; to or from vsync at the next start), ambient_occlusion and
+  bloom with their strengths, highlight_bulge, ray_tracing's parts (occlusion, shadows, reflections, bounce, quality,
+  rate; ray_tracing itself at the next start), autosave and autosave_keep, the panel keys, sell_key, options_key, and
+  editor_dark_windows (read when such a window opens). Config::IsLive keeps that list; each needs code in the runtime
+  that takes the new value.
+- The log says which changed settings took effect at once and which wait for the next start.
+- Config is now safe to use from several threads (one lock around the file and its values).
+- The panel keys' hook goes in even with every key off, so keys turned on later work.
 
 ## Log levels
 Lowest to highest: Trace, Debug, Info, Warning, Error, Critical.
@@ -172,9 +179,12 @@ Each message that passes the filter goes to:
   config.yml: `KeeperForge2-<timestamp>_<renderer>.log`, with `dx11`, `dx12` or
   `vulkan` (read with Render::ApiConfigName, so spellings such as `d3d11` come
   out as `dx11`, and unknown words as `vulkan`).
-- The launcher's console window. The runtime attaches to its parent
-  process's console (the launcher), so both write to the same window.
-  Commands can be typed there too, see [console-commands.md](console-commands.md).
+- The launcher's window (not a console window any more): the launcher's,
+  the runtime's and the renderer process's lines, each level in its color.
+  The game and the renderer process send theirs through a named pipe
+  (ConsolePipe); without the launcher they use a console window if they have
+  one. Commands can be typed there too, see
+  [console-commands.md](console-commands.md).
 
 ## Old logs
 When a process opens its log (launcher and runtime alike), the oldest `.log`

@@ -53,7 +53,7 @@ endfunction()
 
 function(build result)
 	execute_process(
-		COMMAND "${CMAKE_COMMAND}" --build "${BINARY_DIR}" --config "${CONFIGURATION}" --target KeeperForge2Renderer
+		COMMAND "${CMAKE_COMMAND}" --build "${BINARY_DIR}" --config "${CONFIGURATION}" --target KeeperForge2Renderer --parallel
 		RESULT_VARIABLE code)
 	set(${result} ${code} PARENT_SCOPE)
 endfunction()

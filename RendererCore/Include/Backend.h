@@ -132,6 +132,103 @@ namespace KeeperForge2::Render {
 	PostConstants MakePostConstants(const AntiAliasing& value, std::uint32_t width, std::uint32_t height);
 	// The HLSL of the FXAA or SMAA passes, for DirectX 11 and 12 (the preset is in the constants).
 	std::string PostHlsl(const AntiAliasing& value);
+	// How much of FXAA or SMAA the 2D panels, menus and text keep (config.yml ui_anti_aliasing; Backend::SetUiSmoothing): a
+	// last pass (UiMixHlsl, Shaders/ui_mix.frag) mixes the sharp frame and the smoothed one. metrics as above; params: how
+	// much, and 1 when there is a copy of the 3D world to tell the panels from it (else all of the frame is 2D).
+	PostConstants MakeUiMixConstants(float amount, bool worldKept, std::uint32_t width, std::uint32_t height);
+	// The CRT effect (config.yml crt_effect): the finished frame as an old tube screen shows it, the last pass before it is
+	// shown (after the anti-aliasing, over everything the game drew, its panels and text included). One pass with the
+	// PostConstants layout: metrics as above; params = scanlines down the picture, curvature, aperture grille strength,
+	// scanline darkness. CrtHlsl is its HLSL (CrtPixel, with PostVertex), for DirectX 11 and 12; Vulkan's is crt.frag.
+	// config.yml's crt_ settings, each 0 to 100: how dark between the scanlines (crt_scanlines, percent), how much each
+	// column dims the other two colors (crt_grille, percent), how much the picture bulges (crt_curvature: 100 is 0.1).
+	struct CrtSettings {
+		bool on = false;
+		std::uint32_t scanlines = 35;
+		std::uint32_t grille = 15;
+		std::uint32_t curvature = 40;
+	};
+	// The pass draws at the size the picture is shown at (outputWidth x outputHeight, the window's pixels), reading the
+	// frame (frameWidth x frameHeight): metrics = 1/frameWidth, 1/outputHeight, frameWidth, outputHeight.
+	PostConstants MakeCrtConstants(const CrtSettings& settings, std::uint32_t frameWidth, std::uint32_t frameHeight, std::uint32_t outputWidth,
+		std::uint32_t outputHeight);
+	std::string CrtHlsl();
+
+	// Bloom (config.yml bloom): the bright parts of the 3D world spread into a soft glow. The backend makes the glow from
+	// the frame as it is (Backend::MakeBloom) into a small texture (a quarter of the frame's size each way); the layer lays
+	// it over the frame at the game's EndScene, before the 2D panels and text are drawn, so they never glow. Three compute
+	// passes (BloomHlsl in ShaderSources.h, Vulkan's RendererCore/Shaders/bloom.comp, kept in step): the bright parts
+	// (each result pixel the average of the 4x4 frame pixels under it, kept by how far its brightest channel is over the
+	// threshold, with a soft knee), a blur across, a blur down that writes the texture scaled by the strength. The same
+	// 48 bytes are the shaders' constants (pass is set by the backend for each pass: 0 bright, 1 across, 2 down).
+	struct BloomSettings {
+		std::uint32_t width = 0;
+		std::uint32_t height = 0;
+		float frameWidth = 0.0f;
+		float frameHeight = 0.0f;
+		// The brightness (0-1, the brightest channel) where the glow starts, the knee's half width, how strongly it shows,
+		// and the blur's spread (its sigma, in result pixels).
+		float threshold = 0.65f;
+		float knee = 0.15f;
+		float strength = 0.5f;
+		float radius = 3.5f;
+		std::uint32_t pass = 0;
+		std::uint32_t unused[3]{};
+	};
+	static_assert(sizeof(BloomSettings) == 48);
+	// The most a blur pass reaches each way (result pixels); the radius is kept to what that covers (2.5 sigma).
+	constexpr int BloomMostReach = 16;
+	// config.yml's bloom settings, each 0 to 100: bloom_strength (percent), bloom_threshold (percent of full brightness),
+	// bloom_size (the spread: 0 is 1 result pixel, 100 is 6.4).
+	struct BloomConfig {
+		bool on = false;
+		std::uint32_t strength = 50;
+		std::uint32_t threshold = 65;
+		std::uint32_t size = 50;
+	};
+	BloomSettings MakeBloomSettings(const BloomConfig& config, std::uint32_t frameWidth, std::uint32_t frameHeight);
+	// The result's size for a frame's side (a quarter, at least 1).
+	constexpr std::uint32_t BloomSize(std::uint32_t frameSide) { return frameSide >= 4 ? (frameSide + 3) / 4 : 1; }
+
+	// Screen-space ambient occlusion (config.yml ambient_occlusion; GTAO, ground truth ambient occlusion): how closed in
+	// each point the camera sees is, worked out from the frame's depth buffer alone, at half the frame's size, then
+	// blurred keeping edges; the layer multiplies the frame by it at the game's EndScene (before the 2D panels). Two
+	// compute passes (AoHlsl.h; Vulkan's RendererCore/Shaders/ao.comp, kept in step): 0 the occlusion, 1 the blur into the
+	// texture. A depth value z (0-1, as the game wrote it) turns back into the distance along the view: depthMode 0,
+	// 1 / (depthA * z + depthB) (z follows 1/w); 1, depthA * z + depthB (z follows w); the layer fits them from the game's
+	// own vertices. A point's place in the camera's space: ((pixel - center) * w / focal, w), the game's projection. radius:
+	// how far the occlusion looks (in those units); mostPixels: the most pixels a search may reach; strength 0-1;
+	// directions and steps: the search's slices and steps each way. The same 64 bytes are the shaders' constants (pass
+	// is set by the backend).
+	struct AoSettings {
+		std::uint32_t width = 0;
+		std::uint32_t height = 0;
+		float frameWidth = 0.0f;
+		float frameHeight = 0.0f;
+		float centerX = 0.0f;
+		float centerY = 0.0f;
+		float focal = 0.0f;
+		float depthA = 0.0f;
+		float depthB = 0.0f;
+		std::uint32_t depthMode = 0;
+		float radius = 0.0f;
+		float strength = 0.7f;
+		std::uint32_t directions = 3;
+		std::uint32_t steps = 6;
+		std::uint32_t pass = 0;
+		float mostPixels = 64.0f;
+	};
+	static_assert(sizeof(AoSettings) == 64);
+	// config.yml's settings: ambient_occlusion off, low, medium or high (quality 0-3: 2, 3 or 4 directions of 4, 6 or 8
+	// steps), ambient_occlusion_strength (percent), ambient_occlusion_radius (0 is a quarter of the scene's typical edge,
+	// about a tile, 100 two of them).
+	struct AoConfig {
+		std::uint32_t quality = 0;
+		std::uint32_t strength = 70;
+		std::uint32_t radius = 50;
+	};
+	// The result's size for a frame's side (half, at least 1).
+	constexpr std::uint32_t AoSize(std::uint32_t frameSide) { return frameSide >= 2 ? (frameSide + 1) / 2 : 1; }
 
 	// A pixel as memory holds it (A in the top byte, then R, G, B) as red, green, blue, alpha from 0 to 1, the order
 	// every API's clear color takes whatever the format's byte order.
@@ -227,6 +324,18 @@ namespace KeeperForge2::Render {
 			virtual bool NeedsRayTree() const { return true; }
 			virtual bool TraceAmbientOcclusion(const RaySceneData& scene, const RayTraceSettings& settings, std::uint32_t texture, std::uint32_t reflectionTexture,
 				std::uint32_t bounceTexture) { return false; }
+			// Bloom (BloomSettings above): the glow of the frame as it is now into texture (made by CreateTexture at
+			// settings.width x height), RGB scaled by the strength, alpha 1; the frame is not changed. False when this
+			// backend cannot (then nothing was written).
+			virtual bool CanBloom() const { return false; }
+			virtual bool MakeBloom(const BloomSettings& settings, std::uint32_t texture) { return false; }
+			// Screen-space ambient occlusion (AoSettings above): how open each point of the frame's depth buffer as it is now
+			// is, gray (white open, darker closed in, alpha 1), into texture (made by CreateTexture at settings.width x
+			// height), already blurred. Neither the frame nor its depth is changed. False when this backend cannot (then
+			// nothing was written: the depth buffer cannot be read on this card, or no frame yet); CanScreenAo is false when the
+			// backend cannot do it at all (its shaders).
+			virtual bool CanScreenAo() const { return false; }
+			virtual bool MakeScreenAo(const AoSettings& settings, std::uint32_t texture) { return false; }
 			// texture_upscale done by the backend itself (the renderer process, RemoteBackend): the layer still picks which
 			// textures to upscale, then hands each one's picture (width x height, rows packed, level 0 as just uploaded)
 			// here; the backend makes the sharper copy (factor times larger) and swaps it in on its side when ready, with
@@ -274,8 +383,14 @@ namespace KeeperForge2::Render {
 			// texture_filtering: the most samples a linear sampler takes along a slanted view (1 = none, up to 16). Set before
 			// Init; mip levels are used whenever a texture has them.
 			void SetAnisotropy(std::uint32_t value) { anisotropy = value < 1 ? 1 : value > 16 ? 16 : value; }
+			// crt_effect (MakeCrtConstants above). Set before Init; a backend that cannot do it logs so and shows the frame as it is.
+			void SetCrtEffect(const CrtSettings& value) { crt = value; }
 			// Creates the device and the window's swap chain. Returns false (and logs why) if this API cannot run.
 			virtual bool Init(HWND window) = 0;
+			// Starts Init ahead where it can run on its own: the renderer process (RemoteBackend) starts its API on the
+			// window while the game goes on setting up, and Init with the same window then only waits for the rest.
+			// Settings as for Init (set before). False: nothing was started (Init then does it all).
+			virtual bool BeginInit(HWND) { return false; }
 			// The game's screen mode: makes the frame (color and depth) this size. Its contents are undefined after.
 			virtual bool SetFrameSize(std::uint32_t width, std::uint32_t height) = 0;
 
@@ -309,6 +424,12 @@ namespace KeeperForge2::Render {
 
 			// The screen picture (any size, BGRA, rows top first) for PresentSource::Screen.
 			virtual void UploadScreen(const void* pixels, std::uint32_t width, std::uint32_t height, std::uint32_t pitch) = 0;
+			// With FXAA or SMAA: how much of it what is drawn over the 3D world (panels, menus, text) gets, 0 (left sharp) to
+			// 1 (as much as the world, the default). KeepWorld copies the frame as it is now, on the card: called when the
+			// world is drawn and nothing 2D is yet. Where the frame shown differs from that copy is what was drawn over it.
+			// The copy stays until the next one, or until the frame changes size.
+			virtual void SetUiSmoothing(float amount) { uiSmoothing = amount < 0.0f ? 0.0f : amount > 1.0f ? 1.0f : amount; }
+			virtual void KeepWorld() {}
 			// Shows the frame or the screen scaled into target (in the window's client area, black elsewhere).
 			virtual void Present(PresentSource source, const PresentRect& target, bool vsync) = 0;
 
@@ -319,6 +440,8 @@ namespace KeeperForge2::Render {
 		protected:
 			AntiAliasing antiAliasing;
 			std::uint32_t anisotropy = 1;
+			CrtSettings crt;
+			float uiSmoothing = 1.0f;
 	};
 
 	// Mip levels down to 1x1 for a texture of this size, and the size of one of them (never below 1).

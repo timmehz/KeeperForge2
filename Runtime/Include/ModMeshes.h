@@ -11,6 +11,8 @@ namespace KeeperForge2 {
 			static void Remove(const void* owner);
 			// A mod's meshes drawn on tiles (IModMeshes::OnTile), or in place of the game's (ReplaceTile).
 			static bool AddTile(const void* owner, const char* modName, const char* tileMesh, ModTileFn callback, void* context, bool replace);
+			// Reads a mod's mesh now (IModMeshes::Preload).
+			static bool Preload(const char* modName, const char* mesh);
 			// An unchanged mesh, while the callbacks run (null otherwise).
 			static const IModMesh* Find(const char* name);
 			// After every mod has loaded, before the game lists its files (ModData).

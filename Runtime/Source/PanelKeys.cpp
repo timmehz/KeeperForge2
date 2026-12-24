@@ -2,6 +2,7 @@
 #include "Config.h"
 #include "GameAddresses.h"
 #include "HookManager.h"
+#include "KeyNames.h"
 #include "LevelEditor.h"
 #include "Logger.h"
 #include "Memory.h"
@@ -17,17 +18,7 @@ namespace KeeperForge2 {
 		template<typename T> T Load(const std::uint8_t* at) { T value{}; std::memcpy(&value, at, sizeof(T)); return value; }
 		template<typename T> void Store(std::uint8_t* at, T value) { std::memcpy(at, &value, sizeof(T)); }
 
-		// DirectInput key codes by name.
-		struct KeyName { const char* name; std::int32_t code; };
-		constexpr KeyName KeyNames[] = {
-			{ "1", 0x02 }, { "2", 0x03 }, { "3", 0x04 }, { "4", 0x05 }, { "5", 0x06 }, { "6", 0x07 }, { "7", 0x08 }, { "8", 0x09 }, { "9", 0x0A }, { "0", 0x0B },
-			{ "q", 0x10 }, { "w", 0x11 }, { "e", 0x12 }, { "r", 0x13 }, { "t", 0x14 }, { "y", 0x15 }, { "u", 0x16 }, { "i", 0x17 }, { "o", 0x18 }, { "p", 0x19 },
-			{ "a", 0x1E }, { "s", 0x1F }, { "d", 0x20 }, { "f", 0x21 }, { "g", 0x22 }, { "h", 0x23 }, { "j", 0x24 }, { "k", 0x25 }, { "l", 0x26 },
-			{ "z", 0x2C }, { "x", 0x2D }, { "c", 0x2E }, { "v", 0x2F }, { "b", 0x30 }, { "n", 0x31 }, { "m", 0x32 },
-			{ "f1", 0x3B }, { "f2", 0x3C }, { "f3", 0x3D }, { "f4", 0x3E }, { "f5", 0x3F }, { "f6", 0x40 }, { "f7", 0x41 }, { "f8", 0x42 }, { "f9", 0x43 }, { "f10", 0x44 }, { "f11", 0x57 }, { "f12", 0x58 },
-			{ "numpad0", 0x52 }, { "numpad1", 0x4F }, { "numpad2", 0x50 }, { "numpad3", 0x51 }, { "numpad4", 0x4B }, { "numpad5", 0x4C }, { "numpad6", 0x4D }, { "numpad7", 0x47 }, { "numpad8", 0x48 }, { "numpad9", 0x49 },
-			{ "grave", 0x29 }, { "`", 0x29 }, { "~", 0x29 }, { "escape", 0x01 }, { "esc", 0x01 },
-		};
+		// The key names and their DirectInput codes: Shared's KeyNames.h (the launcher's list and config.yml's check use it too).
 		constexpr std::int32_t NoKey = 0;
 
 		// The tabs, as the game's own buttons for them are set up. Panels 1 to 3 are in that order from left to right after
@@ -141,32 +132,32 @@ namespace KeeperForge2 {
 		std::int32_t KeyCode(const std::string& setting, const std::string& value) {
 			const auto name = StringUtils::ToLower(value);
 			if (name == "off") return NoKey;
-			for (const auto& key : KeyNames) {
-				if (name == key.name) return key.code;
-			}
+			if (const auto code = KeyCodeOf(name); code != 0) return code;
 			Logger::Warning("Panel keys: " + setting + " has an unknown key, " + value + ", so it is off.");
 			return NoKey;
 		}
 	}
 
-	void PanelKeys::Install() {
-		bool any = false;
+	void PanelKeys::Reload() {
 		std::string keys;
 		for (auto& tab : tabs) {
 			const auto value = Config::GetString(tab.setting, tab.defaultKey);
 			tab.key = KeyCode(tab.setting, value);
-			any = any || tab.key != NoKey;
 			keys += std::string(keys.empty() ? "" : ", ") + tab.setting + " " + value;
 		}
 		const auto sellValue = Config::GetString(SellSetting, SellDefaultKey);
 		sellKey = KeyCode(SellSetting, sellValue);
-		any = any || sellKey != NoKey;
 		keys += std::string(", ") + SellSetting + " " + sellValue;
 		const auto optionsValue = Config::GetString(OptionsSetting, OptionsDefaultKey);
 		optionsKey = KeyCode(OptionsSetting, optionsValue);
-		any = any || optionsKey != NoKey;
 		keys += std::string(", ") + OptionsSetting + " " + optionsValue;
-		if (!any) return;
+		Logger::Debug("Panel keys: " + keys + ".");
+	}
+
+	void PanelKeys::Install() {
+		Reload();
+		// The hook goes in even with every key off, so keys turned on while the game runs work (it does nothing for a
+		// key that is off).
 		const auto target = Game::Resolve(Game::Address::InterfaceKeyEvent);
 		// "push -1; push <handler>; mov eax, fs:[0]"
 		if (!Memory::Matches(target, { 0x6A, 0xFF, 0x68, 0xF0, 0x8C, 0x64, 0x00, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00 })) {
@@ -178,6 +169,5 @@ namespace KeeperForge2 {
 			Logger::Warning("Panel keys: could not hook the key event, the keys are off.");
 			return;
 		}
-		Logger::Debug("Panel keys: " + keys + ".");
 	}
 }

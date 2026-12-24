@@ -28,6 +28,8 @@ namespace KeeperForge2::Render::Layer {
 	void SetVideoArea(Renderer::VideoAreaFn area);
 	// Bars drawn over each game frame (see Renderer::SetOverlay).
 	void SetOverlay(Renderer::OverlayFn overlay);
+	// Boxes drawn over each game frame (see Renderer::SetOverlayRects).
+	void SetOverlayRects(Renderer::OverlayRectsFn rects);
 	// A point in a window's client area to the same point on a picture of this size. Where the layer shows the picture
 	// when it is its window, otherwise the picture is taken to fill the window.
 	void WindowPointToPicture(HWND handle, std::int32_t pictureWidth, std::int32_t pictureHeight, std::int32_t& x, std::int32_t& y);
@@ -46,6 +48,18 @@ namespace KeeperForge2::Render::Layer {
 	void SetWireframeKey(unsigned int virtualKey);
 	// anti_aliasing: what the backends started from now on use (the hidden test window never gets any).
 	void SetAntiAliasing(const AntiAliasing& value);
+	// ui_anti_aliasing: how much of FXAA or SMAA the panels, menus and text drawn over the 3D world get, 0 to 100 percent
+	// (the world gets all of it). Takes effect at once.
+	void SetUiAntiAliasing(std::uint32_t percent);
+	// crt_effect: an old CRT screen's look over the whole picture, the last pass before it is shown. For the backends started
+	// from now on (not the hidden test window).
+	void SetCrtEffect(const CrtSettings& value);
+	// bloom: the bright parts of the 3D world spread into a soft glow, laid over it at the end of its scene (before the 2D
+	// panels and text). Takes effect at once.
+	void SetBloom(const BloomConfig& value);
+	// ambient_occlusion: the 3D world darkened where it is closed in, worked out from the depth buffer (GTAO) and laid over
+	// it at the end of its scene (before the 2D panels and text); off while the ray tracer's own is on. Takes effect at once.
+	void SetAmbientOcclusion(const AoConfig& value);
 	// texture_filtering: the game's textures get mip levels (mipmaps), and linear sampling takes up to anisotropy samples
 	// along a slanted view (1 = none). For the backends started from now on.
 	void SetTextureFiltering(bool mipmaps, std::uint32_t anisotropy);
@@ -58,7 +72,7 @@ namespace KeeperForge2::Render::Layer {
 	// fog_smoothing: the fog of war's blocks get soft banks toward seen ground and low lumps on top, and its dark lid is
 	// evened out and fades at its edges (FogShaping.h). Needs model_smoothing (its detail sets how fine).
 	void SetFogSmoothing(bool on);
-	// texture_upscale: the 3D world's textures made factor times larger (2 or 4; 1 off) by our own filter on a thread of
+	// texture_upscale: the 3D world's textures made factor times larger (2, 4 or 8; 1 off) by our own filter on a thread of
 	// its own, used once ready (TextureUpscale.h).
 	void SetTextureUpscale(std::uint32_t factor);
 	// renderer_process: draw through the 64-bit renderer process (KeeperForge2Renderer.exe beside KeeperForge2.dll,

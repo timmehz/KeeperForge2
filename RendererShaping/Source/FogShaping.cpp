@@ -136,6 +136,33 @@ namespace KeeperForge2::Render {
 			return p;
 		}
 
+		// The block points already reshaped in this draw: neighbouring triangles share most of theirs. Found by the exact
+		// position, and a point's shape follows from its position alone, so nothing looks different. A slot another point
+		// needs is simply taken over.
+		struct ShapedPoint {
+			V3 from;
+			V3 to;
+			float shade = 1.0f;
+			std::uint32_t draw = 0;
+		};
+		constexpr std::size_t ShapedPointSlots = 8192;
+		std::vector<ShapedPoint> shapedPoints;
+		std::uint32_t shapedDraw = 0;
+		V3 ShapeBlockOnce(V3 p, FogTileLookup tiles, float& shade) {
+			std::uint32_t bits[3];
+			std::memcpy(bits, &p, sizeof(bits));
+			std::uint32_t h = bits[0] * 0x9E3779B1u ^ bits[1] * 0x85EBCA77u ^ bits[2] * 0xC2B2AE3Du;
+			h ^= h >> 15;
+			ShapedPoint& slot = shapedPoints[h % ShapedPointSlots];
+			if (slot.draw != shapedDraw || std::memcmp(&slot.from, &p, sizeof(p)) != 0) {
+				slot.from = p;
+				slot.to = ShapeBlock(p, tiles, slot.shade);
+				slot.draw = shapedDraw;
+			}
+			shade = slot.shade;
+			return slot.to;
+		}
+
 		bool Before(V3 a, V3 b) {
 			if (a.x != b.x) return a.x < b.x;
 			if (a.y != b.y) return a.y < b.y;
@@ -227,6 +254,12 @@ namespace KeeperForge2::Render {
 		const std::size_t startIndices = outIndices.size();
 		const std::size_t perTriangle = static_cast<std::size_t>(n + 1) * (n + 2) / 2;
 		const std::uint32_t triangleCount = indexCount / 3;
+		if (shapedPoints.empty()) shapedPoints.resize(ShapedPointSlots);
+		// 0 marks a slot never used.
+		if (++shapedDraw == 0) {
+			shapedPoints.assign(ShapedPointSlots, {});
+			shapedDraw = 1;
+		}
 		for (std::uint32_t t = 0; t < triangleCount; ++t) {
 			const std::uint16_t* index = triangles + t * 3;
 			if (index[0] >= vertexCount || index[1] >= vertexCount || index[2] >= vertexCount) continue;
@@ -282,7 +315,7 @@ namespace KeeperForge2::Render {
 						const Nearest edge = FindNearest(tiles, p.x, p.y, [](std::uint8_t s) { return (s & 8) == 0; });
 						fade = edge.found ? Smooth(0.0f, LidFade, edge.distance) : 1.0f;
 					}
-					else p = ShapeBlock(p, tiles, shade);
+					else p = ShapeBlockOnce(p, tiles, shade);
 					// Back to the camera's space (view = rotation transposed * (world - eye)) and onto the screen.
 					const V3 d = p - eye;
 					const float keep = 1.0f - std::clamp(pullNearer, 0.0f, 0.01f);

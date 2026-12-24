@@ -9,6 +9,7 @@
 #include "RemoteProtocol.h"
 #include "TextureUpscale.h"
 #include "Logger.h"
+#include "Paths.h"
 #include <Windows.h>
 #include <algorithm>
 #include <shellapi.h>
@@ -182,7 +183,7 @@ namespace {
 			static Work WorkOf(Command command) {
 				switch (command) {
 					case Command::Draw: case Command::ClearDepth: case Command::ClearFrame: case Command::UploadFrame: case Command::UploadScreen:
-					case Command::ShapedDraw:
+					case Command::ShapedDraw: case Command::MakeBloom: case Command::MakeScreenAo: case Command::KeepWorld:
 						return Work::Drawing;
 					case Command::ShapeData:
 						return Work::Shaping;
@@ -396,6 +397,14 @@ namespace {
 			std::uint32_t Real(std::uint32_t texture) const {
 				const auto found = textures.find(texture);
 				return found == textures.end() ? 0 : found->second.handle;
+			}
+			// A texture the game's side will lay over the frame filled with one pixel, when what should be in it could not be
+			// made here (the game's side cannot tell): white for ambient occlusion (nothing darkened), black for bloom (no glow).
+			void FillTexture(std::uint32_t texture, std::uint32_t pixel) {
+				const auto found = textures.find(texture);
+				if (found == textures.end() || found->second.handle == 0) return;
+				std::vector<std::uint32_t> picture(static_cast<std::size_t>(found->second.width) * found->second.height, pixel);
+				backend->UpdateTexture(found->second.handle, picture.data(), found->second.width * 4);
 			}
 			void SetText(const std::string& text) {
 				std::memset(control->text, 0, sizeof(control->text));
@@ -622,6 +631,24 @@ namespace {
 						rayScene.Clear();
 						rayNext = -1.0f;
 						break;
+					case Command::MakeBloom: {
+						BloomData data{};
+						if (take(data) && !backend->MakeBloom(data.settings, Real(data.texture))) FillTexture(data.texture, 0xFF000000u);
+						break;
+					}
+					case Command::MakeScreenAo: {
+						ScreenAoData data{};
+						if (take(data) && !backend->MakeScreenAo(data.settings, Real(data.texture))) FillTexture(data.texture, 0xFFFFFFFFu);
+						break;
+					}
+					case Command::KeepWorld:
+						backend->KeepWorld();
+						break;
+					case Command::SetUiSmoothing: {
+						UiSmoothingData data{};
+						if (take(data)) backend->SetUiSmoothing(data.amount);
+						break;
+					}
 					case Command::ConvertPicture: {
 						ConvertPictureData data{};
 						if (!take(data)) break;
@@ -720,6 +747,12 @@ namespace {
 				antiAliasing.level = data.antiAliasingLevel;
 				backend->SetAntiAliasing(antiAliasing);
 				backend->SetAnisotropy(data.anisotropy);
+				CrtSettings crt;
+				crt.on = data.crtEffect != 0;
+				crt.scanlines = data.crtScanlines;
+				crt.grille = data.crtGrille;
+				crt.curvature = data.crtCurvature;
+				backend->SetCrtEffect(crt);
 				// Window handles keep only 32 bits between processes; a 64-bit program sign-extends them.
 				const HWND window = reinterpret_cast<HWND>(static_cast<std::intptr_t>(static_cast<std::int32_t>(data.window)));
 				if (!backend->Init(window)) {
@@ -731,6 +764,9 @@ namespace {
 				control->values[1] = backend->FlipsY() ? 1 : 0;
 				control->values[2] = backend->CanRayTrace() ? 1 : 0;
 				control->values[3] = backend->NeedsRayTree() ? 0 : 1;
+				control->values[4] = backend->CanBloom() ? 1 : 0;
+				// Whether the depth can be read is known once the frame is made; MakeScreenAo does nothing when it cannot.
+				control->values[5] = backend->CanScreenAo() ? 1 : 0;
 				SetText(backend->Name());
 				Logger::Info(std::string("Renderer process: drawing for the game with ") + backend->Name() + (backend->CanRayTrace() ? ", ray tracing ready." : "."));
 			}
@@ -772,6 +808,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 	SetUnhandledExceptionFilter(LogCrash);
 	// A message box would sit hidden behind the game.
 	Logger::SetErrorBox(false);
+	// texture_upscale's pictures kept on disk, the same folder as the game's side (this program starts in the game's folder).
+	Render::SetUpscaleCacheFolder(Paths::Root() / "cache" / "textures");
+	// With mods, pieces made here go into the mods' packs and are looked for there too (the game decided at its start, before
+	// this program was started, and kept the mods' signature only when there are mods).
+	Render::SetUpscaleModdedPieces(Render::ModdedUpscaleSignaturePresent());
 	Server server;
 	server.baseName = arguments[1];
 	const DWORD gameId = static_cast<DWORD>(std::wcstoul(arguments[2], nullptr, 10));

@@ -3,6 +3,7 @@ target_sources(
 	KFShared
 	PRIVATE
 		Source/Config.cpp
+		Source/ConsolePipe.cpp
 		Source/ConfigFile.cpp
 		Source/DisplayUtils.cpp
 		Source/Logger.cpp

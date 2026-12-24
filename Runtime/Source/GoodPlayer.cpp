@@ -4,6 +4,7 @@
 #include "HookManager.h"
 #include "Logger.h"
 #include "Memory.h"
+#include "MercenaryPortal.h"
 #include "ModCheck.h"
 #include "ModTexts.h"
 #include "SessionOptions.h"
@@ -101,7 +102,10 @@ namespace KeeperForge2 {
 			if ((type & 0xFF) == Game::Creature::Imp && UsesDwarfWorkers(PlayerByTag(static_cast<std::uint16_t>(owner)))) {
 				type = (type & ~0xFFu) | Game::Creature::Dwarf;
 			}
-			return originalCreateCreature(list, unused, type, owner, position, out);
+			const auto made = originalCreateCreature(list, unused, type, owner, position, out);
+			// out takes the creature made (the game reads it so after 0x4B78D0, then sets its flags).
+			if (made != 0 && out != nullptr) MercenaryPortal::OnCreatureMade(*static_cast<std::uint8_t**>(out));
+			return made;
 		}
 
 		// The heart makes free workers (a free Create Imp) while the player has fewer Imps than the minimum. For a player
